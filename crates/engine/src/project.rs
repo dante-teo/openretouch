@@ -15,7 +15,7 @@ use uuid::Uuid;
 use crate::{color, model::stages, *};
 
 const APPLICATION_ID: u32 = 0x4f52_4554;
-const SCHEMA_VERSION: u32 = 6;
+const SCHEMA_VERSION: u32 = 7;
 const PHOTO_COLUMNS: &str = "id, short_id, name, source_path, mode, asset_hash, rating, flag, source_json, initial, current, raw_json";
 
 const MIGRATIONS: &[&str] = &[
@@ -54,6 +54,7 @@ const MIGRATIONS: &[&str] = &[
      CREATE TABLE subject_regions (subject_id TEXT NOT NULL REFERENCES vision_subjects(id), region TEXT NOT NULL, mask_id TEXT NOT NULL REFERENCES resolved_masks(id), PRIMARY KEY(subject_id,region));
      CREATE TABLE vision_installations (id TEXT PRIMARY KEY, record TEXT NOT NULL);
      CREATE TABLE subject_roles (photo_id TEXT NOT NULL REFERENCES photos(id), name TEXT NOT NULL, subject_id TEXT NOT NULL REFERENCES vision_subjects(id), PRIMARY KEY(photo_id,name));",
+    "CREATE TABLE blemish_sets (id TEXT PRIMARY KEY, photo_id TEXT NOT NULL REFERENCES photos(id), revision_id TEXT NOT NULL REFERENCES revisions(id), record TEXT NOT NULL);",
 ];
 
 pub struct Project {
@@ -1009,7 +1010,7 @@ impl Project {
             let photo = photo_in(tx, id)?;
             check_expected(&photo, expected)?;
             let mut revision = revision_in(tx, photo.id, photo.current_revision)?;
-            revision.graph.edit(&photo, edit)?;
+            revision.graph.edit(&photo, revision.id, edit)?;
             crate::selection::validate_local_refs(tx, &photo, &revision)?;
             commit_revision(tx, revision)
         })
@@ -1145,7 +1146,8 @@ mod tests {
         project
             .db
             .execute_batch(
-                "DROP TABLE subject_roles;
+                "DROP TABLE blemish_sets;
+                 DROP TABLE subject_roles;
                  DROP TABLE subject_regions;
                  DROP TABLE subject_laterality;
                  DROP TABLE vision_subjects;

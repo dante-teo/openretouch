@@ -189,7 +189,17 @@ pub(crate) fn validate_local_refs(
     revision: &Revision,
 ) -> Result<()> {
     for op in &revision.graph.operations {
-        if let Adjustment::Localized { masks, .. } = &op.adjustment {
+        let masks = match &op.adjustment {
+            Adjustment::Localized { masks, .. } => Some(masks),
+            Adjustment::Retouch {
+                parameters, masks, ..
+            } => {
+                crate::retouch::validate_refs(db, photo, parameters)?;
+                masks.as_ref()
+            }
+            _ => None,
+        };
+        if let Some(masks) = masks {
             for id in masks.ids() {
                 check_photo(&mask_in(db, id)?, photo)?;
             }

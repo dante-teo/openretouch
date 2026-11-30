@@ -340,6 +340,16 @@ pub enum Adjustment {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mask: Option<crate::Mask>,
     },
+    Retouch {
+        #[serde(default = "operation_version")]
+        #[schemars(range(min = 1, max = 1))]
+        version: u32,
+        parameters: crate::Retouch,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        masks: Option<crate::LocalMask>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        group: Option<Uuid>,
+    },
     Localized {
         #[serde(default = "operation_version")]
         #[schemars(range(min = 1, max = 1))]
@@ -374,6 +384,18 @@ impl Adjustment {
             } => {
                 validate_operation_version(*version, "geometry")?;
                 parameters.validate()
+            }
+            Self::Retouch {
+                version,
+                parameters,
+                masks,
+                ..
+            } => {
+                validate_operation_version(*version, "retouch")?;
+                if let Some(masks) = masks {
+                    masks.validate()?;
+                }
+                parameters.validate(masks.as_ref())
             }
             Self::Localized {
                 version,
@@ -417,6 +439,10 @@ const fn operation_version() -> u32 {
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 pub struct SpatialAnchor {
     pub stage: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_revision: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_stage_key: Option<String>,
     pub transform_id: String,
     pub source_window: Rect,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -525,6 +551,10 @@ impl Edit {
             Some(Adjustment::Crop { rect }) => [rect.x, rect.y, rect.width, rect.height]
                 .into_iter()
                 .all(f64::is_finite),
+            Some(value @ Adjustment::Retouch { .. }) => {
+                value.validate_parameters(strength.unwrap_or(1.0))?;
+                true
+            }
             None => true,
         };
         if !valid_adjustment || strength.is_some_and(|value| !value.is_finite()) {
@@ -612,6 +642,12 @@ pub enum RenderKind {
         before: RenderTarget,
         after: RenderTarget,
         max_edge: u32,
+    },
+    RetouchEvidence {
+        target: RenderTarget,
+        operation: Uuid,
+        view: crate::RetouchView,
+        roi: Option<PixelRegion>,
     },
     MaskEvidence {
         mask: Uuid,
@@ -956,6 +992,7 @@ fn operation_stage(previous: &Stage, op: &Operation) -> Result<Stage> {
                 }
             }
         }
+        Adjustment::Retouch { .. } => {}
         Adjustment::Photographic { parameters, .. } | Adjustment::Localized { parameters, .. } => {
             active &= !parameters.neutral()
         }
@@ -1011,37 +1048,47 @@ pub(crate) fn stages(photo: &Photo, graph: &Graph) -> Result<Vec<Stage>> {
 }
 
 impl Graph {
-    pub(crate) fn edit(&mut self, photo: &Photo, edit: Edit) -> Result<()> {
+    pub(crate) fn edit(&mut self, photo: &Photo, source_revision: Uuid, edit: Edit) -> Result<()> {
         let locate = |ops: &[Operation], id| {
             ops.iter().position(|op| op.id == id).ok_or_else(|| {
                 Error::new(ErrorCode::NotFound, format!("operation {id} was not found"))
             })
         };
-        let anchor =
-            |ops: &[Operation], index, adjustment: &Adjustment| -> Result<Option<SpatialAnchor>> {
-                if !matches!(
-                    adjustment,
-                    Adjustment::Crop { .. } | Adjustment::Geometry { .. }
-                ) {
-                    return Ok(None);
-                }
-                let stage = ops[..index]
-                    .iter()
-                    .try_fold(base_stage(photo, self.raw_develop.as_ref()), |stage, op| {
-                        operation_stage(&stage, op)
-                    })?;
-                Ok(Some(SpatialAnchor {
-                    stage: index,
-                    transform_id: stage.transform_id,
-                    source_window: stage.geometry.window,
-                    stage_unit_to_source: stage
-                        .geometry
-                        .source_transform
-                        .filter(|_| stage.geometry.lens.is_none())
-                        .map(|_| stage.geometry.unit_to_source()),
-                    lens: stage.geometry.lens_mapping(stage.geometry.unit_to_source()),
-                }))
+        let anchor = |ops: &[Operation],
+                      index,
+                      adjustment: &Adjustment|
+         -> Result<Option<SpatialAnchor>> {
+            if !matches!(
+                adjustment,
+                Adjustment::Crop { .. } | Adjustment::Geometry { .. } | Adjustment::Retouch { .. }
+            ) {
+                return Ok(None);
+            }
+            let stage = ops[..index]
+                .iter()
+                .try_fold(base_stage(photo, self.raw_develop.as_ref()), |stage, op| {
+                    operation_stage(&stage, op)
+                })?;
+            let retouch = if let Adjustment::Retouch { parameters, .. } = adjustment {
+                crate::retouch::check_grid(parameters, &stage)?;
+                true
+            } else {
+                false
             };
+            Ok(Some(SpatialAnchor {
+                stage: index,
+                source_revision: retouch.then_some(source_revision),
+                input_stage_key: retouch.then_some(stage.key),
+                transform_id: stage.transform_id,
+                source_window: stage.geometry.window,
+                stage_unit_to_source: stage
+                    .geometry
+                    .source_transform
+                    .filter(|_| stage.geometry.lens.is_none())
+                    .map(|_| stage.geometry.unit_to_source()),
+                lens: stage.geometry.lens_mapping(stage.geometry.unit_to_source()),
+            }))
+        };
         match edit {
             Edit::Add {
                 adjustment,
@@ -1144,6 +1191,13 @@ pub enum RenderInput {
         before: Selection,
         after: Selection,
         max_edge: u32,
+    },
+    RetouchEvidence {
+        photo: String,
+        selection: Selection,
+        operation: Uuid,
+        view: crate::RetouchView,
+        roi: Option<PixelRegion>,
     },
     MaskEvidence {
         mask: Uuid,

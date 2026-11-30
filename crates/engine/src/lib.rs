@@ -12,6 +12,7 @@ mod project;
 mod raw;
 mod render;
 mod resource;
+mod retouch;
 mod sampling;
 mod selection;
 mod vision;
@@ -32,6 +33,7 @@ pub use raw::{
     CameraProfile, Demosaic, RawDevelopment, RawSettings, RawVignetting, RawWhiteBalance,
 };
 pub use render::doctor;
+pub use retouch::*;
 pub use sampling::{
     ColorStatistics, Distribution, Mask, MatchProvenance, MatchSettings, NamedSample,
     ReferenceImage, SampleInput, SampleRegion, SampleSpace,

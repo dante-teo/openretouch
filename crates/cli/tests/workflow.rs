@@ -351,7 +351,7 @@ fn import_edit_inspect_undo_reopen_export() {
     );
     assert_eq!(fs::read(&photo_path).unwrap(), bytes);
     assert_eq!(
-        invoke(&project, &["capabilities", "liquify"], 5)["error"]["code"],
+        invoke(&project, &["capabilities", "generative_editing"], 5)["error"]["code"],
         "unsupported"
     );
     let vision = ok(&project, &["vision", "models"]);
@@ -1646,4 +1646,287 @@ fn source_oriented_mask_reprojects_through_a_mirrored_revision() {
         ],
     );
     assert_eq!(point, json!({"x":0.5,"y":0.5}));
+}
+
+#[test]
+fn retouch_clone_is_revisioned_subpixel_local_and_independently_editable() {
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path();
+    let project = root.join("portrait.orp");
+    let source = root.join("source.png");
+    ImageBuffer::from_fn(56, 44, |x, y| {
+        Rgba([3000 + x as u16 * 700, 9000 + y as u16 * 500, 16000, 65535])
+    })
+    .save(&source)
+    .unwrap();
+    ok(&project, &["project", "create"]);
+    let imported = ok(&project, &["import", as_path(&source)]);
+    let photo = as_str(&imported[0]["short_id"]);
+    let original = as_str(&imported[0]["current_revision"]);
+    let recipe = root.join("clone.json");
+    let mut edit = serde_json::json!({
+        "type":"retouch",
+        "parameters":{
+            "tool":"clone","source":{"type":"input"},
+            "strokes":[{
+                "stroke":{"id":"00000000-0000-4000-8000-000000000001","path":[{"x":21.5,"y":19.5}],
+                    "brush":{"radius":3.0,"hardness":1.0}},
+                "donor":{"type":"point","point":{"x":31.75,"y":19.5}}
+            },{
+                "stroke":{"id":"00000000-0000-4000-8000-000000000002","path":[{"x":21.5,"y":30.5}],
+                    "brush":{"radius":2.0,"hardness":1.0}},
+                "donor":{"type":"point","point":{"x":31.5,"y":30.5}}
+            }]
+        }
+    });
+    fs::write(&recipe, serde_json::to_vec(&edit).unwrap()).unwrap();
+    let args = [
+        "op",
+        "add",
+        photo,
+        "--parameters",
+        as_path(&recipe),
+        "--expect-revision",
+        original,
+        "--request-id",
+        "clone-add",
+    ];
+    let first = ok(&project, &args);
+    assert_eq!(first, ok(&project, &args));
+    let operation = as_str(&first["graph"]["operations"][0]["id"]);
+    let first_revision = as_str(&first["id"]);
+    let report = ok(&project, &["retouch", "report", photo, operation]);
+    assert_eq!(report["revision_id"], first_revision);
+    assert!(report["changed_pixels"].as_u64().unwrap() > 30);
+    assert_eq!(
+        first["graph"]["operations"][0]["anchor"]["source_revision"],
+        original
+    );
+    let render = |revision, name: &str| {
+        let path = root.join(name);
+        ok(
+            &project,
+            &[
+                "render",
+                photo,
+                "--revision",
+                revision,
+                "-o",
+                as_path(&path),
+            ],
+        );
+        image::open(&path).unwrap().to_rgba16()
+    };
+    let before = render(original, "before.png");
+    let stamped = render(first_revision, "stamped.png");
+    for y in 0_u32..44 {
+        for x in 0_u32..56 {
+            if x.abs_diff(21) > 3 || (y.abs_diff(19) > 3 && y.abs_diff(30) > 2) {
+                assert_eq!(stamped.get_pixel(x, y), before.get_pixel(x, y));
+            }
+        }
+    }
+    assert_eq!(stamped.get_pixel(21, 30), before.get_pixel(31, 30));
+    let value = stamped.get_pixel(21, 19)[0];
+    assert!(before.get_pixel(31, 19)[0] < value && value < before.get_pixel(32, 19)[0]);
+    let comparison = root.join("compare.png");
+    let evidence = ok(
+        &project,
+        &[
+            "retouch",
+            "inspect",
+            photo,
+            operation,
+            "--roi",
+            "18,17,18,16",
+            "-o",
+            as_path(&comparison),
+        ],
+    );
+    assert_eq!(
+        evidence["artifact"]["mappings"].as_array().unwrap().len(),
+        2
+    );
+    let both = image::open(&comparison).unwrap().to_rgba16();
+    assert_eq!(both.get_pixel(3, 2), before.get_pixel(21, 19));
+    assert_eq!(both.get_pixel(25, 2), stamped.get_pixel(21, 19));
+    edit["parameters"]["strokes"][0]["stroke"]["enabled"] = false.into();
+    fs::write(&recipe, serde_json::to_vec(&edit).unwrap()).unwrap();
+    let second = ok(
+        &project,
+        &[
+            "op",
+            "update",
+            photo,
+            operation,
+            "--parameters",
+            as_path(&recipe),
+            "--expect-revision",
+            first_revision,
+        ],
+    );
+    let revised = render(as_str(&second["id"]), "revised.png");
+    assert_eq!(revised.get_pixel(21, 19), before.get_pixel(21, 19));
+    assert_eq!(revised.get_pixel(21, 30), stamped.get_pixel(21, 30));
+    assert_eq!(
+        ok(&project, &["history", "undo", photo])["id"],
+        first_revision
+    );
+    assert_eq!(
+        ok(&project, &["history", "redo", photo])["id"],
+        second["id"]
+    );
+    ok(
+        &project,
+        &["op", "exposure", photo, "--index", "0", "--ev", "0.25"],
+    );
+    assert_eq!(
+        invoke(&project, &["retouch", "report", photo, operation], 4)["error"]["code"],
+        "stale_retouch"
+    );
+    let roi = root.join("roi.png");
+    ok(
+        &project,
+        &[
+            "inspect",
+            "roi",
+            photo,
+            "--revision",
+            first_revision,
+            "--x",
+            "19",
+            "--y",
+            "17",
+            "--width",
+            "8",
+            "--height",
+            "7",
+            "-o",
+            as_path(&roi),
+        ],
+    );
+    assert_eq!(
+        *image::open(roi).unwrap().to_rgba16().get_pixel(2, 2),
+        *stamped.get_pixel(21, 19)
+    );
+}
+
+#[test]
+fn retouch_blemishes_require_selection_and_warp_rejects_unsafe_fields() {
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path();
+    let project = root.join("portrait.orp");
+    let source = root.join("source.png");
+    ImageBuffer::from_fn(96, 96, |x: u32, y: u32| {
+        let grad = 24000 + 70 * x as u16 + 30 * y as u16;
+        let mark = if x.abs_diff(44) <= 1 && y.abs_diff(50) <= 1 {
+            9000
+        } else {
+            0
+        };
+        Rgba([grad - mark, grad - mark, grad - mark, 65535_u16])
+    })
+    .save(&source)
+    .unwrap();
+    ok(&project, &["project", "create"]);
+    let photos = ok(&project, &["import", as_path(&source)]);
+    let photo = as_str(&photos[0]["short_id"]);
+    let initial = as_str(&photos[0]["current_revision"]);
+    let file = root.join("request.json");
+    let write = |value| fs::write(&file, serde_json::to_vec(&value).unwrap()).unwrap();
+    write(
+        serde_json::json!({"definition":{"type":"rectangle","rect":{"x":8,"y":8,"width":80,"height":80}}}),
+    );
+    let mask = ok(&project, &["masks", "resolve", photo, as_path(&file)]);
+    let mask_id = as_str(&mask["mask"]["id"]);
+    write(
+        serde_json::json!({"masks":{"target":mask_id},"max_radius":4,"threshold":0.024,"limit":12}),
+    );
+    let args = [
+        "retouch",
+        "detect",
+        photo,
+        as_path(&file),
+        "--request-id",
+        "detect",
+    ];
+    let detection = ok(&project, &args);
+    assert_eq!(detection, ok(&project, &args));
+    assert_eq!(
+        ok(&project, &["photos", "show", photo])["current_revision"],
+        initial
+    );
+    let set = as_str(&detection["id"]);
+    let candidate = as_str(&detection["candidates"][0]["id"]);
+    assert_eq!(detection["candidates"][0]["status"], "unreviewed");
+    let repair =
+        serde_json::json!([{"candidate":candidate,"donor":{"type":"auto","search_radius":26}}]);
+    write(repair.clone());
+    assert_eq!(
+        invoke(
+            &project,
+            &[
+                "retouch",
+                "repair",
+                set,
+                as_path(&file),
+                "--expect-revision",
+                initial
+            ],
+            4
+        )["error"]["code"],
+        "retouch_needs_review"
+    );
+    write(serde_json::json!([{"candidate":candidate,"status":"rejected"}]));
+    ok(&project, &["retouch", "review", set, as_path(&file)]);
+    assert_eq!(
+        ok(&project, &["retouch", "candidates", set])["candidates"][0]["status"],
+        "rejected"
+    );
+    write(serde_json::json!([{"candidate":candidate,"status":"accepted"}]));
+    ok(&project, &["retouch", "review", set, as_path(&file)]);
+    write(repair);
+    let healed = ok(
+        &project,
+        &[
+            "retouch",
+            "repair",
+            set,
+            as_path(&file),
+            "--expect-revision",
+            initial,
+            "--request-id",
+            "heal-one",
+        ],
+    );
+    let heal = as_str(&healed["graph"]["operations"][0]["id"]);
+    let report = ok(&project, &["retouch", "report", photo, heal]);
+    assert!(report["changed_pixels"].as_u64().unwrap() > 0);
+    assert!(report["donors"].as_array().unwrap().len() >= 2);
+    let mut warp = serde_json::json!({"type":"retouch","masks":{"target":mask_id},
+        "parameters":{"tool":"liquify","max_displacement":5.0,"strokes":[
+            {"mode":"push","vector":[2.0,0.0],"stroke":{"id":"00000000-0000-4000-8000-000000000001","path":[{"x":46.5,"y":44.5}],"brush":{"radius":15.0}}},
+            {"mode":"pinch","stroke":{"id":"00000000-0000-4000-8000-000000000002","strength":0.18,"path":[{"x":60.5,"y":42.5}],"brush":{"radius":10.0}}},
+            {"mode":"bulge","stroke":{"id":"00000000-0000-4000-8000-000000000003","strength":0.18,"path":[{"x":40.5,"y":60.5}],"brush":{"radius":10.0}}}
+        ]}
+    });
+    write(warp.clone());
+    let edited = ok(
+        &project,
+        &["op", "add", photo, "--parameters", as_path(&file)],
+    );
+    let op = as_str(&edited["graph"]["operations"][1]["id"]);
+    let report = ok(&project, &["retouch", "report", photo, op]);
+    assert!(report["warp"]["maximum_displacement"].as_f64().unwrap() > 1.0);
+    assert_eq!(report["warp"]["invalid_cells"], 0);
+    warp["parameters"]["strokes"][0]["vector"] = serde_json::json!([50.0, 0.0]);
+    write(warp);
+    ok(
+        &project,
+        &["op", "update", photo, op, "--parameters", as_path(&file)],
+    );
+    assert_eq!(
+        invoke(&project, &["retouch", "report", photo, op], 4)["error"]["code"],
+        "retouch_needs_review"
+    );
 }

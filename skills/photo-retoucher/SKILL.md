@@ -1,6 +1,6 @@
 ---
 name: photo-retoucher
-description: Develop RAW, resolve and protect local selections, and edit, compare, synchronize and export photographs with the OpenRetouch CLI and persistent .orp projects.
+description: Develop RAW, resolve and protect local selections, retouch portraits, and edit, compare, synchronize and export photographs with the OpenRetouch CLI and persistent .orp projects.
 ---
 
 # Photo Retoucher
@@ -25,6 +25,14 @@ Use `openretouch --json` for every machine call. If the executable is unavailabl
 4. Create separate masks for protected areas such as lips, eyes, makeup or another person. Use `type:"localized"` with the desired R2 photographic operator, target ID, optional exclusions and protections. Give hard protections strength 1. Inspect `masks effective PHOTO OP --transparent -o NEW.png`, then verify the edit with `inspect operation PHOTO OP`.
 5. Bind a verified region with `subjects bind-region PHOTO FILE.json` when the correction is specific to that photo. For reuse, import a preset with a role-and-region item and run `presets synchronize PRESET FILE.json` with explicit skip or reject. Check every reported issue and inspect each target with a mask contact sheet or native crop. Use a new recipe version for each independent mask correction.
 6. A proposal marked `needs_review` needs visual inspection and explicitly accepted coverage. If `masks show` reports a stale dependency, recalculate at the intended stage, or choose the frozen coverage explicitly when reproducing an approved edit.
+
+## Retouch a portrait
+
+1. Work before crop and projective geometry. Identify the intended person and verify skin and feature masks at native resolution. Protect permanent marks, makeup, eyes, hair, jewelry, clothes and other people with separate masks where needed.
+2. Read `schema retouch` and the [retouching guide](../../docs/PRODUCT.md#retouch-portraits). Author `type:"retouch"` operations with stable UUIDs for each stroke. Use `retouch detect`, inspect the proposed spots on the source, and explicitly accept only marks the edit should treat. Run `retouch repair` with chosen donors, or add a clone or heal operation with visually checked source points. Use a narrow healing path for a single flyaway and check the seam.
+3. Assign independent skin corrections and strengths to the face, neck, chest, shoulders and arms that need changes. Sample a representative regional Oklab reference. Use `chroma_match` for color differences and a separate tonal operation when the light also needs adjustment. Inspect low and high frequency views before selecting a smoothing scale. Use subtle local dodge or burn on small tonal distractions.
+4. For liquify, author bounded strokes and a transition mask with explicit hard protections. Inspect the grid and displacement view and compare with the image at native resolution. A rejected field needs a smaller displacement or a different support transition. Hidden background detail remains unknown.
+5. Run `retouch report PHOTO OP --revision REV` and `retouch inspect PHOTO OP --revision REV --roi X,Y,W,H -o NEW.png`. Inspect native changes and then the full rendered image. If upstream edits produce `stale_retouch`, inspect the changed prefix before updating the parameters to re-anchor. Preserve the accepted revision when exporting.
 
 ## Handle failures
 

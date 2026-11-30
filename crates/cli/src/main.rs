@@ -115,6 +115,11 @@ enum Command {
         #[command(subcommand)]
         command: SubjectsCommand,
     },
+    /// Review and repair portrait details and inspect native-resolution evidence.
+    Retouch {
+        #[command(subcommand)]
+        command: RetouchCommand,
+    },
     /// List or change the operations in a photo revision.
     Op {
         #[command(subcommand)]
@@ -173,6 +178,11 @@ enum SchemaName {
     BindRole,
     BindRegion,
     CorrectSubject,
+    Retouch,
+    RetouchReport,
+    DetectBlemishes,
+    BlemishDecisions,
+    BlemishRepairs,
 }
 
 #[derive(Args, Clone, Copy)]
@@ -858,6 +868,78 @@ enum RawCommand {
     },
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum RetouchViewArg {
+    Compare,
+    Effect,
+    Difference,
+    Displacement,
+    Grid,
+    Donors,
+    LowFrequency,
+    HighFrequency,
+}
+
+impl From<RetouchViewArg> for RetouchView {
+    fn from(value: RetouchViewArg) -> Self {
+        match value {
+            RetouchViewArg::Compare => Self::Compare,
+            RetouchViewArg::Effect => Self::Effect,
+            RetouchViewArg::Difference => Self::Difference,
+            RetouchViewArg::Displacement => Self::Displacement,
+            RetouchViewArg::Grid => Self::Grid,
+            RetouchViewArg::Donors => Self::Donors,
+            RetouchViewArg::LowFrequency => Self::LowFrequency,
+            RetouchViewArg::HighFrequency => Self::HighFrequency,
+        }
+    }
+}
+
+#[derive(Subcommand)]
+enum RetouchCommand {
+    /// Measure a retouch operation against its exact input stage.
+    Report {
+        #[command(flatten)]
+        target: Target,
+        operation: Uuid,
+    },
+    /// Render before/after, mask, difference, donor, band or geometry evidence at native resolution.
+    Inspect {
+        #[command(flatten)]
+        target: Target,
+        operation: Uuid,
+        #[arg(long, value_enum, default_value = "compare")]
+        view: RetouchViewArg,
+        #[command(flatten)]
+        roi: NativeRoi,
+        #[command(flatten)]
+        output: Output,
+    },
+    /// Save possible spots for review without editing the photograph.
+    Detect {
+        #[command(flatten)]
+        target: Target,
+        #[arg(value_name = "FILE")]
+        parameters: PathBuf,
+    },
+    /// Read a saved set of blemish candidates.
+    Candidates { set: Uuid },
+    /// Assign acceptance, rejection or group to listed candidate IDs.
+    Review {
+        set: Uuid,
+        #[arg(value_name = "FILE")]
+        decisions: PathBuf,
+    },
+    /// Heal listed accepted blemishes with explicit donor choices.
+    Repair {
+        set: Uuid,
+        #[arg(value_name = "FILE")]
+        candidates: PathBuf,
+        #[arg(long)]
+        expect_revision: Uuid,
+    },
+}
+
 #[derive(Subcommand)]
 enum OpCommand {
     /// Show stable operation IDs and absolute parameters in a revision.
@@ -1081,12 +1163,16 @@ fn capabilities() -> Capabilities {
             "contact_sheet",
             "history",
             "jobs",
-        ],
-        unsupported: vec![
             "healing",
             "cloning",
             "skin_retouching",
+            "frequency_separation",
+            "dodge_and_burn",
             "liquify",
+            "retouch_evidence",
+            "blemish_review",
+        ],
+        unsupported: vec![
             "generative_editing",
             "watermark_presets",
             "batch_recipes",
@@ -1138,6 +1224,8 @@ enum Response {
     VisionAnalyses(Vec<Uuid>),
     VisionCanceled(Uuid),
     Subject(SubjectInspection),
+    RetouchReport(RetouchReport),
+    Blemishes(BlemishSet),
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -1181,6 +1269,11 @@ fn schema(name: SchemaName) -> Result<Response> {
         SchemaName::BindRole => schema_for!(BindRole),
         SchemaName::BindRegion => schema_for!(BindRegion),
         SchemaName::CorrectSubject => schema_for!(CorrectSubject),
+        SchemaName::Retouch => schema_for!(Retouch),
+        SchemaName::RetouchReport => schema_for!(RetouchReport),
+        SchemaName::DetectBlemishes => schema_for!(DetectBlemishes),
+        SchemaName::BlemishDecisions => schema_for!(Vec<BlemishDecision>),
+        SchemaName::BlemishRepairs => schema_for!(Vec<BlemishRepair>),
     })?))
 }
 
@@ -1251,6 +1344,49 @@ fn run(cli: Cli) -> Result<Response> {
             }
         }
         Command::Schema { name } => schema(name),
+        Command::Retouch { command } => match command {
+            RetouchCommand::Report { target, operation } => Ok(Response::RetouchReport(
+                open()?.retouch_report(&target.photo, &target.revision, operation)?,
+            )),
+            RetouchCommand::Inspect {
+                target,
+                operation,
+                view,
+                roi,
+                output,
+            } => render(
+                RenderInput::RetouchEvidence {
+                    photo: target.photo,
+                    selection: target.revision,
+                    operation,
+                    view: view.into(),
+                    roi: roi.roi,
+                },
+                output,
+            ),
+            RetouchCommand::Detect { target, parameters } => {
+                Ok(Response::Blemishes(open()?.detect_blemishes(
+                    &target.photo,
+                    &target.revision,
+                    read_json(&parameters)?,
+                    request,
+                )?))
+            }
+            RetouchCommand::Candidates { set } => Ok(Response::Blemishes(open()?.blemishes(set)?)),
+            RetouchCommand::Review { set, decisions } => Ok(Response::Blemishes(
+                open()?.review_blemishes(set, read_json(&decisions)?, request)?,
+            )),
+            RetouchCommand::Repair {
+                set,
+                candidates,
+                expect_revision,
+            } => Ok(Response::Revision(open()?.repair_blemishes(
+                set,
+                read_json(&candidates)?,
+                expect_revision,
+                request,
+            )?)),
+        },
         Command::Masks { command } => match command {
             MasksCommand::Resolve { photo, definition } => Ok(Response::Mask(
                 open()?.resolve_mask(&photo, read_json(&definition)?, request)?,

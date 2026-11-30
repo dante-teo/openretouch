@@ -177,6 +177,35 @@ The wheels supply the two native libraries. OpenRetouch launches a Rust binary f
 
 Use `schema analyze-photo`, `bind-role`, `bind-region`, `correct-subject`, and `semantic-preset-sync` for the JSON contracts. The recorded mask and source stage are sufficient to reopen and render an accepted edit without inference. [Vision measurements and scope](ARCHITECTURE.md#r3-vision-and-mask-validation)
 
+## Retouch portraits
+
+Use `schema adjustment` for the complete operation object, `schema retouch` for the tools and `retouch --help` for inspection and blemish commands. A retouch operation uses `{"type":"retouch","version":1,"parameters":...}`. Add it with `op add PHOTO --parameters FILE --expect-revision REV --request-id KEY`. Update the same operation ID with `op update PHOTO OP --parameters FILE`, or change its strength or enabled state without replacing the recipe. Keep the UUID of an edited stroke and remove it from the list to delete it. Use a shared optional `group` UUID to associate operations. Undo and redo select complete photo revisions.
+
+Retouching runs on the oriented source grid before lens correction, crop and projective transforms. Coordinates are pixel edges with centers at `(x + 0.5, y + 0.5)`. A stroke has a UUID, `path` points with optional `pressure`, and a `brush` with `radius`, optional `hardness`, `opacity`, `flow` and `spacing`. Radius is in source pixels. Spacing is a fraction of radius. Pressure, hardness, opacity, flow and stroke/operation strengths use 0–1. A stroke can be disabled with `enabled:false`.
+
+Resolve a subject and the intended skin region, then review its mask. Supply `masks` using the local mask schema. Add explicit hard protections for makeup, eyes, eyebrows, lips, natural marks, jewelry, clothing and neighboring subjects as needed. Tools with paths may use the brush alone. Skin, frequency and automatic donor tools require a mask. Save a fresh region or explicitly use frozen coverage when dependencies change. A stale repair or liquify records its original input stage and fails with `stale_retouch`. Inspect the new input, verify points and donor appearance, then resubmit the operation parameters to re-anchor it.
+
+| Tool | Parameters and review |
+| --- | --- |
+| `clone` | `source` is `{"type":"input"}`, `{"type":"original"}`, a `revision` with `photo_id` and `revision_id`, or a saved `reference` with `id`. Each item in `strokes` contains a `stroke` and `donor`. A point donor accepts `point:{x,y}`, optional `aligned` (true), `rotation_degrees` (0) and `scale` (1). Aligned sampling offsets from the first path point, while non-aligned dabs each anchor to the same donor point. Every stroke reads the frozen operation input or the pinned external source. |
+| `heal` | Uses the clone stroke format. It matches donor color to the visible destination boundary and transfers local detail. Use a carefully chosen point and a narrow path for hair strands. `{"type":"auto","search_radius":40}` is available for small spots using the input and a verified mask. It checks candidate footprints against the same coverage and protection as the destination. Review the donor overlay and ranked candidates. |
+| `dodge`, `burn` | Use a positive `ev` up to 4, `strokes` or a mask, and an optional soft `luminance:[low,high]` gate in linear Rec.2020 luminance. Use an empty stroke array for mask-only work. Positive EV rolls off in highlights. |
+| `frequency` | `settings` includes `radius` (1–64 source px), `smoothing` (0–1, default 0), `texture` (0–2, default 1), and signed `low_oklab` offsets. Low frequencies are edge-aware. The signed residual carries the fine texture. With defaults, recombination is bit-exact in the working raster. Use the low and high views to choose the scale at native resolution. |
+| `skin` | Supply `correction` with `type` such as `chroma_match`, `redness_reduce`, `tone_even`, `texture_recover`, `smooth`, `brighten` or `saturation`. For chroma matching, use a local `region` reference mask, a `named_sample` (from any supported photo or reference asset), or explicit `oklab` statistics. This control limits the chroma shift and holds linear luminance. Give each independently lit skin region its own mask and strength. |
+| `liquify` | Ordered `strokes` contain a `mode` and `stroke`. Push uses a path or a single point with an explicit forward `vector`. Pinch and bulge can use points or paths. Restore and smooth edit the preceding field within this operation. Set `max_displacement` in pixels and review the field. A footprint outside influence, excessive stretching or an invalid Jacobian returns `retouch_needs_review`. |
+
+To detect blemishes, give `retouch detect PHOTO FILE` a verified `masks` object, `max_radius` (2–32 px), `threshold` (0.003–0.2 Oklab local contrast), `limit` (1–200) and optional native `roi`. Read the numbered coordinates and UUIDs via `retouch candidates SET`. The detector reports local redness and dark or bright spots, including some normal marks. After checking the source crop, record decisions with `retouch review SET FILE`, where the file contains an array of `{"candidate":"UUID","status":"accepted"}` or rejected entries and an optional group UUID. Run `retouch repair SET FILE --expect-revision REV` with an array of explicitly accepted candidate IDs and donor choices. This adds a revisioned heal operation whose stroke IDs are the candidate IDs.
+
+```sh
+openretouch --json --project session.orp retouch report PHOTO OP --revision REV
+openretouch --json --project session.orp retouch inspect PHOTO OP --revision REV --roi 830,520,640,480 -o retouch-pair.png
+openretouch --json --project session.orp retouch inspect PHOTO OP --revision REV --view effect --roi 830,520,640,480 -o effect.png
+```
+
+The left panel is the operation input and the right panel is its immediate output. Reports identify the exact revision and operator version and include effective bounds, pixel and color deltas, and geometry diagnostics when applicable. `difference` amplifies pixel deltas for inspection. `grid` and `displacement` visualize the inverse map. `high-frequency` centers the signed RGB residual at 0.18 linear with gain 2 for display. Use normal ROI or export for final pixels and `masks overlay` to inspect a source protection. Numerical results describe the operation. Review the photographs for seams, repeated texture and silhouette changes.
+
+[Executable retouch workflow](../examples/retouch-workflow.sh)
+
 ## Inspect and export
 
 Choose new output paths outside the project with an existing parent. JPEG is 8-bit and composites transparency onto linear black. PNG and TIFF have straight alpha and default to 16-bit, with `--bits 8` available. The default embedded profile is sRGB. Choose `--profile display-p3`, `adobe-rgb`, `prophoto-rgb` or `--icc FILE` for a compatible RGB ICC. `profile display-p3` and `profile --icc FILE` report the destination profile identity. `photos show PHOTO` reports the source profile, assumptions and EXIF fields.

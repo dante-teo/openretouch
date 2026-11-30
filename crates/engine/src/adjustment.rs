@@ -409,7 +409,7 @@ pub(crate) fn oklab(rgb: [f32; 3]) -> [f32; 3] {
     )
 }
 
-fn from_oklab(lab: [f32; 3]) -> [f32; 3] {
+pub(crate) fn from_oklab(lab: [f32; 3]) -> [f32; 3] {
     let lms = mul(
         [
             [1.0, 0.39633778, 0.21580376],
@@ -472,7 +472,7 @@ fn channel_map(rgb: [f32; 3], channel: Channel, f: impl Fn(f32) -> f32) -> [f32;
     }
 }
 
-fn set_luminance(rgb: [f32; 3], y: f32, target: f32) -> [f32; 3] {
+pub(crate) fn set_luminance(rgb: [f32; 3], y: f32, target: f32) -> [f32; 3] {
     if y > 1e-6 {
         rgb.map(|v| v * (target / y))
     } else {

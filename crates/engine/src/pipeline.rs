@@ -210,7 +210,7 @@ fn resize(raster: Raster, max_edge: u32) -> Result<Raster> {
     Ok(window(raster, shape, shape, width, height))
 }
 
-fn canvas(width: u32, height: u32) -> Result<Raster> {
+pub(crate) fn canvas(width: u32, height: u32) -> Result<Raster> {
     check_size(width, height)?;
     crate::resource::check_pixels(width, height, 16)?;
     Ok(Raster {
@@ -220,7 +220,7 @@ fn canvas(width: u32, height: u32) -> Result<Raster> {
     })
 }
 
-fn blit(canvas: &mut Raster, raster: &Raster, x: u32, y: u32) {
+pub(crate) fn blit(canvas: &mut Raster, raster: &Raster, x: u32, y: u32) {
     for (i, row) in raster
         .pixels
         .chunks_exact(raster.width as usize)
@@ -404,6 +404,9 @@ impl Project {
             {
                 crate::selection::check_local(&self.db, photo, masks, &stages[..=index])?;
             }
+            if stages[index].key != stages[index + 1].key {
+                crate::retouch::check_dependencies(self, photo, op, &stages[..=index])?;
+            }
         }
         let final_stage = &stages[stages.len() - 1];
         let lens = final_stage
@@ -551,6 +554,9 @@ impl Project {
                     let weights =
                         crate::selection::sample_local(self, &raster, previous.geometry, masks)?;
                     adjustment::apply(&mut raster, parameters, op.strength as f32, Some(&weights));
+                }
+                Adjustment::Retouch { .. } => {
+                    crate::retouch::apply(self, photo, &mut raster, op)?;
                 }
                 Adjustment::Exposure { ev } => {
                     adjustment::apply_exposure(&mut raster, *ev, op.strength, None);
@@ -813,6 +819,12 @@ impl Project {
                 amap.artifact.x = f64::from(before.width + 4);
                 Ok((result, vec![bmap, amap]))
             }
+            RenderKind::RetouchEvidence {
+                target,
+                operation,
+                view,
+                roi,
+            } => self.retouch_evidence(target, *operation, *view, *roi),
             RenderKind::MaskEvidence {
                 mask,
                 roi,

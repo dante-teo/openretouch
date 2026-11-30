@@ -1,0 +1,279 @@
+use rayon::prelude::*;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::{
+    Adjustment, Error, ErrorCode, Mapping, PixelRegion, Project, Rect, RenderTarget, Result,
+    color::{Pixel, Raster},
+    model::stages,
+    pipeline::{blit, canvas},
+    project::revision_in,
+};
+
+use super::{
+    Area, Retouch, SkinCorrection, check_dependencies, make_patch, pixel, rgb, tone, weights,
+};
+
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RetouchView {
+    Compare,
+    Effect,
+    Difference,
+    Displacement,
+    Grid,
+    Donors,
+    LowFrequency,
+    HighFrequency,
+}
+
+impl Project {
+    pub(crate) fn retouch_evidence(
+        &self,
+        target: &RenderTarget,
+        operation: Uuid,
+        view: RetouchView,
+        roi: Option<PixelRegion>,
+    ) -> Result<(Raster, Vec<Mapping>)> {
+        let photo = self.photo(&target.photo_id.to_string())?;
+        let revision = revision_in(&self.db, photo.id, target.revision_id)?;
+        let index = revision
+            .graph
+            .operations
+            .iter()
+            .position(|op| op.id == operation)
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::NotFound,
+                    format!("operation {operation} was not found"),
+                )
+            })?;
+        let op = &revision.graph.operations[index];
+        let Adjustment::Retouch {
+            parameters, masks, ..
+        } = &op.adjustment
+        else {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                "retouch evidence needs a retouch operation",
+            ));
+        };
+        let prefix = stages(&photo, &revision.graph)?;
+        check_dependencies(self, &photo, op, &prefix[..=index])?;
+        let (input, mut mapping) =
+            self.render_prefix_scaled(&photo, revision.clone(), index, None)?;
+        let size = (input.width, input.height);
+        let bounds = Rect::image(size.0, size.1);
+        let mut donor_points = vec![];
+        let bands = match view {
+            RetouchView::LowFrequency | RetouchView::HighFrequency => {
+                let radius = match parameters {
+                    Retouch::Frequency { settings } => settings.radius,
+                    Retouch::Skin {
+                        correction:
+                            SkinCorrection::Smooth { radius, .. }
+                            | SkinCorrection::ToneEven { radius, .. }
+                            | SkinCorrection::TextureRecover { radius, .. },
+                    } => *radius,
+                    _ => {
+                        return Err(Error::new(
+                            ErrorCode::InvalidArgument,
+                            "frequency views require a frequency or texture operation",
+                        ));
+                    }
+                };
+                Some(radius)
+            }
+            _ => None,
+        };
+        if matches!(view, RetouchView::Grid | RetouchView::Displacement)
+            && !matches!(parameters, Retouch::Liquify { .. })
+        {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                "deformation views require liquify",
+            ));
+        }
+        let patch = if bands.is_none() {
+            let (patch, candidates, _) = make_patch(self, &photo, &input, op)?;
+            if matches!(view, RetouchView::Donors) {
+                let strokes = match parameters {
+                    Retouch::Clone {
+                        source: super::DonorSource::Input | super::DonorSource::Original,
+                        strokes,
+                    }
+                    | Retouch::Heal {
+                        source: super::DonorSource::Input | super::DonorSource::Original,
+                        strokes,
+                    } => strokes,
+                    _ => {
+                        return Err(Error::new(
+                            ErrorCode::Unsupported,
+                            "donor overlays require coordinates on the target photo's source grid",
+                        ));
+                    }
+                };
+                for entry in strokes.iter().filter(|s| s.stroke.active()) {
+                    let point = match entry.donor {
+                        super::Donor::Point { point, .. } => Some(point),
+                        super::Donor::Auto { .. } => candidates
+                            .iter()
+                            .find(|c| c.stroke_id == entry.stroke.id)
+                            .map(|c| c.point),
+                    };
+                    if let Some(point) = point {
+                        donor_points.push((point, f64::from(entry.stroke.brush.radius)));
+                    }
+                }
+            }
+            patch
+        } else {
+            None
+        };
+        let region = roi
+            .or_else(|| {
+                if view == RetouchView::Donors {
+                    return None;
+                }
+                patch.as_ref().map(|p| p.area.grow(12, size).into())
+            })
+            .unwrap_or(PixelRegion {
+                x: 0,
+                y: 0,
+                width: size.0,
+                height: size.1,
+            });
+        if !Rect::from(region).fits(bounds) {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                "evidence ROI must fit the source grid",
+            ));
+        }
+        let area = Area::from(region);
+        let memory = if bands.is_some() {
+            64
+        } else if view == RetouchView::Compare {
+            65
+        } else {
+            17
+        };
+        crate::resource::check_bytes(
+            16 * input.pixels.len() as u64
+                + patch.as_ref().map_or(0, |p| 28 * p.area.len() as u64)
+                + memory * area.len() as u64,
+        )?;
+        let bands = bands
+            .map(|radius| -> Result<_> {
+                let expanded = area.grow(radius, size);
+                crate::resource::check_bytes(
+                    16 * input.pixels.len() as u64
+                        + 48 * expanded.len() as u64
+                        + 16 * area.len() as u64,
+                )?;
+                let coverage = weights(self, masks.as_ref(), expanded, size)?;
+                Ok((
+                    tone::low_band(&input, &coverage, expanded, radius),
+                    expanded,
+                ))
+            })
+            .transpose()?;
+        let grayscale = |v| [v, v, v, 1.0];
+        let output_pixels: Vec<Pixel> = (0..area.len())
+            .into_par_iter()
+            .map(|i| {
+                let (x, y) = area.xy(i);
+                let before = pixel(&input, x, y);
+                let entry = patch
+                    .as_ref()
+                    .and_then(|patch| patch.area.index(x, y).map(|i| (patch, i)));
+                let after = entry.map_or(before, |(p, i)| p.pixels[i]);
+                let delta = entry
+                    .and_then(|(p, i)| p.field.as_ref().map(|f| f[i]))
+                    .unwrap_or([0.0; 2]);
+                match view {
+                    RetouchView::Compare => after,
+                    RetouchView::Effect => grayscale(entry.map_or(0.0, |(p, i)| p.ink[i])),
+                    RetouchView::Difference => {
+                        let amount = before
+                            .into_iter()
+                            .zip(after)
+                            .map(|(a, b)| (b - a).abs())
+                            .fold(0.0, f32::max);
+                        let intensity = (8.0 * amount).clamp(0.0, 1.0);
+                        [intensity, intensity * intensity * 0.4, 0.0, 1.0]
+                    }
+                    RetouchView::Displacement => {
+                        let scale = match parameters {
+                            Retouch::Liquify {
+                                max_displacement, ..
+                            } => *max_displacement,
+                            _ => unreachable!(),
+                        };
+                        let level = (delta[0].hypot(delta[1]) / scale).clamp(0.0, 1.0);
+                        [
+                            level,
+                            level * 0.5,
+                            level * (0.5 - 0.5 * delta[0].signum()),
+                            1.0,
+                        ]
+                    }
+                    RetouchView::Grid => {
+                        let edge = |xy: f32| {
+                            let t = xy.rem_euclid(16.0);
+                            t.min(16.0 - t)
+                        };
+                        let w = (1.0 - edge(x as f32 + delta[0]).min(edge(y as f32 + delta[1])))
+                            .clamp(0.0, 0.8);
+                        super::mix(after, [0.05, 0.9, 0.5, 1.0], w)
+                    }
+                    RetouchView::Donors => {
+                        let p = area.point(i);
+                        if donor_points
+                            .iter()
+                            .any(|&(center, r)| (super::brush::distance(center, p) - r).abs() < 1.3)
+                        {
+                            super::mix(before, [0.05, 0.9, 0.5, 1.0], 0.85)
+                        } else {
+                            before
+                        }
+                    }
+                    RetouchView::LowFrequency | RetouchView::HighFrequency => {
+                        let (low, expanded) = bands.as_ref().unwrap();
+                        let base = low[expanded.index(x, y).unwrap()];
+                        let value = if view == RetouchView::LowFrequency {
+                            base
+                        } else {
+                            let original = rgb(before);
+                            std::array::from_fn(|c| 0.18 + 2.0 * (original[c] - base[c]))
+                        };
+                        [value[0], value[1], value[2], 1.0]
+                    }
+                }
+            })
+            .collect();
+        let output = Raster {
+            width: area.width,
+            height: area.height,
+            pixels: output_pixels,
+        };
+        mapping.artifact = Rect::image(area.width, area.height);
+        mapping.source = region.into();
+        mapping.set_artifact_transform_id();
+        if view == RetouchView::Compare {
+            let width = 2 * area.width + 4;
+            let mut pair = canvas(width, area.height)?;
+            for (i, row) in pair.pixels.chunks_exact_mut(width as usize).enumerate() {
+                let start = (area.y as usize + i) * size.0 as usize + area.x as usize;
+                row[..area.width as usize]
+                    .copy_from_slice(&input.pixels[start..start + area.width as usize]);
+            }
+            blit(&mut pair, &output, area.width + 4, 0);
+            let mut after = mapping.clone();
+            after.artifact.x = f64::from(area.width + 4);
+            Ok((pair, vec![mapping, after]))
+        } else {
+            Ok((output, vec![mapping]))
+        }
+    }
+}

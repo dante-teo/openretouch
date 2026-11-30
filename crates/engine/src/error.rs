@@ -13,6 +13,8 @@ pub enum ErrorCode {
     InvalidProject,
     InvalidImage,
     StaleMask,
+    StaleRetouch,
+    RetouchNeedsReview,
     MaskNeedsReview,
     Inference,
     InvalidGraph,
@@ -38,6 +40,8 @@ impl ErrorCode {
             | Self::OutputCollision
             | Self::JobConflict
             | Self::StaleMask
+            | Self::StaleRetouch
+            | Self::RetouchNeedsReview
             | Self::MaskNeedsReview => 4,
             Self::Unsupported | Self::Inference => 5,
             Self::InvalidProject | Self::InvalidImage | Self::SourceModified => 6,

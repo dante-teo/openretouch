@@ -182,6 +182,30 @@ impl Project {
                     max_edge: *max_edge,
                 }
             }
+            RenderInput::RetouchEvidence {
+                photo,
+                selection,
+                operation,
+                view,
+                roi,
+            } => {
+                let target = self.target(photo, selection)?;
+                let revision = revision_in(&self.db, target.photo_id, target.revision_id)?;
+                if !revision.graph.operations.iter().any(|op| {
+                    op.id == *operation && matches!(op.adjustment, Adjustment::Retouch { .. })
+                }) {
+                    return Err(error(
+                        ErrorCode::NotFound,
+                        format!("retouch operation {operation} was not found"),
+                    ));
+                }
+                RenderKind::RetouchEvidence {
+                    target,
+                    operation: *operation,
+                    view: *view,
+                    roi: *roi,
+                }
+            }
             RenderInput::MaskEvidence {
                 mask,
                 roi,

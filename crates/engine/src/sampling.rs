@@ -443,6 +443,20 @@ impl Project {
                 id,
                 "reference",
             )?;
+            let retained: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM revisions r, json_each(r.graph, '$.operations') o
+                 WHERE json_extract(o.value, '$.adjustment.type')='retouch'
+                   AND json_extract(o.value, '$.adjustment.parameters.source.type')='reference'
+                   AND json_extract(o.value, '$.adjustment.parameters.source.id')=?1)",
+                [id.to_string()],
+                |row| row.get(0),
+            )?;
+            if retained {
+                return Err(Error::new(
+                    ErrorCode::RevisionConflict,
+                    "reference is used by a retained retouch revision",
+                ));
+            }
             tx.execute(
                 "DELETE FROM reference_images WHERE id = ?1",
                 [id.to_string()],
