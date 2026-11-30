@@ -2,6 +2,10 @@
 
 OpenRetouch is a headless photo editor for people and AI agents. Import camera RAW and display images, develop and adjust them in a color-managed project, review individual edits, and export tagged JPEG, PNG or TIFF.
 
+## Product principle
+
+Prefer built-in operations when they are sufficient. Provide fine-grained primitives when higher-level operations are insufficient. Allow externally processed results to be integrated non-destructively when native capabilities cannot fulfill the user's requirements. Never make the limitations of the software the limitations of the agent.
+
 ## Start a project
 
 Build on Apple Silicon macOS with stable Rust (1.89 or newer), Cargo, and the Apple Command Line Tools. SQLite and Little CMS are built by Cargo.
