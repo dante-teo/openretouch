@@ -1,0 +1,1820 @@
+{
+  "neck-chroma": {
+    "source": "marina-7891.jpg",
+    "kind": "retouch",
+    "roi": [
+      1510,
+      1430,
+      525,
+      480
+    ],
+    "intent": "Reduce the chroma difference between the neck and a cheek swatch.",
+    "expected": "Move the neck toward the reference chroma while holding working luminance and protecting nearby features. Inspect the hard mask edge for a chroma step.",
+    "settings": {
+      "tool": "skin",
+      "correction": {
+        "type": "chroma_match",
+        "reference": {
+          "type": "region",
+          "mask": "$reference"
+        },
+        "limit": 0.023
+      }
+    },
+    "target": {
+      "type": "ellipse",
+      "rect": {
+        "x": 1610,
+        "y": 1525,
+        "width": 270,
+        "height": 260
+      }
+    },
+    "protections": [
+      {
+        "type": "rectangle",
+        "rect": {
+          "x": 1830,
+          "y": 1540,
+          "width": 32,
+          "height": 25
+        }
+      },
+      {
+        "type": "rectangle",
+        "rect": {
+          "x": 1595,
+          "y": 1750,
+          "width": 70,
+          "height": 100
+        }
+      }
+    ],
+    "reference": {
+      "type": "ellipse",
+      "rect": {
+        "x": 1818,
+        "y": 1090,
+        "width": 142,
+        "height": 114
+      }
+    },
+    "strength": 0.57,
+    "probes": {
+      "reference": [
+        1818,
+        1090,
+        142,
+        114
+      ]
+    },
+    "bounds": {
+      "working_luminance_mae": {
+        "max": 1e-06
+      },
+      "chroma_distance_gain": {
+        "min": 0
+      }
+    }
+  },
+  "skin-smooth": {
+    "source": "marina-7891.jpg",
+    "kind": "retouch",
+    "roi": [
+      1450,
+      970,
+      670,
+      600
+    ],
+    "intent": "Soften uneven cheek texture while retaining visible pores.",
+    "expected": "Reduce high-frequency amplitude moderately while preserving jaw, makeup, and an adjacent natural mark.",
+    "settings": {
+      "tool": "skin",
+      "correction": {
+        "type": "smooth",
+        "radius": 18,
+        "amount": 0.36
+      }
+    },
+    "target": {
+      "type": "ellipse",
+      "rect": {
+        "x": 1510,
+        "y": 1020,
+        "width": 560,
+        "height": 495
+      }
+    },
+    "protections": [
+      {
+        "type": "ellipse",
+        "rect": {
+          "x": 1508,
+          "y": 1144,
+          "width": 32,
+          "height": 32
+        }
+      },
+      {
+        "type": "rectangle",
+        "rect": {
+          "x": 1562,
+          "y": 1200,
+          "width": 326,
+          "height": 104
+        }
+      },
+      {
+        "type": "rectangle",
+        "rect": {
+          "x": 1512,
+          "y": 884,
+          "width": 500,
+          "height": 124
+        }
+      }
+    ],
+    "strength": 0.72,
+    "bounds": {
+      "texture_retention": {
+        "min": 0.65,
+        "max": 0.995
+      }
+    }
+  },
+  "frequency": {
+    "source": "marina-7891.jpg",
+    "kind": "retouch",
+    "roi": [
+      1450,
+      970,
+      670,
+      600
+    ],
+    "intent": "Even low-frequency skin tone with the original pore residual.",
+    "expected": "Retain texture in the cheek while keeping pixels in the hard protection masks bit-exact.",
+    "settings": {
+      "tool": "frequency",
+      "settings": {
+        "radius": 9,
+        "smoothing": 0.27,
+        "texture": 1.0
+      }
+    },
+    "target": {
+      "type": "ellipse",
+      "rect": {
+        "x": 1510,
+        "y": 1020,
+        "width": 560,
+        "height": 495
+      }
+    },
+    "protections": [
+      {
+        "type": "ellipse",
+        "rect": {
+          "x": 1508,
+          "y": 1144,
+          "width": 32,
+          "height": 32
+        }
+      },
+      {
+        "type": "rectangle",
+        "rect": {
+          "x": 1562,
+          "y": 1200,
+          "width": 326,
+          "height": 104
+        }
+      },
+      {
+        "type": "rectangle",
+        "rect": {
+          "x": 1512,
+          "y": 884,
+          "width": 500,
+          "height": 124
+        }
+      }
+    ],
+    "strength": 0.65,
+    "views": [
+      "high-frequency",
+      "low-frequency"
+    ],
+    "bounds": {
+      "texture_retention": {
+        "min": 0.9,
+        "max": 1.1
+      }
+    }
+  },
+  "heal-manual": {
+    "source": "marina-7891.jpg",
+    "kind": "retouch",
+    "roi": [
+      1500,
+      776,
+      140,
+      110
+    ],
+    "intent": "Repair the same small reddish forehead spot.",
+    "expected": "Change the spot within the brush, retain surrounding skin, and inspect the donor texture and boundary.",
+    "settings": {
+      "tool": "heal",
+      "source": {
+        "type": "input"
+      },
+      "strokes": [
+        {
+          "stroke": {
+            "id": "8d5b945b-d57b-5518-a240-d7114d62bfb1",
+            "path": [
+              {
+                "x": 1559,
+                "y": 822
+              }
+            ],
+            "brush": {
+              "radius": 8,
+              "hardness": 0.55,
+              "opacity": 1,
+              "spacing": 0.25
+            }
+          },
+          "donor": {
+            "type": "point",
+            "point": {
+              "x": 1576,
+              "y": 832
+            }
+          }
+        }
+      ]
+    },
+    "target": {
+      "type": "rectangle",
+      "rect": {
+        "x": 1513,
+        "y": 788,
+        "width": 108,
+        "height": 103
+      }
+    },
+    "protections": [
+      {
+        "type": "rectangle",
+        "rect": {
+          "x": 1534,
+          "y": 813,
+          "width": 10,
+          "height": 20
+        }
+      }
+    ],
+    "views": [
+      "donors"
+    ],
+    "probes": {
+      "repair_center": [
+        1559,
+        822
+      ],
+      "manual_donor": [
+        1576,
+        832
+      ]
+    },
+    "bounds": {
+      "spot_contrast_gain": {
+        "min": 0
+      }
+    }
+  },
+  "heal-auto": {
+    "source": "marina-7891.jpg",
+    "kind": "retouch",
+    "roi": [
+      1500,
+      776,
+      140,
+      110
+    ],
+    "intent": "Repair the same small reddish forehead spot.",
+    "expected": "Change the spot within the brush, retain surrounding skin, and inspect the donor texture and boundary.",
+    "settings": {
+      "tool": "heal",
+      "source": {
+        "type": "input"
+      },
+      "strokes": [
+        {
+          "stroke": {
+            "id": "1644210b-ad7c-5b1b-adb7-a9cdb6deb2f1",
+            "path": [
+              {
+                "x": 1559,
+                "y": 822
+              }
+            ],
+            "brush": {
+              "radius": 8,
+              "hardness": 0.55,
+              "opacity": 1,
+              "spacing": 0.25
+            }
+          },
+          "donor": {
+            "type": "auto",
+            "search_radius": 40
+          }
+        }
+      ]
+    },
+    "target": {
+      "type": "rectangle",
+      "rect": {
+        "x": 1513,
+        "y": 788,
+        "width": 108,
+        "height": 103
+      }
+    },
+    "protections": [
+      {
+        "type": "rectangle",
+        "rect": {
+          "x": 1534,
+          "y": 813,
+          "width": 10,
+          "height": 20
+        }
+      }
+    ],
+    "views": [
+      "donors"
+    ],
+    "probes": {
+      "repair_center": [
+        1559,
+        822
+      ]
+    },
+    "bounds": {
+      "spot_contrast_gain": {
+        "min": 0
+      }
+    }
+  },
+  "clone-manual": {
+    "source": "marina-7891.jpg",
+    "kind": "retouch",
+    "roi": [
+      1500,
+      776,
+      140,
+      110
+    ],
+    "intent": "Repair the same small reddish forehead spot.",
+    "expected": "Change the spot within the brush, retain surrounding skin, and inspect the donor texture and boundary.",
+    "settings": {
+      "tool": "clone",
+      "source": {
+        "type": "input"
+      },
+      "strokes": [
+        {
+          "stroke": {
+            "id": "e0f30131-148e-57c5-86eb-95a763f06eb4",
+            "path": [
+              {
+                "x": 1559,
+                "y": 822
+              }
+            ],
+            "brush": {
+              "radius": 8,
+              "hardness": 0.55,
+              "opacity": 1,
+              "spacing": 0.25
+            }
+          },
+          "donor": {
+            "type": "point",
+            "point": {
+              "x": 1576,
+              "y": 832
+            }
+          }
+        }
+      ]
+    },
+    "target": {
+      "type": "rectangle",
+      "rect": {
+        "x": 1513,
+        "y": 788,
+        "width": 108,
+        "height": 103
+      }
+    },
+    "protections": [
+      {
+        "type": "rectangle",
+        "rect": {
+          "x": 1534,
+          "y": 813,
+          "width": 10,
+          "height": 20
+        }
+      }
+    ],
+    "views": [],
+    "probes": {
+      "repair_center": [
+        1559,
+        822
+      ],
+      "manual_donor": [
+        1576,
+        832
+      ]
+    },
+    "bounds": {
+      "spot_contrast_gain": {
+        "min": 0
+      }
+    }
+  },
+  "cheek-dodge": {
+    "source": "marina-7891.jpg",
+    "kind": "retouch",
+    "roi": [
+      1620,
+      1330,
+      240,
+      140
+    ],
+    "intent": "Lift a narrow cheek transition with a soft brush.",
+    "expected": "Produce the requested luminance direction with an intact hard-protected strip.",
+    "settings": {
+      "tool": "dodge",
+      "ev": 0.14,
+      "strokes": [
+        {
+          "id": "fa5795ba-2da6-5034-80e5-8035ed99e2c1",
+          "path": [
+            {
+              "x": 1708,
+              "y": 1392
+            },
+            {
+              "x": 1742,
+              "y": 1398
+            }
+          ],
+          "brush": {
+            "radius": 21,
+            "hardness": 0.1,
+            "opacity": 0.45,
+            "spacing": 0.3
+          }
+        }
+      ]
+    },
+    "target": {
+      "type": "ellipse",
+      "rect": {
+        "x": 1650,
+        "y": 1355,
+        "width": 145,
+        "height": 95
+      }
+    },
+    "protections": [
+      {
+        "type": "rectangle",
+        "rect": {
+          "x": 1720,
+          "y": 1370,
+          "width": 7,
+          "height": 48
+        }
+      }
+    ],
+    "strength": 0.68,
+    "bounds": {
+      "target_luminance_delta": {
+        "min": 0
+      }
+    }
+  },
+  "cheek-burn": {
+    "source": "marina-7891.jpg",
+    "kind": "retouch",
+    "roi": [
+      1620,
+      1330,
+      240,
+      140
+    ],
+    "intent": "Darken a narrow cheek transition with a soft brush.",
+    "expected": "Produce the requested luminance direction with an intact hard-protected strip.",
+    "settings": {
+      "tool": "burn",
+      "ev": 0.14,
+      "strokes": [
+        {
+          "id": "c00ad6f9-105d-58d0-8bbb-7174aae97757",
+          "path": [
+            {
+              "x": 1708,
+              "y": 1392
+            },
+            {
+              "x": 1742,
+              "y": 1398
+            }
+          ],
+          "brush": {
+            "radius": 21,
+            "hardness": 0.1,
+            "opacity": 0.45,
+            "spacing": 0.3
+          }
+        }
+      ]
+    },
+    "target": {
+      "type": "ellipse",
+      "rect": {
+        "x": 1650,
+        "y": 1355,
+        "width": 145,
+        "height": 95
+      }
+    },
+    "protections": [
+      {
+        "type": "rectangle",
+        "rect": {
+          "x": 1720,
+          "y": 1370,
+          "width": 7,
+          "height": 48
+        }
+      }
+    ],
+    "strength": 0.68,
+    "bounds": {
+      "target_luminance_delta": {
+        "max": 0
+      }
+    }
+  },
+  "fine-flyaway": {
+    "source": "marina-7891.jpg",
+    "kind": "retouch",
+    "roi": [
+      1774,
+      1460,
+      226,
+      150
+    ],
+    "intent": "Remove one thin hair across the neck with narrow inpaint.",
+    "expected": "Confine reconstruction to the traced strand and check whether it reduces the visible dark line.",
+    "settings": {
+      "tool": "inpaint",
+      "strokes": [
+        {
+          "id": "c5b01447-584c-5dc6-9ccb-c8bf9bdfd91e",
+          "path": [
+            {
+              "x": 1833,
+              "y": 1562
+            },
+            {
+              "x": 1850,
+              "y": 1559
+            },
+            {
+              "x": 1870,
+              "y": 1553
+            },
+            {
+              "x": 1890,
+              "y": 1548
+            },
+            {
+              "x": 1910,
+              "y": 1541
+            },
+            {
+              "x": 1930,
+              "y": 1533
+            },
+            {
+              "x": 1950,
+              "y": 1522
+            },
+            {
+              "x": 1965,
+              "y": 1514
+            }
+          ],
+          "brush": {
+            "radius": 3.8,
+            "hardness": 0.75,
+            "opacity": 1,
+            "spacing": 0.22
+          }
+        }
+      ]
+    },
+    "protections": [
+      {
+        "type": "rectangle",
+        "rect": {
+          "x": 1845,
+          "y": 1575,
+          "width": 25,
+          "height": 15
+        }
+      }
+    ],
+    "bounds": {
+      "texture_retention": {
+        "max": 1
+      },
+      "strand_absolute_contrast_gain": {
+        "min": 0
+      }
+    }
+  },
+  "boundary-flyaway": {
+    "source": "marina-7891.jpg",
+    "kind": "retouch",
+    "roi": [
+      1385,
+      1000,
+      118,
+      110
+    ],
+    "intent": "Remove a cheek flyaway near a higher contrast edge using aligned healing.",
+    "expected": "Check the strand reduction and boundary transfer on a challenging donor match.",
+    "settings": {
+      "tool": "heal",
+      "source": {
+        "type": "input"
+      },
+      "strokes": [
+        {
+          "stroke": {
+            "id": "31360a03-8182-51d8-95b0-74a841fd7fea",
+            "path": [
+              {
+                "x": 1409,
+                "y": 1040
+              },
+              {
+                "x": 1420,
+                "y": 1043
+              },
+              {
+                "x": 1433,
+                "y": 1046
+              },
+              {
+                "x": 1445,
+                "y": 1047
+              },
+              {
+                "x": 1458,
+                "y": 1046
+              }
+            ],
+            "brush": {
+              "radius": 2.4,
+              "hardness": 0.55,
+              "opacity": 1,
+              "spacing": 0.35
+            }
+          },
+          "donor": {
+            "type": "point",
+            "point": {
+              "x": 1409,
+              "y": 1030
+            }
+          }
+        }
+      ]
+    },
+    "views": [
+      "donors"
+    ],
+    "bounds": {
+      "strand_absolute_contrast_gain": {
+        "min": 0
+      }
+    }
+  },
+  "face-contour": {
+    "source": "marina-7891.jpg",
+    "kind": "reshape",
+    "roi": [
+      1350,
+      990,
+      788,
+      560
+    ],
+    "intent": "Move both lower cheek contours inward.",
+    "expected": "Follow the requested contour shift, preserve anchor and background pixels, and keep the deformation field valid.",
+    "settings": {
+      "region": {
+        "type": "face"
+      },
+      "contour": [
+        {
+          "x": 1495.5,
+          "y": 1330.5
+        },
+        {
+          "x": 1985.5,
+          "y": 1330.5
+        }
+      ],
+      "inward_pixels": 5.5,
+      "radius": 80
+    },
+    "target": {
+      "type": "rectangle",
+      "rect": {
+        "x": 1380,
+        "y": 1195,
+        "width": 755,
+        "height": 279
+      }
+    },
+    "protections": [
+      {
+        "type": "rectangle",
+        "rect": {
+          "x": 1560,
+          "y": 1201,
+          "width": 320,
+          "height": 98
+        }
+      },
+      {
+        "type": "rectangle",
+        "rect": {
+          "x": 1350,
+          "y": 1140,
+          "width": 84,
+          "height": 360
+        }
+      },
+      {
+        "type": "rectangle",
+        "rect": {
+          "x": 2045,
+          "y": 1140,
+          "width": 90,
+          "height": 360
+        }
+      }
+    ],
+    "views": [
+      "displacement",
+      "grid",
+      "landmarks"
+    ],
+    "laterality": null,
+    "expected_error": null,
+    "bounds": {
+      "contour_request_error_pixels": {
+        "max": 0.25
+      },
+      "anchor_motion_pixels": {
+        "max": 0.15
+      },
+      "profile_request_error_pixels": {
+        "max": 1.25
+      },
+      "invalid_warp_samples": {
+        "max": 0
+      }
+    }
+  },
+  "face-off-contour": {
+    "source": "marina-7891.jpg",
+    "kind": "reshape",
+    "roi": [
+      1350,
+      990,
+      788,
+      560
+    ],
+    "intent": "Probe rejection for a point on the center of the face.",
+    "expected": "Reject the off-contour point and preserve the input revision.",
+    "settings": {
+      "region": {
+        "type": "face"
+      },
+      "contour": [
+        {
+          "x": 1684.5,
+          "y": 1126.5
+        }
+      ],
+      "inward_pixels": 5.5,
+      "radius": 80
+    },
+    "target": {
+      "type": "rectangle",
+      "rect": {
+        "x": 1380,
+        "y": 1195,
+        "width": 755,
+        "height": 279
+      }
+    },
+    "protections": [
+      {
+        "type": "rectangle",
+        "rect": {
+          "x": 1560,
+          "y": 1201,
+          "width": 320,
+          "height": 98
+        }
+      }
+    ],
+    "views": [
+      "displacement",
+      "grid",
+      "landmarks"
+    ],
+    "laterality": null,
+    "expected_error": "retouch_needs_review",
+    "bounds": {}
+  },
+  "waist-contour": {
+    "source": "marina-5176.jpg",
+    "kind": "reshape",
+    "roi": [
+      1200,
+      3860,
+      2120,
+      660
+    ],
+    "intent": "Move the standing waist contour inward.",
+    "expected": "Follow the requested contour shift, preserve anchor and background pixels, and keep the deformation field valid.",
+    "settings": {
+      "region": {
+        "type": "waist"
+      },
+      "contour": [
+        {
+          "x": 1531.5,
+          "y": 4120.5
+        },
+        {
+          "x": 2948.5,
+          "y": 4120.5
+        }
+      ],
+      "inward_pixels": 8,
+      "radius": 126
+    },
+    "target": {
+      "type": "rectangle",
+      "rect": {
+        "x": 1300,
+        "y": 3920,
+        "width": 1900,
+        "height": 485
+      }
+    },
+    "protections": [
+      {
+        "type": "rectangle",
+        "rect": {
+          "x": 1233,
+          "y": 3880,
+          "width": 140,
+          "height": 580
+        }
+      },
+      {
+        "type": "rectangle",
+        "rect": {
+          "x": 3120,
+          "y": 3880,
+          "width": 165,
+          "height": 580
+        }
+      },
+      {
+        "type": "rectangle",
+        "rect": {
+          "x": 1300,
+          "y": 4430,
+          "width": 1900,
+          "height": 340
+        }
+      }
+    ],
+    "views": [
+      "displacement",
+      "grid",
+      "landmarks"
+    ],
+    "laterality": null,
+    "expected_error": null,
+    "bounds": {
+      "contour_request_error_pixels": {
+        "max": 0.25
+      },
+      "anchor_motion_pixels": {
+        "max": 0.15
+      },
+      "profile_request_error_pixels": {
+        "max": 1.25
+      },
+      "invalid_warp_samples": {
+        "max": 0
+      }
+    }
+  },
+  "leg-contour": {
+    "source": "lucy-hassell.jpg",
+    "kind": "reshape",
+    "roi": [
+      1245,
+      2580,
+      450,
+      450
+    ],
+    "intent": "Move the visible left calf edge inward in a crowded scene.",
+    "expected": "Follow the requested contour shift, preserve anchor and background pixels, and keep the deformation field valid.",
+    "settings": {
+      "region": {
+        "type": "leg",
+        "side": "left",
+        "segment": "lower_leg"
+      },
+      "contour": [
+        {
+          "x": 1441.5,
+          "y": 2745.5
+        }
+      ],
+      "inward_pixels": 4.5,
+      "radius": 70
+    },
+    "target": {
+      "type": "rectangle",
+      "rect": {
+        "x": 1335,
+        "y": 2640,
+        "width": 230,
+        "height": 275
+      }
+    },
+    "protections": [
+      {
+        "type": "rectangle",
+        "rect": {
+          "x": 1520,
+          "y": 2610,
+          "width": 95,
+          "height": 315
+        }
+      },
+      {
+        "type": "rectangle",
+        "rect": {
+          "x": 1220,
+          "y": 2850,
+          "width": 280,
+          "height": 105
+        }
+      }
+    ],
+    "views": [
+      "displacement",
+      "grid",
+      "landmarks"
+    ],
+    "laterality": "model",
+    "expected_error": null,
+    "bounds": {
+      "contour_request_error_pixels": {
+        "max": 0.25
+      },
+      "anchor_motion_pixels": {
+        "max": 0.15
+      },
+      "profile_request_error_pixels": {
+        "max": 1.25
+      },
+      "invalid_warp_samples": {
+        "max": 0
+      }
+    }
+  },
+  "upper-arm": {
+    "source": "marina-7885.jpg",
+    "kind": "reshape",
+    "roi": [
+      2860,
+      2170,
+      525,
+      545
+    ],
+    "intent": "Move the upper arm contour inward near clothing and background detail.",
+    "expected": "Achieve the requested displacement while keeping the protected bands and joint anchors fixed.",
+    "command": "upper-arm",
+    "laterality": "model",
+    "settings": {
+      "side": "left",
+      "contour": [
+        {
+          "x": 3191,
+          "y": 2465
+        }
+      ],
+      "inward_pixels": 8,
+      "radius": 106
+    },
+    "target": {
+      "type": "ellipse",
+      "rect": {
+        "x": 3020,
+        "y": 2260,
+        "width": 350,
+        "height": 390
+      }
+    },
+    "protections": [
+      {
+        "type": "rectangle",
+        "rect": {
+          "x": 3257,
+          "y": 2180,
+          "width": 105,
+          "height": 500
+        }
+      },
+      {
+        "type": "rectangle",
+        "rect": {
+          "x": 2710,
+          "y": 2180,
+          "width": 300,
+          "height": 550
+        }
+      }
+    ],
+    "views": [
+      "displacement",
+      "grid",
+      "landmarks"
+    ],
+    "bounds": {
+      "contour_request_error_pixels": {
+        "max": 0.25
+      },
+      "anchor_motion_pixels": {
+        "max": 0.15
+      },
+      "invalid_warp_samples": {
+        "max": 0
+      }
+    }
+  },
+  "external-patch": {
+    "source": "darey-45mp.jpg",
+    "kind": "external",
+    "roi": [
+      1850,
+      2300,
+      740,
+      560
+    ],
+    "intent": "Composite a locally adjusted patch over the suit using a feathered gradient blend.",
+    "expected": "Keep the overlapping protection rectangle and all pixels outside the target unchanged. Inspect the seam and remaining local change.",
+    "patch": [
+      1950,
+      2390,
+      520,
+      360
+    ],
+    "target": {
+      "type": "ellipse",
+      "rect": {
+        "x": 2000,
+        "y": 2420,
+        "width": 410,
+        "height": 285
+      }
+    },
+    "protections": [
+      {
+        "type": "rectangle",
+        "rect": {
+          "x": 2250,
+          "y": 2490,
+          "width": 40,
+          "height": 110
+        }
+      }
+    ],
+    "candidate": [
+      "-channel",
+      "RGB",
+      "-evaluate",
+      "multiply",
+      "0.90",
+      "+channel",
+      "-unsharp",
+      "0x1+0.45+0"
+    ],
+    "blend": {
+      "gradient_iterations": 30,
+      "feather_pixels": 8
+    }
+  },
+  "color-correction": {
+    "source": "bengali-bride.jpg",
+    "kind": "global",
+    "roi": [
+      250,
+      250,
+      500,
+      500
+    ],
+    "intent": "Lift shadows and control highlights while increasing color selectively.",
+    "expected": "Measure luminance and chroma change and report any additional clipping.",
+    "adjustments": [
+      {
+        "type": "photographic",
+        "parameters": {
+          "operator": "tone",
+          "shadows": 0.12,
+          "highlights": -0.15
+        }
+      },
+      {
+        "type": "photographic",
+        "parameters": {
+          "operator": "color",
+          "vibrance": 0.1
+        }
+      }
+    ]
+  },
+  "noise-reduction": {
+    "source": "darey-45mp.jpg",
+    "kind": "global",
+    "roi": [
+      2350,
+      3000,
+      512,
+      512
+    ],
+    "intent": "Reduce high-frequency noise on the suit.",
+    "expected": "Reduce high frequency while preserving the woven edge structure for visual review.",
+    "adjustments": [
+      {
+        "type": "photographic",
+        "parameters": {
+          "operator": "detail",
+          "kind": "luminance_noise_reduction",
+          "amount": 0.4,
+          "radius": 1.2
+        }
+      }
+    ],
+    "bounds": {
+      "texture_retention": {
+        "min": 0.4,
+        "max": 0.999
+      }
+    }
+  },
+  "sharpening": {
+    "source": "bonanni.jpg",
+    "kind": "global",
+    "roi": [
+      1860,
+      1620,
+      512,
+      512
+    ],
+    "intent": "Increase fine edge contrast on the face and hat.",
+    "expected": "Increase high-frequency contrast while measuring new output clipping.",
+    "adjustments": [
+      {
+        "type": "photographic",
+        "parameters": {
+          "operator": "detail",
+          "kind": "sharpening",
+          "amount": 0.25,
+          "radius": 0.9
+        }
+      }
+    ],
+    "bounds": {
+      "texture_retention": {
+        "min": 1
+      }
+    }
+  },
+  "export-24mp": {
+    "source": "people-24mp.jpg",
+    "kind": "render",
+    "roi": [
+      400,
+      500,
+      512,
+      512
+    ],
+    "intent": "Measure a cold and warm full-resolution export and a repeat native crop.",
+    "expected": "Cold and warm exports must be byte-identical, and the warm native crop must match the corresponding full export pixels.",
+    "adjustments": [
+      {
+        "type": "exposure",
+        "ev": 0.5
+      },
+      {
+        "type": "photographic",
+        "parameters": {
+          "operator": "tone",
+          "shadows": 0.12,
+          "highlights": -0.15
+        }
+      },
+      {
+        "type": "photographic",
+        "parameters": {
+          "operator": "color",
+          "vibrance": 0.1
+        }
+      },
+      {
+        "type": "photographic",
+        "parameters": {
+          "operator": "detail",
+          "kind": "sharpening",
+          "amount": 0.25,
+          "radius": 0.9
+        }
+      }
+    ]
+  },
+  "export-45mp": {
+    "source": "daphne-huber-45mp.jpg",
+    "kind": "render",
+    "roi": [
+      400,
+      500,
+      512,
+      512
+    ],
+    "intent": "Measure a cold and warm full-resolution export and a repeat native crop.",
+    "expected": "Cold and warm exports must be byte-identical, and the warm native crop must match the corresponding full export pixels.",
+    "adjustments": [
+      {
+        "type": "exposure",
+        "ev": 0.5
+      },
+      {
+        "type": "photographic",
+        "parameters": {
+          "operator": "tone",
+          "shadows": 0.12,
+          "highlights": -0.15
+        }
+      },
+      {
+        "type": "photographic",
+        "parameters": {
+          "operator": "color",
+          "vibrance": 0.1
+        }
+      },
+      {
+        "type": "photographic",
+        "parameters": {
+          "operator": "detail",
+          "kind": "sharpening",
+          "amount": 0.25,
+          "radius": 0.9
+        }
+      }
+    ]
+  },
+  "raw-canon": {
+    "source": "Canon-EOS-R.CR3",
+    "kind": "raw",
+    "roi": [
+      400,
+      500,
+      512,
+      512
+    ],
+    "intent": "Redevelop the Canon CR3 with an additional 0.4 EV.",
+    "expected": "Reopen the stored development and measure native luminance change and output clipping.",
+    "settings": {
+      "exposure_ev": 0.4
+    },
+    "bounds": {
+      "target_luminance_delta": {
+        "min": 0
+      }
+    }
+  },
+  "raw-sony": {
+    "source": "Sony-DSC-R1.SR2",
+    "kind": "raw",
+    "roi": [
+      400,
+      500,
+      512,
+      512
+    ],
+    "intent": "Redevelop the Sony SR2 with an additional 0.4 EV.",
+    "expected": "Reopen the stored development and measure native luminance change and output clipping.",
+    "settings": {
+      "exposure_ev": 0.4
+    },
+    "bounds": {
+      "target_luminance_delta": {
+        "min": 0
+      }
+    }
+  },
+  "makeup-protected-smoothing": {
+    "source": "bengali-bride.jpg",
+    "kind": "retouch",
+    "roi": [
+      285,
+      1045,
+      780,
+      495
+    ],
+    "intent": "Soften the lit cheek on a close-up with dark eye makeup and nose jewelry.",
+    "expected": "Retain visible texture and keep the sampled eye makeup and gold details unchanged.",
+    "settings": {
+      "tool": "skin",
+      "correction": {
+        "type": "smooth",
+        "radius": 9,
+        "amount": 0.3
+      }
+    },
+    "target": {
+      "type": "ellipse",
+      "rect": {
+        "x": 380,
+        "y": 1200,
+        "width": 235,
+        "height": 193
+      }
+    },
+    "protections": [
+      {
+        "type": "rectangle",
+        "rect": {
+          "x": 335,
+          "y": 1060,
+          "width": 655,
+          "height": 140
+        }
+      },
+      {
+        "type": "ellipse",
+        "rect": {
+          "x": 535,
+          "y": 1280,
+          "width": 220,
+          "height": 200
+        }
+      }
+    ],
+    "strength": 0.65,
+    "bounds": {
+      "texture_retention": {
+        "min": 0.7,
+        "max": 0.995
+      }
+    }
+  },
+  "mask-afro-boundary": {
+    "source": "afro.jpg",
+    "kind": "semantic",
+    "roi": [
+      0,
+      0,
+      2592,
+      1166
+    ],
+    "intent": "Resolve the hair along a low-contrast or flyaway boundary with an independently traced coarse silhouette.",
+    "expected": "Report missed hair and background leakage before and after guided refinement.",
+    "reference": {
+      "subject": "only",
+      "region": "hair",
+      "roi": [
+        0,
+        0,
+        2592,
+        1166
+      ],
+      "view_size": [
+        400,
+        180
+      ],
+      "outline": [
+        [
+          204,
+          0
+        ],
+        [
+          174,
+          10
+        ],
+        [
+          159,
+          23
+        ],
+        [
+          151,
+          45
+        ],
+        [
+          148,
+          64
+        ],
+        [
+          146,
+          80
+        ],
+        [
+          148,
+          101
+        ],
+        [
+          143,
+          116
+        ],
+        [
+          153,
+          137
+        ],
+        [
+          160,
+          149
+        ],
+        [
+          177,
+          153
+        ],
+        [
+          196,
+          149
+        ],
+        [
+          206,
+          147
+        ],
+        [
+          198,
+          131
+        ],
+        [
+          196,
+          114
+        ],
+        [
+          201,
+          103
+        ],
+        [
+          200,
+          84
+        ],
+        [
+          212,
+          72
+        ],
+        [
+          226,
+          66
+        ],
+        [
+          241,
+          74
+        ],
+        [
+          252,
+          91
+        ],
+        [
+          260,
+          108
+        ],
+        [
+          265,
+          130
+        ],
+        [
+          263,
+          148
+        ],
+        [
+          273,
+          156
+        ],
+        [
+          297,
+          145
+        ],
+        [
+          308,
+          129
+        ],
+        [
+          318,
+          112
+        ],
+        [
+          326,
+          94
+        ],
+        [
+          327,
+          79
+        ],
+        [
+          321,
+          64
+        ],
+        [
+          317,
+          48
+        ],
+        [
+          309,
+          34
+        ],
+        [
+          297,
+          22
+        ],
+        [
+          287,
+          14
+        ],
+        [
+          267,
+          6
+        ],
+        [
+          249,
+          2
+        ]
+      ],
+      "tolerance_px": 16
+    },
+    "refinement": {
+      "type": "guided",
+      "radius": 24,
+      "epsilon": 0.002
+    },
+    "bounds": {
+      "coarse_iou": {
+        "min": 0.65
+      },
+      "refined_boundary_f": {
+        "min": 0.45
+      }
+    }
+  },
+  "mask-red-flyaway-boundary": {
+    "source": "red-hair-boundary.jpg",
+    "kind": "semantic",
+    "roi": [
+      1363,
+      160,
+      775,
+      1470
+    ],
+    "intent": "Resolve the hair along a low-contrast or flyaway boundary with an independently traced coarse silhouette.",
+    "expected": "Report missed hair and background leakage before and after guided refinement.",
+    "reference": {
+      "subject": "only",
+      "region": "hair",
+      "roi": [
+        1363,
+        160,
+        775,
+        1470
+      ],
+      "view_size": [
+        145,
+        275
+      ],
+      "outline": [
+        [
+          0,
+          0
+        ],
+        [
+          38,
+          0
+        ],
+        [
+          47,
+          15
+        ],
+        [
+          52,
+          29
+        ],
+        [
+          56,
+          47
+        ],
+        [
+          59,
+          61
+        ],
+        [
+          67,
+          76
+        ],
+        [
+          77,
+          96
+        ],
+        [
+          84,
+          113
+        ],
+        [
+          94,
+          126
+        ],
+        [
+          100,
+          140
+        ],
+        [
+          113,
+          158
+        ],
+        [
+          123,
+          182
+        ],
+        [
+          132,
+          206
+        ],
+        [
+          138,
+          226
+        ],
+        [
+          144,
+          253
+        ],
+        [
+          144,
+          274
+        ],
+        [
+          0,
+          274
+        ],
+        [
+          0,
+          121
+        ],
+        [
+          3,
+          99
+        ],
+        [
+          2,
+          79
+        ],
+        [
+          0,
+          54
+        ]
+      ],
+      "tolerance_px": 12
+    },
+    "refinement": {
+      "type": "guided",
+      "radius": 24,
+      "epsilon": 0.002
+    },
+    "bounds": {
+      "coarse_iou": {
+        "min": 0.65
+      },
+      "refined_boundary_f": {
+        "min": 0.45
+      }
+    }
+  },
+  "neck-chroma-feathered": {
+    "source": "marina-7891.jpg",
+    "kind": "retouch",
+    "roi": [
+      1510,
+      1430,
+      525,
+      480
+    ],
+    "intent": "Reduce the same neck color mismatch with an 18-pixel feather.",
+    "expected": "Reduce the chroma difference while holding working luminance and taper the correction at the mask edge.",
+    "settings": {
+      "tool": "skin",
+      "correction": {
+        "type": "chroma_match",
+        "reference": {
+          "type": "region",
+          "mask": "$reference"
+        },
+        "limit": 0.023
+      }
+    },
+    "target": {
+      "type": "ellipse",
+      "rect": {
+        "x": 1610,
+        "y": 1525,
+        "width": 270,
+        "height": 260
+      }
+    },
+    "protections": [
+      {
+        "type": "rectangle",
+        "rect": {
+          "x": 1830,
+          "y": 1540,
+          "width": 32,
+          "height": 25
+        }
+      },
+      {
+        "type": "rectangle",
+        "rect": {
+          "x": 1595,
+          "y": 1750,
+          "width": 70,
+          "height": 100
+        }
+      }
+    ],
+    "reference": {
+      "type": "ellipse",
+      "rect": {
+        "x": 1818,
+        "y": 1090,
+        "width": 142,
+        "height": 114
+      }
+    },
+    "strength": 0.57,
+    "probes": {
+      "reference": [
+        1818,
+        1090,
+        142,
+        114
+      ]
+    },
+    "bounds": {
+      "working_luminance_mae": {
+        "max": 1e-06
+      },
+      "chroma_distance_gain": {
+        "min": 0
+      }
+    },
+    "feather_pixels": 18,
+    "views": [
+      "effect"
+    ]
+  }
+}

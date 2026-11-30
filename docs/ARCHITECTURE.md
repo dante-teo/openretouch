@@ -283,3 +283,95 @@ A separate operator used only the product guide, Photo Retoucher skill, CLI sche
 Schema 8 stores external preparation and candidate records in SQLite. An immutable preparation pins the imported source, revision, processing-stage key and crop. The project writes the public manifest and checksummed image, mask and reference files under `external/<preparation-id>/`. Paths are relative so projects can be moved. Separate premultiplied linear Rec.2020 RGBA32F files preserve the exact input crop and each imported candidate after orientation and ICC conversion. These files are little-endian, row-major and independent of the original external file or program.
 
 An `external_patch` adjustment refers to a preparation and candidate. The graph stores its editable masks, opacity, operation strength, translation and restoration. Candidate content and placement describe how imported pixel coordinates map to the operation's native stage. The renderer constrains every write to the intersecting patch coverage, exclusions and protections. Zero coverage takes the unchanged pixel path before output resizing, conversion or lossy encoding. Gradient blending holds pixels outside the support fixed. Restoration reads the saved float input. Rendering, reopening and export use local project files.
+
+## R7 photographic quality benchmark
+
+The [fixture manifest](../spikes/benchmark/corpus.json) pins 34 photographic originals by SHA-256 with their creator or source archive, original URL, and license. It includes 24 and 45 MP portraits, studio and outdoor light, varied skin tones, fine and textured hair, makeup and jewelry, full figures, overlapping subjects, JPEG and PNG, and nine RAW formats. The RAW photographs exercise camera development on real scene detail. The JPEG and PNG photographs supply the portrait cases. Keep source photos, models, benchmark projects and generated images under `target/` or another directory outside Git. If you distribute evidence, retain the fixture attribution, identify your edits, and follow the source license's terms for derivative images.
+
+[Case recipes](../spikes/benchmark/cases.json) give the source, native rectangle, edit intent, operation parameters, and target and protection regions. The runner also uses the [R3 hand-traced masks](../spikes/vision/r3-references.json) and R3's IoU, leakage and boundary-F calculation. IoU measures overlap divided by the combined area of the prediction and trace. Boundary F measures how well the edges line up within the given tolerance. The guide radius and boundary tolerances are in original source pixels. The two newer hair traces describe visible coarse boundaries. They include ambiguity at individual strands and are suitable for comparing runs against the same trace.
+
+### Run and compare
+
+Use the [Apple Silicon vision setup](PRODUCT.md#analyze-subjects-on-apple-silicon), RawTherapee 5.13 as described in [RAW development](PRODUCT.md#develop-camera-raw), ImageMagick 7 with 16-bit support, and Python 3.12 with Pillow 12.2.0 and NumPy 2.5.5. The latter two packages also support the R3 validation script. For a release replay, build the CLI from tag `v0.3.0` at `67ef340a640098bd3e95cfae783d406250ae9090`. Build the vision worker from the same source and use the pinned CPU models. Run the benchmark script from a checkout that contains R7. A detached worktree lets you build the release without moving your current branch.
+
+```sh
+release_src=target/r7-release-source
+git worktree add --detach "$release_src" v0.3.0
+cargo build --release --locked --manifest-path "$release_src/Cargo.toml"
+
+uv pip install --python target/r3-vision-venv/bin/python \
+  'pillow==12.2.0' 'numpy==2.5.5'
+benchmark_python=target/r3-vision-venv/bin/python
+benchmark=spikes/benchmark/benchmark.py
+release_cli=$release_src/target/release/openretouch
+
+"$benchmark_python" "$benchmark" list
+"$benchmark_python" "$benchmark" fetch target/r7-fixtures
+"$benchmark_python" "$benchmark" run \
+  --cli "$release_cli" --engine-commit "$(git rev-parse 'v0.3.0^{commit}')" \
+  --fixtures target/r7-fixtures --vision-config target/r7-vision.json \
+  --output target/r7-release-replay
+"$benchmark_python" "$benchmark" compare target/r7-release-replay/results.json \
+  --output target/r7-release-replay-comparison.json
+```
+
+Set `OPENRETOUCH_RAWTHERAPEE` if RawTherapee is outside its usual install location. The vision JSON follows the existing [vision-config contract](PRODUCT.md#analyze-subjects-on-apple-silicon). Relative runtime paths in that JSON resolve from its directory. Add repeatable `--case NAME` flags for a focused run. Add `--fetch` to fill missing fixture files as part of a run. A corrupt local original fails verification and is left in place for inspection.
+
+```sh
+"$benchmark_python" "$benchmark" run --cli "$release_cli" \
+  --fixtures target/r7-fixtures --case heal-auto --case external-patch \
+  --output target/r7-repair-replay
+"$benchmark_python" "$benchmark" compare target/r7-repair-replay/results.json \
+  --output target/r7-repair-comparison.json
+```
+
+The checked-in [v0.3.0 results](../spikes/benchmark/baseline-v0.3.0.json) are the original comparison point. Each run and comparison writes to a new path. Compare uses that file by default and resolves input compatibility from the case recipe, source checksum and measurement protocol. A partial run leaves the remaining checks unevaluated in the comparison. Use a new baseline filename and an explicit `--baseline` if a future suite needs an additional reference point.
+
+A tolerance file can adjust the threshold for labeling numerical deltas. For example, the following file sets a general mask tolerance and gives the neck case its own. Case overrides take precedence, and the threshold is the greater of the absolute tolerance and the baseline magnitude times the relative tolerance. A newly failed fixed check still appears as a regression.
+
+```json
+{
+  "metrics": {"refined_iou": {"absolute": 0.005}},
+  "cases": {"mask-neck": {"refined_iou": {"absolute": 0.01}}}
+}
+```
+
+Run writes the results it could collect and returns a nonzero exit status when a case or corpus check fails, is unsupported, or could not run. The five known quality misses make a v0.3.0 replay exit nonzero even when every case runs. Compare returns nonzero for a new regression, including loss of support for a case that ran at baseline and missed a quality check. Inspect both the case status and its individual checks. A case can meet its fixed quality and correctness bounds while an individual timing check exceeds tolerance.
+
+For a focused timing replay, include the cases that previously ran on the same photo. For example, add both `--case export-45mp` and `--case mask-lips` to match the original warmup for `mask-lips`. The runner executes the export first. A replay with only `--case mask-lips` can compare its mask measurements while its timings are marked `unevaluated`. The case record stores this order in `timing_predecessors`. For older results, compare uses available numbered CLI receipts to recover the order.
+
+### Read the evidence
+
+Start with `cases-contact.jpg` and `corpus-contact.jpg`. Open a case's `native-before.png` and `native-after.png` at 100% for 16-bit source pixels. `native-pair.png` is the same rectangle side by side in 8-bit for viewing. In `regions.png`, green marks the intended support and red marks hard protection. The difference map for edits applies the same gain to every case. Semantic difference images show over-coverage in red, agreement in green, and misses in blue. Donor rankings, frequency bands, and deformation grids are included where the CLI supplies them. Paths in `results.json` are relative to the captured output directory, identified by `evidence_root` relative to the repository. Case and CLI receipts pin source and photo IDs, revision IDs, operation IDs, mask IDs and the native crop. Check the evidence SHA-256 before using images copied from another run.
+
+- **Correctness checks** include exact 16-bit equality in the sampled hard protections and around the intended support, revision preservation for rejected reshapes, valid warp samples, and byte-identical repeat export. Every declared hard-protection mask must cover at least one pixel in the sampled ROI. The ROI surrounds the edit. The separate renderer report checks whether its reported changed bounds fit inside that ROI. Geometry reports requested versus achieved displacement and anchor motion. A scanline comparison independently estimates the rendered horizontal shift where the local texture supports it.
+- **Quality indicators** include coarse and refined mask IoU, leakage and boundary F, mean OKLab chroma change in the target, chroma distance to the pinned skin sample, linear luminance, clipping, and fine-texture amplitude. Texture retention is the ratio of mean absolute four-neighbor linear-luminance Laplacians. Donor correlation compares two local high-frequency neighborhoods and can flag a copied pattern. The boundary metric is the 95th percentile of the change in luminance step across neighboring pixels that cross the intended support edge. For flyaways the contrast compares the traced center with two nearby side bands. These are local indicators to inspect alongside the photographic evidence.
+- **Performance measurements** record CLI wall time and peak RSS, worker-reported inference breakdown and peak memory, mask resolve and guided refinement, retouch and audit commands, native crops, and full 16-bit PNG exports. The runner records machines, operating systems, tool versions, binary and model identities, and resource settings. A cold render starts with an empty OpenRetouch disk cache. The OS file cache is left in its normal state. The warm crop runs with a 64 MiB renderer budget and is checked against the same crop from the full export. Times include CLI and encoding overhead and are single samples. Compare only labels performance improvements or regressions under matching host and execution conditions.
+- **Visual assessment** covers makeup, texture, fine strands, repeated donor patterns, patch transitions, and contour or background changes in the images. The numerical results leave this open for review. An excellent number on one indicator can accompany a visible artifact in the same ROI.
+
+### v0.3.0 observations
+
+The release run executed all 36 cases. Thirty-one met their fixed checks. Five missed a quality check, and their results retain the measured values and evidence paths.
+
+- The two hair-boundary cases finished at boundary F of 0.264 for curls and 0.418 for red flyaways. Guided refinement helped the left-person outline from 0.466 to 0.552 and reduced the lip boundary result from 0.819 to 0.750. Inspect the overlays before relying on a refined mask at fine boundaries.
+- The two skin-smoothing recipes increased the fine-texture measure by 6.8% and 6.3%, respectively. The native bride comparison shows a subtle change and the sampled protections stayed exact. The texture result flags a missed smoothing target.
+- The narrow neck inpaint reduced strand contrast from 0.01115 to 0.00018. At the cheek boundary, point-donor healing left a faint line and changed the traced contrast from 0.00220 dark to 0.00530 bright. The absolute contrast check exposes that reversal.
+- Neck color matching reduced the measured chroma distance from 0.0213 to 0.0084. Its hard-edged recipe left a visible oval transition. The 18-pixel feather softened that transition and reduced the distance to 0.0105. Automatic forehead healing reduced spot contrast from 0.0401 to 0.0209 and registered a 0.998 correlation with the donor detail, which flags how closely the repair copied its source texture.
+- The feathered external patch left all 4,400 sampled protected pixels and 322,122 sampled pixels outside the target unchanged. All four contour edits met their fixed displacement and protected-pixel checks.
+
+The capture used an Apple M1 Max with 32 GiB RAM and macOS 27.0.1. Both full exports were byte-identical across cold and warm runs, and the warm native crops matched their corresponding full-export pixels.
+
+| Workload | Cold full export | Cold peak RSS | Warm full export | Warm 512 × 512 crop |
+| --- | ---: | ---: | ---: | ---: |
+| 24 MP | 2.83 s | 1.53 GiB | 1.14 s | 0.31 s |
+| 45 MP | 10.67 s | 2.79 GiB | 2.28 s | 0.53 s |
+
+The 45 MP cold crop took 10.97 s, close to the full export time. The warm crop used 20.9 MiB peak RSS. The largest measured cost in this workload was preparing the uncached image stages, which affected the small first crop as well as full export.
+
+### Verification after the comparison fixes
+
+The December 1, 2026 full replay verified all 34 fixture checksums and ran all 36 cases. Every previously recorded quality and correctness value matched. The same five cases missed their quality thresholds, and all 29 new per-mask coverage checks passed. Focused checks also confirmed that loss of vision support fails comparison and that a different cache warmup leaves timing checks unevaluated.
+
+The full comparison flagged 20 timing checks over tolerance, mostly in vision, with matching CLI and vision-worker checksums and recorded settings. Several checks share an inference result from the same photo. For example, the SAM encoder measurement went from 1.095 s to 1.467 s for the analysis shared by the lips, neck, and face cases. Check the individual timing results before counting how many operations slowed down. Repeat the timing comparison with the same workload order when a release decision depends on the result.
+
+Run `"$benchmark_python" -m unittest discover -s spikes/benchmark` to check the benchmark logic. Use the full replay to verify image results and timings. For prompted subjects, hard protections, and preset synchronization, run the validator in [R3 vision and mask validation](#r3-vision-and-mask-validation).

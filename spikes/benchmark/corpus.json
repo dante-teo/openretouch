@@ -1,0 +1,473 @@
+{
+  "photos": {
+    "Canon-5D-Mark-IV.CR2": {
+      "source": "https://github.com/tellodaniel/revelraw-sample-raw-files/blob/main/README.md",
+      "original": "https://github.com/tellodaniel/revelraw-sample-raw-files/releases/download/v1/Canon-5D-Mark-IV.CR2",
+      "author": "Original raw.pixls.us contributor",
+      "license": "CC0-1.0",
+      "license_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "sha256": "02b23f9cc6dc4c99fb39aa4d1f65ac227804d06461ac1bd0f842aa2f3beb8fe4",
+      "coverage": [
+        "RAW",
+        "camera format workload"
+      ],
+      "archive_id": 983,
+      "archive": "https://raw.pixls.us/",
+      "mirror_curator": "tellodaniel"
+    },
+    "Canon-EOS-R.CR3": {
+      "source": "https://github.com/tellodaniel/revelraw-sample-raw-files/blob/main/README.md",
+      "original": "https://github.com/tellodaniel/revelraw-sample-raw-files/releases/download/v1/Canon-EOS-R.CR3",
+      "author": "Original raw.pixls.us contributor",
+      "license": "CC0-1.0",
+      "license_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "sha256": "cfd118af4477ef37538eb953421572a7a5c80694e59764049223107cc0c9ae83",
+      "coverage": [
+        "RAW",
+        "camera format workload"
+      ],
+      "archive_id": 4611,
+      "archive": "https://raw.pixls.us/",
+      "mirror_curator": "tellodaniel"
+    },
+    "Fujifilm-X-T4.RAF": {
+      "source": "https://github.com/tellodaniel/revelraw-sample-raw-files/blob/main/README.md",
+      "original": "https://github.com/tellodaniel/revelraw-sample-raw-files/releases/download/v1/Fujifilm-X-T4.RAF",
+      "author": "Original raw.pixls.us contributor",
+      "license": "CC0-1.0",
+      "license_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "sha256": "871836938ffa695f4c41765ddb107c2703ce755f7f3ced7e10f9e04746f1734e",
+      "coverage": [
+        "RAW",
+        "camera format workload"
+      ],
+      "archive_id": 3918,
+      "archive": "https://raw.pixls.us/",
+      "mirror_curator": "tellodaniel"
+    },
+    "Nikon-Z6.NEF": {
+      "source": "https://github.com/tellodaniel/revelraw-sample-raw-files/blob/main/README.md",
+      "original": "https://github.com/tellodaniel/revelraw-sample-raw-files/releases/download/v1/Nikon-Z6.NEF",
+      "author": "Original raw.pixls.us contributor",
+      "license": "CC0-1.0",
+      "license_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "sha256": "8ca94584578b35a422744c1a610174ce37df0691588edfdecaec3111b3fbbb02",
+      "coverage": [
+        "RAW",
+        "camera format workload"
+      ],
+      "archive_id": 3581,
+      "archive": "https://raw.pixls.us/",
+      "mirror_curator": "tellodaniel"
+    },
+    "OM-System-OM-1.ORF": {
+      "source": "https://github.com/tellodaniel/revelraw-sample-raw-files/blob/main/README.md",
+      "original": "https://github.com/tellodaniel/revelraw-sample-raw-files/releases/download/v1/OM-System-OM-1.ORF",
+      "author": "Original raw.pixls.us contributor",
+      "license": "CC0-1.0",
+      "license_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "sha256": "bf2eef6becc0851e48231617c3e2eac27a2cdb44c75b93035c561d837952c18b",
+      "coverage": [
+        "RAW",
+        "camera format workload"
+      ],
+      "archive_id": 5283,
+      "archive": "https://raw.pixls.us/",
+      "mirror_curator": "tellodaniel"
+    },
+    "Panasonic-G9.RW2": {
+      "source": "https://github.com/tellodaniel/revelraw-sample-raw-files/blob/main/README.md",
+      "original": "https://github.com/tellodaniel/revelraw-sample-raw-files/releases/download/v1/Panasonic-G9.RW2",
+      "author": "Original raw.pixls.us contributor",
+      "license": "CC0-1.0",
+      "license_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "sha256": "cfb015a89d7af92306328868e6d87ac7974c427612608016821dfb336e8e3faa",
+      "coverage": [
+        "RAW",
+        "camera format workload"
+      ],
+      "archive_id": 3219,
+      "archive": "https://raw.pixls.us/",
+      "mirror_curator": "tellodaniel"
+    },
+    "Ricoh-GR-III.DNG": {
+      "source": "https://github.com/tellodaniel/revelraw-sample-raw-files/blob/main/README.md",
+      "original": "https://github.com/tellodaniel/revelraw-sample-raw-files/releases/download/v1/Ricoh-GR-III.DNG",
+      "author": "Original raw.pixls.us contributor",
+      "license": "CC0-1.0",
+      "license_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "sha256": "05513ee72f7cac4165534c9f64995412084f414a033c80c473c79fd94154292e",
+      "coverage": [
+        "RAW",
+        "camera format workload"
+      ],
+      "archive_id": 3115,
+      "archive": "https://raw.pixls.us/",
+      "mirror_curator": "tellodaniel"
+    },
+    "Sony-DSC-R1.SR2": {
+      "source": "https://github.com/tellodaniel/revelraw-sample-raw-files/blob/main/README.md",
+      "original": "https://github.com/tellodaniel/revelraw-sample-raw-files/releases/download/v1/Sony-DSC-R1.SR2",
+      "author": "Original raw.pixls.us contributor",
+      "license": "CC0-1.0",
+      "license_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "sha256": "921c5f2513dd1671a9089e73fc778fc3573bc4cb70a3a555d0414661d0e62274",
+      "coverage": [
+        "RAW",
+        "camera format workload"
+      ],
+      "archive_id": 3221,
+      "archive": "https://raw.pixls.us/",
+      "mirror_curator": "tellodaniel"
+    },
+    "Sony-a7III.ARW": {
+      "source": "https://github.com/tellodaniel/revelraw-sample-raw-files/blob/main/README.md",
+      "original": "https://github.com/tellodaniel/revelraw-sample-raw-files/releases/download/v1/Sony-a7III.ARW",
+      "author": "Original raw.pixls.us contributor",
+      "license": "CC0-1.0",
+      "license_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "sha256": "250784580ea527442c09004417bb0eead484f2bf3ee8f9121a776ac65bb50d0f",
+      "coverage": [
+        "RAW",
+        "camera format workload"
+      ],
+      "archive_id": 2414,
+      "archive": "https://raw.pixls.us/",
+      "mirror_curator": "tellodaniel"
+    },
+    "african-portrait.jpg": {
+      "source": "https://commons.wikimedia.org/wiki/File:African_woman_portrait.jpg",
+      "original": "https://upload.wikimedia.org/wikipedia/commons/4/44/African_woman_portrait.jpg",
+      "author": "Danotech",
+      "license": "CC BY-SA 4.0",
+      "license_url": "https://creativecommons.org/licenses/by-sa/4.0",
+      "sha256": "807f74dbb7f1218a1a72d667186e10a8ea76b8f562fc8ac359f8902a691c94dc",
+      "coverage": [
+        "statue",
+        "complex background",
+        "dappled light"
+      ]
+    },
+    "afro.jpg": {
+      "source": "https://commons.wikimedia.org/wiki/File:Woman_with_afro-textured_hair.jpg",
+      "original": "https://upload.wikimedia.org/wikipedia/commons/e/e5/Woman_with_afro-textured_hair.jpg",
+      "author": "Max Bosio from Santo Domingo  D.R., Republica Dominicana",
+      "license": "CC BY 2.0",
+      "license_url": "https://creativecommons.org/licenses/by/2.0",
+      "sha256": "6cc6ba94dc2993641e861655c1f9e78b58ccd55252bcb318a6c7b8d6e5fe8ca9",
+      "coverage": [
+        "complex hair boundary",
+        "portrait"
+      ]
+    },
+    "alex.png": {
+      "source": "https://commons.wikimedia.org/wiki/File:Alex_Frangi_2016_square.png",
+      "original": "https://upload.wikimedia.org/wikipedia/commons/a/a0/Alex_Frangi_2016_square.png?download=1",
+      "author": "Afrangi",
+      "license": "CC BY-SA 4.0",
+      "license_url": "https://creativecommons.org/licenses/by-sa/4.0",
+      "sha256": "defe22972bc96fcf1e107b5b25f3b2bc6e54f9c49483d6a8b415ccd9b537765d",
+      "coverage": [
+        "PNG",
+        "portrait",
+        "eyewear"
+      ]
+    },
+    "apollo-11.jpg": {
+      "source": "https://commons.wikimedia.org/wiki/File:Apollo_11_Prime_Crew_-_GPN-2000-001164_-_Ap11-s69-31740.jpg",
+      "original": "https://upload.wikimedia.org/wikipedia/commons/6/61/Apollo_11_Prime_Crew_-_GPN-2000-001164_-_Ap11-s69-31740.jpg",
+      "author": "NASA",
+      "license": "Public domain (NASA, US)",
+      "sha256": "ce7e3ce76a5db537beeae3aaaf60931ff9cff51a617945b410b502d0dc8cc0b4",
+      "coverage": [
+        "overlapping people",
+        "uniforms"
+      ],
+      "license_url": "https://www.nasa.gov/nasa-brand-center/images-and-media/"
+    },
+    "bengali-bride.jpg": {
+      "source": "https://commons.wikimedia.org/wiki/File:Bengali_Hindu_wedding_DSCN1106_02.jpg",
+      "original": "https://upload.wikimedia.org/wikipedia/commons/5/52/Bengali_Hindu_wedding_DSCN1106_02.jpg",
+      "author": "Sumita Roy Dutta",
+      "license": "CC BY-SA 4.0",
+      "license_url": "https://creativecommons.org/licenses/by-sa/4.0",
+      "sha256": "97de682fe1e9a4b8607645358d034236d381d7a9268ec5fc703eca3a3cd30fa6",
+      "coverage": [
+        "makeup",
+        "jewelry",
+        "close-up"
+      ]
+    },
+    "bonanni.jpg": {
+      "source": "https://commons.wikimedia.org/wiki/File:Bonanni_portrait.jpg",
+      "original": "https://upload.wikimedia.org/wikipedia/commons/e/e2/Bonanni_portrait.jpg",
+      "author": "Jorge Jaramillo",
+      "license": "CC BY-SA 4.0",
+      "license_url": "https://creativecommons.org/licenses/by-sa/4.0",
+      "sha256": "f2ae0070e9a750e81326bede98dcdd33b7a76fd3e6438357c01ffe092225877e",
+      "coverage": [
+        "freckles",
+        "half-length",
+        "hat",
+        "necklace",
+        "natural light"
+      ]
+    },
+    "daphne-huber-45mp.jpg": {
+      "source": "https://commons.wikimedia.org/wiki/File:Daphne_Huber_Portrait.jpg",
+      "author": "NASA/Aubrey Gemignani",
+      "license": "Public domain (NASA, US)",
+      "sha256": "8d70d21183e939197ec8c656bf0fcf98fba94b7e088ad6d4e2a2d06a38cb9052",
+      "original": "https://upload.wikimedia.org/wikipedia/commons/b/b2/Daphne_Huber_Portrait.jpg",
+      "coverage": [
+        "45MP",
+        "studio portrait",
+        "neck",
+        "hair",
+        "makeup"
+      ],
+      "license_url": "https://www.nasa.gov/nasa-brand-center/images-and-media/"
+    },
+    "darey-45mp.jpg": {
+      "source": "https://commons.wikimedia.org/wiki/File:Darey_Portrait_8825.jpg",
+      "author": "Kelechi Amadi-Obi",
+      "license": "CC BY-SA 4.0",
+      "license_url": "https://creativecommons.org/licenses/by-sa/4.0/",
+      "sha256": "dff067198f9c8a2a703470e748bdee3e85737a2897886d227537651eaf1603a1",
+      "original": "https://upload.wikimedia.org/wikipedia/commons/c/ca/Darey_Portrait_8825.jpg",
+      "coverage": [
+        "45MP",
+        "short hair",
+        "formal clothing",
+        "studio portrait"
+      ]
+    },
+    "freckles-close.jpg": {
+      "source": "https://commons.wikimedia.org/wiki/File:FrecklesCloseup.jpg",
+      "original": "https://upload.wikimedia.org/wikipedia/commons/8/82/FrecklesCloseup.jpg",
+      "author": "Rei (talk · contribs)",
+      "license": "CC BY 2.5",
+      "license_url": "https://creativecommons.org/licenses/by/2.5",
+      "sha256": "2a941ba874fc1a1bb17affd739e049d93049c53ebd91250fb670f4c0fb491280",
+      "coverage": [
+        "close-up",
+        "freckles",
+        "native small image"
+      ]
+    },
+    "freckles.jpg": {
+      "source": "https://commons.wikimedia.org/wiki/File:Freckles_(14052401039).jpg",
+      "original": "https://upload.wikimedia.org/wikipedia/commons/e/e0/Freckles_%2814052401039%29.jpg",
+      "author": "Lies Thru a Lens",
+      "license": "CC BY 2.0",
+      "license_url": "https://creativecommons.org/licenses/by/2.0",
+      "sha256": "8680c2743fab53ce81d8365cf22ed5c546362472e2c17381a108dde08b2df934",
+      "coverage": [
+        "freckles",
+        "portrait"
+      ]
+    },
+    "front-portrait.jpg": {
+      "source": "https://commons.wikimedia.org/wiki/File:Portrait_2024.jpg",
+      "original": "https://upload.wikimedia.org/wikipedia/commons/8/8a/Portrait_2024.jpg",
+      "author": "MarieClaudeGendron2",
+      "license": "CC0",
+      "license_url": "http://creativecommons.org/publicdomain/zero/1.0/deed.en",
+      "sha256": "50b3f431675b55d53fefa13451d734af13988c43585a5236c39b2644a47a4f07",
+      "coverage": [
+        "frontal portrait",
+        "portrait"
+      ]
+    },
+    "geoffrey.jpg": {
+      "source": "https://commons.wikimedia.org/wiki/File:Geoffrey_Secco.jpg",
+      "original": "https://upload.wikimedia.org/wikipedia/commons/e/e5/Geoffrey_Secco.jpg",
+      "author": "Elodie Venevongsos",
+      "license": "CC BY 3.0",
+      "license_url": "https://creativecommons.org/licenses/by/3.0",
+      "sha256": "1bf01d0c82ea3df698a554bd7e135f10583ac1f877464ac88b1b285c77b82bf4",
+      "coverage": [
+        "instrument",
+        "posing",
+        "outdoor"
+      ]
+    },
+    "glasses.jpg": {
+      "source": "https://commons.wikimedia.org/wiki/File:David_Packer_Portr%C3%A4t.jpg",
+      "original": "https://upload.wikimedia.org/wikipedia/commons/e/ed/David_Packer_Portr%C3%A4t.jpg",
+      "author": "HalloDeinPraesident",
+      "license": "CC BY-SA 4.0",
+      "license_url": "https://creativecommons.org/licenses/by-sa/4.0",
+      "sha256": "e606a054f8ad32c1fccd91e099700a03e06feecaf98f1705db31979a3dba4a2b",
+      "coverage": [
+        "eyewear",
+        "beard",
+        "portrait"
+      ]
+    },
+    "lucy-hassell.jpg": {
+      "source": "https://commons.wikimedia.org/wiki/File:007_Elite_marathon_runner_Lucy_Hassell_-_English_professional_woman_athlete.jpg",
+      "original": "https://upload.wikimedia.org/wikipedia/commons/f/f6/007_Elite_marathon_runner_Lucy_Hassell_-_English_professional_woman_athlete.jpg",
+      "author": "Marek Ślusarczyk",
+      "license": "CC BY 3.0",
+      "license_url": "https://creativecommons.org/licenses/by/3.0/",
+      "sha256": "d3d4473dc44fd6f2d36beb1c4a916d95ea248ec19bc1b480a0a72fc984c93ea7",
+      "coverage": [
+        "full figure",
+        "side view",
+        "running",
+        "crowd",
+        "busy background"
+      ]
+    },
+    "marina-5176.jpg": {
+      "source": "https://commons.wikimedia.org/wiki/File:Kindai_Mahjong_Swimsuit_Festival_(September_22,_2024)IMG_5176.jpg",
+      "original": "https://upload.wikimedia.org/wikipedia/commons/1/1b/Kindai_Mahjong_Swimsuit_Festival_%28September_22%2C_2024%29IMG_5176.jpg",
+      "author": "Bject",
+      "license": "CC BY 4.0",
+      "license_url": "https://creativecommons.org/licenses/by/4.0/",
+      "sha256": "b99db53a289e588ebf6d0f3256b460f0936a2825824c94661d2170844f2fdfe8",
+      "coverage": [
+        "24MP",
+        "waist contour",
+        "standing"
+      ]
+    },
+    "marina-5308.jpg": {
+      "source": "https://commons.wikimedia.org/wiki/File:Kindai_Mahjong_Swimsuit_Festival_(September_22,_2024)IMG_5308.jpg",
+      "original": "https://upload.wikimedia.org/wikipedia/commons/9/98/Kindai_Mahjong_Swimsuit_Festival_%28September_22%2C_2024%29IMG_5308.jpg",
+      "author": "Bject",
+      "license": "CC BY 4.0",
+      "license_url": "https://creativecommons.org/licenses/by/4.0/",
+      "sha256": "9f7cf70d2b9ef8e36079e1e79d0f606d305a05bc204fabfe9d97fa4b7f20eddd",
+      "coverage": [
+        "24MP",
+        "makeup",
+        "occlusion",
+        "upper body"
+      ]
+    },
+    "marina-7885.jpg": {
+      "source": "https://commons.wikimedia.org/wiki/File:Kindai_Mahjong_Swimsuit_Festival_New_IMG_7885.jpg",
+      "original": "https://upload.wikimedia.org/wikipedia/commons/c/c4/Kindai_Mahjong_Swimsuit_Festival_New_IMG_7885.jpg",
+      "author": "Bject",
+      "license": "CC BY-SA 4.0",
+      "license_url": "https://creativecommons.org/licenses/by-sa/4.0/",
+      "sha256": "929c7ff260552e7a67996d9d94689f350b8f35a1acc57e0c388fa1916784baed",
+      "coverage": [
+        "24MP",
+        "makeup",
+        "upper arm",
+        "background edges"
+      ]
+    },
+    "marina-7891.jpg": {
+      "source": "https://commons.wikimedia.org/wiki/File:Kindai_Mahjong_Swimsuit_Festival_New_IMG_7891.jpg",
+      "original": "https://upload.wikimedia.org/wikipedia/commons/5/54/Kindai_Mahjong_Swimsuit_Festival_New_IMG_7891.jpg",
+      "author": "Bject",
+      "license": "CC BY-SA 4.0",
+      "license_url": "https://creativecommons.org/licenses/by-sa/4.0/",
+      "sha256": "a7a7d3991ebc4732377e866df00e801a1f0258006efc5f7eef494f3f4b591ffc",
+      "coverage": [
+        "24MP",
+        "makeup",
+        "skin texture",
+        "flyaways",
+        "uneven complexion",
+        "reclining"
+      ]
+    },
+    "nikah.jpg": {
+      "source": "https://commons.wikimedia.org/wiki/File:Bride_at_Nikah.jpg",
+      "original": "https://upload.wikimedia.org/wikipedia/commons/3/36/Bride_at_Nikah.jpg",
+      "author": "Lee Jordan from Birmingham, England",
+      "license": "CC BY-SA 2.0",
+      "license_url": "https://creativecommons.org/licenses/by-sa/2.0",
+      "sha256": "f71540684d8945273d0575c318487aa437b21a6f6399a7cb5547739e428a8799",
+      "coverage": [
+        "makeup",
+        "jewelry",
+        "partial facial occlusion"
+      ]
+    },
+    "people-24mp.jpg": {
+      "source": "https://commons.wikimedia.org/wiki/File:People_photography.jpg",
+      "author": "Praveenapraviii",
+      "license": "CC0-1.0",
+      "sha256": "fa353e8de9f50b3c73e7192230a06fd75537e66a86ca7a813d3226248178c6cc",
+      "original": "https://upload.wikimedia.org/wikipedia/commons/8/85/People_photography.jpg",
+      "coverage": [
+        "24MP",
+        "multiple people",
+        "face occlusion",
+        "full figure",
+        "outdoor"
+      ],
+      "license_url": "https://creativecommons.org/publicdomain/zero/1.0/"
+    },
+    "portrait.jpg": {
+      "source": "https://commons.wikimedia.org/wiki/File:Portrait_(CreativeCommons).jpg",
+      "original": "https://upload.wikimedia.org/wikipedia/commons/5/56/Portrait_%28CreativeCommons%29.jpg",
+      "author": "Wendelin Jacober",
+      "license": "CC0",
+      "license_url": "http://creativecommons.org/publicdomain/zero/1.0/deed.en",
+      "sha256": "d237bbf13f886b69a376aad00836403dafdb8a6be0062dc98a50e1a6c7b32a48",
+      "coverage": [
+        "portrait",
+        "lighting"
+      ]
+    },
+    "rear-dress.jpg": {
+      "source": "https://commons.wikimedia.org/wiki/File:A_nice_red_Jump_dress_(Titanic_inspiration)_back_view.jpg",
+      "author": "~ggvic~",
+      "license": "CC BY 2.0",
+      "license_url": "https://creativecommons.org/licenses/by/2.0/",
+      "sha256": "0b9f7726f34ba54356ca149914e1e5305e172c891ba218d0a4db22b0668d3d93",
+      "original": "https://upload.wikimedia.org/wikipedia/commons/0/0c/A_nice_red_Jump_dress_%28Titanic_inspiration%29_back_view.jpg",
+      "coverage": [
+        "rear view",
+        "cropped-out face",
+        "clothing"
+      ]
+    },
+    "red-hair-boundary.jpg": {
+      "source": "https://commons.wikimedia.org/wiki/File:Wild_%26_red_hair_day.jpg",
+      "original": "https://upload.wikimedia.org/wikipedia/commons/c/c3/Wild_%26_red_hair_day.jpg",
+      "author": "Eddy Van 3000",
+      "license": "CC BY-SA 2.0",
+      "license_url": "https://creativecommons.org/licenses/by-sa/2.0",
+      "sha256": "c9f50e8eef83269d5fd809e9ebbe5395570b940a19171fbcc30fe2a9769255cc",
+      "coverage": [
+        "high contrast",
+        "fine hair",
+        "freckles"
+      ]
+    },
+    "redhead.jpg": {
+      "source": "https://commons.wikimedia.org/wiki/File:Woman_redhead_natural_portrait_1.jpg",
+      "original": "https://upload.wikimedia.org/wikipedia/commons/0/03/Woman_redhead_natural_portrait_1.jpg",
+      "author": "dusdin on flickr, cropped by Gridge",
+      "license": "CC BY 2.0",
+      "license_url": "https://creativecommons.org/licenses/by/2.0",
+      "sha256": "52ab54d298f673fcdafb8d2dc6f817dcf0a6d9b115dcdab7f4d52bb05e1d29df",
+      "coverage": [
+        "freckles",
+        "close-up",
+        "red hair"
+      ]
+    },
+    "saxophone.jpg": {
+      "source": "https://commons.wikimedia.org/wiki/File:Close_up_of_Joeseph_Wakefield_playing_the_saxophone_(9f658135-f256-4dbf-a6e5-a33c886c57d7).jpg",
+      "original": "https://upload.wikimedia.org/wikipedia/commons/c/c3/Close_up_of_Joeseph_Wakefield_playing_the_saxophone_%289f658135-f256-4dbf-a6e5-a33c886c57d7%29.jpg",
+      "author": "NPS Photo",
+      "license": "Public domain",
+      "license_url": "https://commons.wikimedia.org/wiki/File:Close_up_of_Joeseph_Wakefield_playing_the_saxophone_(9f658135-f256-4dbf-a6e5-a33c886c57d7).jpg",
+      "sha256": "3e2389b8260e4642c0c125c653862fdea9de52b905f9d5d5a15fcf6acbd2dd55",
+      "coverage": [
+        "foreground occlusion",
+        "stone background",
+        "daylight"
+      ]
+    }
+  }
+}
