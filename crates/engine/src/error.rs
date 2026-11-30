@@ -12,6 +12,9 @@ pub enum ErrorCode {
     Unsupported,
     InvalidProject,
     InvalidImage,
+    StaleMask,
+    MaskNeedsReview,
+    Inference,
     InvalidGraph,
     RevisionConflict,
     RequestConflict,
@@ -33,8 +36,10 @@ impl ErrorCode {
             | Self::RevisionConflict
             | Self::RequestConflict
             | Self::OutputCollision
-            | Self::JobConflict => 4,
-            Self::Unsupported => 5,
+            | Self::JobConflict
+            | Self::StaleMask
+            | Self::MaskNeedsReview => 4,
+            Self::Unsupported | Self::Inference => 5,
             Self::InvalidProject | Self::InvalidImage | Self::SourceModified => 6,
             Self::Canceled => 7,
             Self::Io | Self::Database | Self::Internal => 1,
@@ -49,6 +54,8 @@ pub struct Error {
     pub message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub job_id: Option<uuid::Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub region_state: Option<crate::RegionState>,
 }
 
 impl Error {
@@ -57,7 +64,13 @@ impl Error {
             code,
             message: message.into(),
             job_id: None,
+            region_state: None,
         }
+    }
+
+    pub(crate) fn region(mut self, state: crate::RegionState) -> Self {
+        self.region_state = Some(state);
+        self
     }
 }
 

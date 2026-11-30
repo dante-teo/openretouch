@@ -182,6 +182,90 @@ impl Project {
                     max_edge: *max_edge,
                 }
             }
+            RenderInput::MaskEvidence {
+                mask,
+                roi,
+                transparent,
+            } => {
+                crate::selection::mask_in(&self.db, *mask)?;
+                if *transparent && request.format == OutputFormat::Jpeg {
+                    return Err(error(
+                        ErrorCode::InvalidArgument,
+                        "transparent mask evidence requires PNG or TIFF",
+                    ));
+                }
+                RenderKind::MaskEvidence {
+                    mask: *mask,
+                    roi: *roi,
+                    transparent: *transparent,
+                }
+            }
+            RenderInput::EffectiveMask {
+                photo,
+                selection,
+                operation,
+                roi,
+                transparent,
+            } => {
+                if *transparent && request.format == OutputFormat::Jpeg {
+                    return Err(error(
+                        ErrorCode::InvalidArgument,
+                        "transparent mask evidence requires PNG or TIFF",
+                    ));
+                }
+                RenderKind::EffectiveMask {
+                    target: self.target(photo, selection)?,
+                    operation: *operation,
+                    roi: *roi,
+                    transparent: *transparent,
+                }
+            }
+            RenderInput::SubjectEvidence {
+                analysis,
+                roi,
+                max_edge,
+                semantic,
+            } => {
+                crate::vision::analysis_in(&self.db, *analysis)?;
+                if roi.is_some() && max_edge.is_some() {
+                    return Err(error(
+                        ErrorCode::InvalidArgument,
+                        "ROI is native resolution; omit max edge",
+                    ));
+                }
+                if let Some(edge) = max_edge {
+                    check_edge(*edge)?;
+                }
+                RenderKind::SubjectEvidence {
+                    analysis: *analysis,
+                    roi: *roi,
+                    max_edge: *max_edge,
+                    semantic: *semantic,
+                }
+            }
+            RenderInput::MaskContact {
+                masks,
+                columns,
+                cell,
+            } => {
+                if !(1..=48).contains(&masks.len())
+                    || !(1..=12).contains(columns)
+                    || !(128..=640).contains(cell)
+                {
+                    return Err(error(
+                        ErrorCode::InvalidArgument,
+                        "mask contact requires 1–48 masks, 1–12 columns and cell edge 128–640",
+                    ));
+                }
+                for mask in masks {
+                    crate::selection::mask_in(&self.db, *mask)?;
+                }
+                RenderKind::MaskContact {
+                    masks: masks.clone(),
+                    columns: *columns,
+                    cell: *cell,
+                }
+            }
             RenderInput::Contact {
                 photos,
                 sort,
@@ -223,6 +307,73 @@ impl Project {
             quality: request.quality,
             options: request.options.clone(),
         })
+    }
+
+    fn selection_evidence(&self, kind: &RenderKind) -> Result<Option<SelectionEvidence>> {
+        let mut operation = None;
+        let mut legend = Vec::new();
+        let mut analyses = Vec::new();
+        let masks = match kind {
+            RenderKind::MaskEvidence { mask, .. } => vec![*mask],
+            RenderKind::MaskContact { masks, .. } => masks.clone(),
+            RenderKind::EffectiveMask {
+                target,
+                operation: id,
+                ..
+            } => {
+                let revision = revision_in(&self.db, target.photo_id, target.revision_id)?;
+                let local = revision
+                    .graph
+                    .operations
+                    .iter()
+                    .find_map(|op| {
+                        if op.id == *id
+                            && let Adjustment::Localized { masks, .. } = &op.adjustment
+                        {
+                            Some(masks)
+                        } else {
+                            None
+                        }
+                    })
+                    .ok_or_else(|| {
+                        error(
+                            ErrorCode::InvalidGraph,
+                            "effective mask is missing its localized operation",
+                        )
+                    })?;
+                operation = Some(*id);
+                legend.push("Teal shows effective coverage after exclusion, protection and operation strength".into());
+                local.ids().collect()
+            }
+            RenderKind::SubjectEvidence {
+                analysis, semantic, ..
+            } => {
+                analyses.push(*analysis);
+                legend = crate::vision::evidence_legend(
+                    &crate::vision::analysis_in(&self.db, *analysis)?,
+                    *semantic,
+                );
+                Vec::new()
+            }
+            _ => return Ok(None),
+        };
+        if legend.is_empty() {
+            legend.push("Teal shows selected coverage. Panel labels are mask ID prefixes.".into());
+        }
+        for id in &masks {
+            let mask = crate::selection::mask_in(&self.db, *id)?;
+            for analysis in mask.model_analysis {
+                if !analyses.contains(&analysis) {
+                    analyses.push(analysis);
+                }
+            }
+        }
+        Ok(Some(SelectionEvidence {
+            masks,
+            analyses,
+            operation,
+            legend,
+        }))
     }
 
     pub fn render(&mut self, mut request: RenderRequest, request_id: Option<&str>) -> Result<Job> {
@@ -523,11 +674,15 @@ impl Project {
                 height,
                 format: job.plan.format,
                 bits_per_sample,
-                draft_thumbnail: matches!(job.plan.kind, RenderKind::Contact { .. }),
+                draft_thumbnail: matches!(
+                    job.plan.kind,
+                    RenderKind::Contact { .. } | RenderKind::MaskContact { .. }
+                ),
                 color_interpretation,
                 icc_blake3,
                 metadata_fields,
                 mappings,
+                selection: self.selection_evidence(&job.plan.kind)?,
                 blake3,
             })
         })();

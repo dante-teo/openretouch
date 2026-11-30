@@ -7,6 +7,7 @@ use std::{
 use font8x8::UnicodeFonts;
 use rayon::prelude::*;
 use tempfile::NamedTempFile;
+use uuid::Uuid;
 
 use crate::{
     color::{self, Pixel, Raster},
@@ -230,18 +231,56 @@ fn blit(canvas: &mut Raster, raster: &Raster, x: u32, y: u32) {
     }
 }
 
-fn label(canvas: &mut Raster, label: &str, x: u32, y: u32) {
+pub(crate) fn label(canvas: &mut Raster, label: &str, x: u32, y: u32) {
     for (n, ch) in label.chars().enumerate() {
         if let Some(glyph) = font8x8::BASIC_FONTS.get(ch) {
             for (row, bits) in glyph.into_iter().enumerate() {
                 for col in 0..8 {
                     if bits & (1 << col) != 0 {
-                        let index =
-                            (y as usize + row) * canvas.width as usize + x as usize + n * 8 + col;
-                        canvas.pixels[index] = [0.94, 0.94, 0.94, 1.0];
+                        let px = x as usize + n * 8 + col;
+                        let py = y as usize + row;
+                        if px < canvas.width as usize && py < canvas.height as usize {
+                            canvas.pixels[py * canvas.width as usize + px] =
+                                [0.94, 0.94, 0.94, 1.0];
+                        }
                     }
                 }
             }
+        }
+    }
+}
+
+fn crop_mapping(mapping: &mut Mapping, geometry: Geometry, roi: PixelRegion) -> Result<()> {
+    if !Rect::from(roi).fits(mapping.artifact) {
+        return Err(error(
+            ErrorCode::InvalidArgument,
+            "ROI must fit the native revision pixel grid",
+        ));
+    }
+    if let Some(lens) = &mut mapping.lens {
+        lens.unit_to_corrected = geometry
+            .pixels_to_source()?
+            .multiply(Homography::rect(roi.into()));
+    } else if let Some(map) = geometry.source_transform {
+        let transform = map.multiply(Homography::rect(roi.into()));
+        mapping.artifact_unit_to_source = Some(transform);
+        mapping.source = transform.bounds(1.0, 1.0)?;
+    } else {
+        mapping.source = mapping.source_region(roi.into())?;
+    }
+    mapping.artifact = Rect::image(roi.width, roi.height);
+    Ok(())
+}
+
+fn mask_pixel(pixel: &mut Pixel, weight: f32, transparent: bool) {
+    let tint = [0.049, 0.71, 0.66];
+    if transparent {
+        *pixel = [tint[0] * weight, tint[1] * weight, tint[2] * weight, weight];
+    } else if weight > 0.0 {
+        let blend = weight * 0.48;
+        let alpha = pixel[3];
+        for (channel, color) in pixel[..3].iter_mut().zip(tint) {
+            *channel += (color * alpha - *channel) * blend;
         }
     }
 }
@@ -336,7 +375,36 @@ impl Project {
                 .ok_or_else(|| error(ErrorCode::NotFound, format!("operation {id} was not found")))?
                 .enabled = false;
         }
-        let stages = stages(&photo, &revision.graph)?;
+        self.render_revision(&photo, &revision, target.bypass_operation, roi, max_edge)
+    }
+
+    pub(crate) fn render_prefix_scaled(
+        &self,
+        photo: &Photo,
+        mut revision: Revision,
+        stage: usize,
+        max_edge: Option<u32>,
+    ) -> Result<(Raster, Mapping)> {
+        revision.graph.operations.truncate(stage);
+        self.render_revision(photo, &revision, None, None, max_edge)
+    }
+
+    fn render_revision(
+        &self,
+        photo: &Photo,
+        revision: &Revision,
+        bypass: Option<Uuid>,
+        roi: Option<PixelRegion>,
+        max_edge: Option<u32>,
+    ) -> Result<(Raster, Mapping)> {
+        let stages = stages(photo, &revision.graph)?;
+        for (index, op) in revision.graph.operations.iter().enumerate() {
+            if let Adjustment::Localized { masks, .. } = &op.adjustment
+                && stages[index].key != stages[index + 1].key
+            {
+                crate::selection::check_local(&self.db, photo, masks, &stages[..=index])?;
+            }
+        }
         let final_stage = &stages[stages.len() - 1];
         let lens = final_stage
             .geometry
@@ -367,27 +435,16 @@ impl Project {
             },
             lens,
             transform_id: final_stage.transform_id.clone(),
-            bypass_operation: target.bypass_operation,
+            bypass_operation: bypass,
             artifact_unit_to_source: source_transform
                 .filter(|_| lens.is_none())
                 .map(|map| map.multiply(Homography::rect(artifact))),
         };
-        let mut source = self.open_verified_source(&photo)?;
+        let mut source = self.open_verified_source(photo)?;
         let cache = self.root.join("cache-v1");
         if let Some(roi) = roi {
             crate::resource::check_pixels(roi.width, roi.height, 20)?;
-            if let Some(lens) = &mut mapping.lens {
-                lens.unit_to_corrected = final_stage
-                    .geometry
-                    .pixels_to_source()?
-                    .multiply(Homography::rect(roi.into()));
-            } else if let Some(map) = source_transform {
-                let transform = map.multiply(Homography::rect(roi.into()));
-                mapping.artifact_unit_to_source = Some(transform);
-                mapping.source = transform.bounds(1.0, 1.0)?;
-            } else {
-                mapping.source = mapping.source_region(roi.into())?;
-            }
+            crop_mapping(&mut mapping, final_stage.geometry, roi)?;
             if let Some(raster) = cached_region(&cache, final_stage, roi) {
                 mapping.artifact = Rect::image(raster.width, raster.height);
                 return Ok((raster, mapping));
@@ -412,14 +469,14 @@ impl Project {
             None => {
                 let has_detail = revision.graph.operations.iter().any(|op| {
                     op.enabled && op.strength > 0.0 && matches!(&op.adjustment,
-                        Adjustment::Photographic { parameters: Photographic::Detail { amount, .. }, .. }
+                        Adjustment::Photographic { parameters: Photographic::Detail { amount, .. }, .. } | Adjustment::Localized { parameters: Photographic::Detail { amount, .. }, .. }
                             if *amount > 0.0)
                 });
                 // Include the decoder, working raster and allocator headroom on the cold path.
                 let bytes_per_pixel = if has_detail { 70 } else { 54 };
                 resource::check_pixels(photo.source.width, photo.source.height, bytes_per_pixel)?;
                 let development = photo.development(revision.graph.raw_develop.as_ref());
-                let raster = self.read_photo_source(&photo, &mut source, development, |file| {
+                let raster = self.read_photo_source(photo, &mut source, development, |file| {
                     Ok(color::decode(file)?.1)
                 })?;
                 cache_stage(&cache, &stages[0], &raster);
@@ -488,6 +545,13 @@ impl Project {
                         weights.as_deref(),
                     );
                 }
+                Adjustment::Localized {
+                    parameters, masks, ..
+                } => {
+                    let weights =
+                        crate::selection::sample_local(self, &raster, previous.geometry, masks)?;
+                    adjustment::apply(&mut raster, parameters, op.strength as f32, Some(&weights));
+                }
                 Adjustment::Exposure { ev } => {
                     adjustment::apply_exposure(&mut raster, *ev, op.strength, None);
                 }
@@ -518,6 +582,191 @@ impl Project {
         }
         mapping.artifact = Rect::image(raster.width, raster.height);
         Ok((raster, mapping))
+    }
+
+    fn mask_evidence(
+        &self,
+        id: Uuid,
+        roi: Option<PixelRegion>,
+        max_edge: Option<u32>,
+        transparent: bool,
+    ) -> Result<(Raster, Mapping)> {
+        let mask = crate::selection::mask_in(&self.db, id)?;
+        let photo = self.photo(&mask.photo_id.to_string())?;
+        crate::selection::check_photo(&mask, &photo)?;
+        let mut revision = revision_in(&self.db, photo.id, mask.anchor.revision_id)?;
+        revision.graph.operations.truncate(mask.anchor.stage);
+        let area = roi.unwrap_or(PixelRegion {
+            x: 0,
+            y: 0,
+            width: mask.width,
+            height: mask.height,
+        });
+        if !Rect::from(area).fits(Rect::image(mask.width, mask.height)) {
+            return Err(error(
+                ErrorCode::InvalidArgument,
+                "mask ROI must fit the source-oriented grid",
+            ));
+        }
+        let (mut raster, mapping) = if transparent {
+            (
+                canvas(area.width, area.height)?,
+                crate::selection::mask_mapping(&mask, area),
+            )
+        } else {
+            self.render_revision(&photo, &revision, None, roi, max_edge)?
+        };
+        resource::check_bytes(
+            4 * u64::from(mask.width) * u64::from(mask.height) + 32 * raster.pixels.len() as u64,
+        )?;
+        let weights = crate::selection::load(self, &mask)?;
+        if max_edge.is_some() {
+            let scale_x = mapping.source.width / f64::from(raster.width);
+            let scale_y = mapping.source.height / f64::from(raster.height);
+            raster
+                .pixels
+                .par_chunks_mut(raster.width as usize)
+                .enumerate()
+                .for_each(|(row, dst)| {
+                    for (column, pixel) in dst.iter_mut().enumerate() {
+                        let point = Point {
+                            x: mapping.source.x + (column as f64 + 0.5) * scale_x,
+                            y: mapping.source.y + (row as f64 + 0.5) * scale_y,
+                        };
+                        mask_pixel(
+                            pixel,
+                            crate::selection::sample(&weights, mask.width, mask.height, point),
+                            false,
+                        );
+                    }
+                });
+        } else {
+            raster
+                .pixels
+                .par_chunks_mut(area.width as usize)
+                .enumerate()
+                .for_each(|(row, dst)| {
+                    let start = (row + area.y as usize) * mask.width as usize + area.x as usize;
+                    for (pixel, &weight) in dst
+                        .iter_mut()
+                        .zip(&weights[start..start + area.width as usize])
+                    {
+                        mask_pixel(pixel, weight, transparent);
+                    }
+                });
+        }
+        Ok((raster, mapping))
+    }
+
+    fn mask_contact(
+        &self,
+        masks: &[Uuid],
+        columns: u32,
+        cell: u32,
+    ) -> Result<(Raster, Vec<Mapping>)> {
+        let row_height = cell + 20;
+        let mut result = canvas(
+            cell * columns,
+            (masks.len() as u32).div_ceil(columns) * row_height,
+        )?;
+        let mut mappings = Vec::with_capacity(masks.len());
+        for (index, &id) in masks.iter().enumerate() {
+            let (thumb, mut mapping) = self.mask_evidence(id, None, Some(cell - 8), false)?;
+            let x = index as u32 % columns * cell;
+            let y = index as u32 / columns * row_height;
+            let left = x + (cell - thumb.width) / 2;
+            let top = y + (cell - thumb.height) / 2;
+            blit(&mut result, &thumb, left, top);
+            label(
+                &mut result,
+                &id.simple().to_string()[..8],
+                x + 6,
+                y + cell + 5,
+            );
+            mapping.artifact.x = f64::from(left);
+            mapping.artifact.y = f64::from(top);
+            mappings.push(mapping);
+        }
+        Ok((result, mappings))
+    }
+
+    fn effective_evidence(
+        &self,
+        target: &RenderTarget,
+        operation: Uuid,
+        roi: Option<PixelRegion>,
+        transparent: bool,
+    ) -> Result<(Raster, Vec<Mapping>)> {
+        let photo = self.photo(&target.photo_id.to_string())?;
+        let mut revision = revision_in(&self.db, photo.id, target.revision_id)?;
+        let index = revision
+            .graph
+            .operations
+            .iter()
+            .position(|op| op.id == operation)
+            .ok_or_else(|| error(ErrorCode::NotFound, "localized operation was not found"))?;
+        let op = revision.graph.operations[index].clone();
+        let Adjustment::Localized {
+            masks, parameters, ..
+        } = &op.adjustment
+        else {
+            return Err(error(
+                ErrorCode::InvalidArgument,
+                "effective mask requires a localized operation",
+            ));
+        };
+        revision.graph.operations.truncate(index);
+        let stages = stages(&photo, &revision.graph)?;
+        let input = &stages[index];
+        let (mut raster, mut mapping) =
+            self.render_revision(&photo, &revision, None, None, None)?;
+        let strength = if op.enabled && !parameters.neutral() {
+            op.strength as f32
+        } else {
+            0.0
+        };
+        if strength == 0.0 {
+            raster
+                .pixels
+                .par_iter_mut()
+                .for_each(|pixel| mask_pixel(pixel, 0.0, transparent));
+        } else {
+            crate::selection::check_local(&self.db, &photo, masks, &stages)?;
+            let weights = crate::selection::sample_local(self, &raster, input.geometry, masks)?;
+            raster
+                .pixels
+                .par_iter_mut()
+                .zip(weights)
+                .for_each(|(pixel, w)| mask_pixel(pixel, w * strength, transparent));
+        }
+        if let Some(roi) = roi {
+            crop_mapping(&mut mapping, input.geometry, roi)?;
+            resource::check_bytes(
+                16 * (raster.pixels.len() as u64 + u64::from(roi.width) * u64::from(roi.height)),
+            )?;
+            raster = region(&raster, roi);
+        }
+        Ok((raster, vec![mapping]))
+    }
+
+    fn subject_evidence(
+        &self,
+        id: Uuid,
+        roi: Option<PixelRegion>,
+        max_edge: Option<u32>,
+        semantic: bool,
+    ) -> Result<(Raster, Vec<Mapping>)> {
+        let analysis = crate::vision::analysis_in(&self.db, id)?;
+        let photo = self.photo(&analysis.photo_id.to_string())?;
+        let mut revision = revision_in(&self.db, photo.id, analysis.input.revision_id)?;
+        revision.graph.operations.truncate(analysis.input.stage);
+        let (mut raster, mapping) = self.render_revision(&photo, &revision, None, roi, max_edge)?;
+        if semantic {
+            crate::vision::draw_semantics(self, &analysis, &mut raster, &mapping)?;
+        } else {
+            crate::vision::draw_subjects(self, &analysis, &mut raster, &mapping)?;
+        }
+        Ok((raster, vec![mapping]))
     }
 
     pub(crate) fn raster(&self, kind: &RenderKind) -> Result<(Raster, Vec<Mapping>)> {
@@ -564,6 +813,31 @@ impl Project {
                 amap.artifact.x = f64::from(before.width + 4);
                 Ok((result, vec![bmap, amap]))
             }
+            RenderKind::MaskEvidence {
+                mask,
+                roi,
+                transparent,
+            } => {
+                let (raster, mapping) = self.mask_evidence(*mask, *roi, None, *transparent)?;
+                Ok((raster, vec![mapping]))
+            }
+            RenderKind::MaskContact {
+                masks,
+                columns,
+                cell,
+            } => self.mask_contact(masks, *columns, *cell),
+            RenderKind::EffectiveMask {
+                target,
+                operation,
+                roi,
+                transparent,
+            } => self.effective_evidence(target, *operation, *roi, *transparent),
+            RenderKind::SubjectEvidence {
+                analysis,
+                roi,
+                max_edge,
+                semantic,
+            } => self.subject_evidence(*analysis, *roi, *max_edge, *semantic),
             RenderKind::Contact {
                 targets,
                 columns,

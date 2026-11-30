@@ -1305,3 +1305,333 @@ fn calibrated_lens_mapping_survives_composition_reopening_and_native_roi() {
     assert!((recovered["x"].as_f64().unwrap() - 13.5).abs() < 1e-8);
     assert!((recovered["y"].as_f64().unwrap() - 15.5).abs() < 1e-8);
 }
+
+#[test]
+fn localized_masks_keep_hard_protected_pixels_and_reopen_with_exact_coverage() {
+    use serde_json::json;
+
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path();
+    let project = root.join("masks.orp");
+    let source = root.join("input.png");
+    let before = root.join("before.png");
+    let after = root.join("after.png");
+    let photo = ImageBuffer::from_fn(12, 8, |x, y| {
+        Rgba([
+            14000 + x as u16 * 80,
+            12000 + y as u16 * 32,
+            13500,
+            u16::MAX,
+        ])
+    });
+    DynamicImage::ImageRgba16(photo).save(&source).unwrap();
+    ok(&project, &["project", "create"]);
+    let imported = ok(&project, &["import", as_path(&source), as_path(&source)]);
+    let id = as_str(&imported[0]["short_id"]);
+    let other = as_str(&imported[1]["short_id"]);
+    let initial = as_str(&imported[0]["current_revision"]);
+    let file = root.join("definition.json");
+    let write = |data: Value| fs::write(&file, serde_json::to_vec(&data).unwrap()).unwrap();
+    let resolve = |definition, key| {
+        write(json!({"definition":definition,"expect_revision":initial}));
+        ok(
+            &project,
+            &["masks", "resolve", id, as_path(&file), "--request-id", key],
+        )
+    };
+    let target = resolve(
+        json!({"type":"rectangle","rect":{"x":2.25,"y":1.0,"width":7.5,"height":6.0}}),
+        "target",
+    );
+    let target_id = as_str(&target["mask"]["id"]);
+    assert_eq!(
+        target["mask"]["bounds"],
+        json!({"x":2,"y":1,"width":8,"height":6})
+    );
+    let hard_path = root.join("protect.png");
+    image::GrayImage::from_fn(12, 8, |x, y| {
+        image::Luma([if (4..6).contains(&x) && (2..6).contains(&y) {
+            255
+        } else {
+            0
+        }])
+    })
+    .save(&hard_path)
+    .unwrap();
+    let hard = resolve(
+        json!({"type":"import","path":hard_path,"channel":"gray"}),
+        "hard",
+    );
+    let exclusion = resolve(
+        json!({"type":"rectangle","rect":{"x":8.0,"y":4.0,"width":2.0,"height":3.0}}),
+        "exclude",
+    );
+    let soft = resolve(
+        json!({"type":"rectangle","rect":{"x":6.0,"y":1.0,"width":1.0,"height":6.0}}),
+        "soft",
+    );
+    assert_eq!(
+        soft,
+        ok(
+            &project,
+            &[
+                "masks",
+                "resolve",
+                id,
+                as_path(&file),
+                "--request-id",
+                "soft"
+            ]
+        )
+    );
+    let operation = json!({"type":"localized","parameters":{"operator":"exposure","ev":1.0},"masks":{
+        "target":target_id,
+        "exclusions":[exclusion["mask"]["id"]],
+        "protections":[{"mask":hard["mask"]["id"],"mode":"hard","strength":1.0},{"mask":soft["mask"]["id"],"mode":"soft","strength":0.5}]
+    }});
+    write(operation.clone());
+    let wrong = invoke(
+        &project,
+        &["op", "add", other, "--parameters", as_path(&file)],
+        2,
+    );
+    assert_eq!(wrong["error"]["code"], "invalid_argument");
+    let edited = ok(
+        &project,
+        &[
+            "op",
+            "add",
+            id,
+            "--parameters",
+            as_path(&file),
+            "--expect-revision",
+            initial,
+        ],
+    );
+    let op = as_str(&edited["graph"]["operations"][0]["id"]);
+    ok(&project, &["project", "open"]);
+    ok(
+        &project,
+        &[
+            "export",
+            id,
+            "--revision",
+            "original",
+            "-o",
+            as_path(&before),
+        ],
+    );
+    ok(&project, &["export", id, "-o", as_path(&after)]);
+    let before = image::open(before).unwrap().into_rgba16();
+    let after = image::open(after).unwrap().into_rgba16();
+    for (x, y, pixel) in after.enumerate_pixels() {
+        let untouched = !(2..10).contains(&x)
+            || !(1..7).contains(&y)
+            || ((4..6).contains(&x) && (2..6).contains(&y))
+            || (x >= 8 && y >= 4);
+        if untouched {
+            assert_eq!(pixel, before.get_pixel(x, y), "{x},{y}");
+        } else {
+            assert!(pixel[0] > before.get_pixel(x, y)[0], "{x},{y}");
+        }
+        assert_eq!(pixel[3], before.get_pixel(x, y)[3]);
+    }
+    assert!(after.get_pixel(6, 3)[0] < after.get_pixel(7, 3)[0]);
+    let gray = root.join("coverage.png");
+    let exported = ok(
+        &project,
+        &[
+            "masks",
+            "export",
+            target_id,
+            "--roi",
+            "2,1,2,1",
+            "-o",
+            as_path(&gray),
+        ],
+    );
+    assert_eq!(exported["bit_depth"], 16);
+    assert_eq!(
+        exported["mapping"]["source"],
+        json!({"x":2.0,"y":1.0,"width":2.0,"height":1.0})
+    );
+    let samples = image::open(gray).unwrap().into_luma16().into_raw();
+    assert_eq!(samples, vec![49151, 65535]);
+    let effective = root.join("effective.png");
+    let evidence = ok(
+        &project,
+        &[
+            "masks",
+            "effective",
+            id,
+            op,
+            "--roi",
+            "4,2,4,2",
+            "--transparent",
+            "-o",
+            as_path(&effective),
+        ],
+    );
+    let mapping = ok(
+        &project,
+        &[
+            "coords",
+            "map",
+            as_str(&evidence["id"]),
+            "--x",
+            "0.5",
+            "--y",
+            "0.5",
+        ],
+    );
+    assert_eq!(mapping, json!({"x":4.5,"y":2.5}));
+    let pixels = image::open(effective).unwrap().into_rgba16();
+    assert_eq!(pixels.get_pixel(0, 0)[3], 0);
+    assert_eq!(pixels.get_pixel(2, 0)[3], 32768);
+    assert_eq!(pixels.get_pixel(3, 0)[3], 65535);
+    ok(&project, &["project", "validate"]);
+}
+
+#[test]
+fn selection_history_keeps_old_mask_assets_and_detects_color_dependency_changes() {
+    use serde_json::json;
+
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path();
+    let project = root.join("history.orp");
+    let source = root.join("photo.png");
+    image::RgbImage::from_fn(16, 12, |x, _| image::Rgb([64 + x as u8, 64, 64]))
+        .save(&source)
+        .unwrap();
+    ok(&project, &["project", "create"]);
+    let imported = ok(&project, &["import", as_path(&source)]);
+    let photo = as_str(&imported[0]["short_id"]);
+    let stage = ok(&project, &["op", "exposure", photo, "--ev", "0.5"]);
+    let global = as_str(&stage["graph"]["operations"][0]["id"]);
+    let file = root.join("json.txt");
+    let write = |data: Value| fs::write(&file, serde_json::to_vec(&data).unwrap()).unwrap();
+    write(
+        json!({"stage":1,"definition":{"type":"color","range":{"type":"luminance","min":0.02,"max":0.2,"transition":0.01}}}),
+    );
+    let original = ok(&project, &["masks", "resolve", photo, as_path(&file)]);
+    let original_id = as_str(&original["mask"]["id"]);
+    let recipe = as_str(&original["recipe"]["id"]);
+    write(
+        json!({"amend":{"id":recipe,"version":1},"definition":{"type":"brush","base": original_id,"erase":true,"points":[{"x":4.5,"y":4.5}],"settings":{
+            "radius":2.0,"hardness":1.0,"opacity":1.0,"flow":1.0,"spacing":0.2
+        }}}),
+    );
+    let edited = ok(&project, &["masks", "resolve", photo, as_path(&file)]);
+    assert_eq!(edited["recipe"]["id"], recipe);
+    assert_eq!(edited["recipe"]["version"], 2);
+    assert_eq!(edited["mask"]["dependencies"], json!([original_id]));
+    assert_eq!(
+        edited["mask"]["color_dependencies"],
+        original["mask"]["color_dependencies"]
+    );
+    assert_eq!(
+        invoke(&project, &["masks", "resolve", photo, as_path(&file)], 4)["error"]["code"],
+        "revision_conflict"
+    );
+    let local = |frozen| json!({"type":"localized","parameters":{"operator":"exposure","ev":0.5},"masks":{"target":original_id,"use_frozen":frozen}});
+    write(local(false));
+    let good = ok(
+        &project,
+        &["op", "add", photo, "--parameters", as_path(&file)],
+    );
+    let op = as_str(&good["graph"]["operations"][1]["id"]);
+    ok(
+        &project,
+        &["op", "update", photo, global, "--strength", "0.5"],
+    );
+    let stale = ok(&project, &["masks", "show", original_id]);
+    assert_eq!(stale["stale_dependencies"].as_array().unwrap().len(), 1);
+    assert_eq!(stale["recipe"]["version"], 1);
+    let output = root.join("changed.png");
+    let failure = invoke(&project, &["export", photo, "-o", as_path(&output)], 4);
+    assert_eq!(failure["error"]["code"], "stale_mask");
+    assert!(!output.exists());
+    let good_output = root.join("historical.png");
+    ok(
+        &project,
+        &[
+            "export",
+            photo,
+            "--revision",
+            as_str(&good["id"]),
+            "-o",
+            as_path(&good_output),
+        ],
+    );
+    write(local(true));
+    ok(
+        &project,
+        &["op", "update", photo, op, "--parameters", as_path(&file)],
+    );
+    ok(&project, &["export", photo, "-o", as_path(&output)]);
+}
+
+#[test]
+fn source_oriented_mask_reprojects_through_a_mirrored_revision() {
+    use serde_json::json;
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path();
+    let project = root.join("mapping.orp");
+    let source = root.join("source.png");
+    image::RgbImage::from_pixel(8, 6, image::Rgb([64, 64, 64]))
+        .save(&source)
+        .unwrap();
+    ok(&project, &["project", "create"]);
+    let photos = ok(&project, &["import", as_path(&source)]);
+    let photo = as_str(&photos[0]["short_id"]);
+    let file = root.join("input.json");
+    let write = |value: Value| fs::write(&file, serde_json::to_vec(&value).unwrap()).unwrap();
+    write(json!({"definition":{"type":"rectangle","rect":{"x":0,"y":0,"width":3,"height":6}}}));
+    let mask = ok(&project, &["masks", "resolve", photo, as_path(&file)]);
+    write(json!({"type":"geometry","parameters":{"flip_horizontal":true,"resample":"nearest"}}));
+    ok(
+        &project,
+        &["op", "add", photo, "--parameters", as_path(&file)],
+    );
+    write(
+        json!({"type":"localized","parameters":{"operator":"exposure","ev":1.0},"masks":{"target":mask["mask"]["id"]}}),
+    );
+    let revision = ok(
+        &project,
+        &["op", "add", photo, "--parameters", as_path(&file)],
+    );
+    let operation = as_str(&revision["graph"]["operations"][1]["id"]);
+    let evidence = root.join("flipped.png");
+    let job = ok(
+        &project,
+        &[
+            "masks",
+            "effective",
+            photo,
+            operation,
+            "--transparent",
+            "-o",
+            as_path(&evidence),
+        ],
+    );
+    let rgba = image::open(evidence).unwrap().into_rgba16();
+    assert_eq!(rgba.get_pixel(0, 0)[3], 0);
+    assert_eq!(rgba.get_pixel(7, 0)[3], u16::MAX);
+    assert_eq!(
+        job["artifact"]["selection"]["masks"],
+        json!([mask["mask"]["id"]])
+    );
+    let point = ok(
+        &project,
+        &[
+            "coords",
+            "map",
+            as_str(&job["id"]),
+            "--x",
+            "7.5",
+            "--y",
+            "0.5",
+        ],
+    );
+    assert_eq!(point, json!({"x":0.5,"y":0.5}));
+}

@@ -100,6 +100,21 @@ enum Command {
         #[command(subcommand)]
         command: RawCommand,
     },
+    /// Resolve, inspect, refine or export source-oriented soft masks.
+    Masks {
+        #[command(subcommand)]
+        command: MasksCommand,
+    },
+    /// Configure and run explicit local CPU vision inference.
+    Vision {
+        #[command(subcommand)]
+        command: VisionCommand,
+    },
+    /// Inspect subject proposals and bind user-confirmed roles, sides and regions.
+    Subjects {
+        #[command(subcommand)]
+        command: SubjectsCommand,
+    },
     /// List or change the operations in a photo revision.
     Op {
         #[command(subcommand)]
@@ -143,11 +158,152 @@ enum SchemaName {
     Preset,
     PresetSync,
     PresetTargets,
+    SemanticPresetSync,
     Graph,
     Coordinates,
     Artifact,
     RenderRequest,
     PhotoQuery,
+    SelectionDefinition,
+    ResolveSelection,
+    Mask,
+    LocalMask,
+    VisionConfig,
+    AnalyzePhoto,
+    BindRole,
+    BindRegion,
+    CorrectSubject,
+}
+
+#[derive(Args, Clone, Copy)]
+struct NativeRoi {
+    /// Source or input-stage pixel rectangle x,y,width,height.
+    #[arg(long, value_parser = parse_roi)]
+    roi: Option<PixelRegion>,
+}
+
+fn parse_roi(value: &str) -> std::result::Result<PixelRegion, &'static str> {
+    let parts: Vec<_> = value
+        .split(',')
+        .map(str::parse::<u32>)
+        .collect::<std::result::Result<_, _>>()
+        .map_err(|_| "use x,y,width,height in integer pixels")?;
+    let [x, y, width, height] = parts.as_slice() else {
+        return Err("use x,y,width,height in integer pixels");
+    };
+    Ok(PixelRegion {
+        x: *x,
+        y: *y,
+        width: *width,
+        height: *height,
+    })
+}
+
+#[derive(Subcommand)]
+enum MasksCommand {
+    /// Save a new immutable mask and a version of its selection recipe.
+    Resolve {
+        photo: String,
+        definition: PathBuf,
+    },
+    List {
+        photo: String,
+    },
+    /// Show parameters and dependency status against a photo revision.
+    Show {
+        id: Uuid,
+        #[arg(long, default_value = "current")]
+        revision: Selection,
+    },
+    /// Export a native 16-bit grayscale PNG with linear coverage samples.
+    Export {
+        id: Uuid,
+        #[arg(short, long)]
+        output: PathBuf,
+        #[command(flatten)]
+        area: NativeRoi,
+    },
+    /// Render a tint overlay or a transparent view through the normal job system.
+    Overlay {
+        id: Uuid,
+        #[command(flatten)]
+        area: NativeRoi,
+        #[arg(long)]
+        transparent: bool,
+        #[command(flatten)]
+        output: Output,
+    },
+    /// Inspect the effective weight of a localized operation after protection and strength.
+    Effective {
+        #[command(flatten)]
+        target: Target,
+        operation: Uuid,
+        #[command(flatten)]
+        area: NativeRoi,
+        #[arg(long)]
+        transparent: bool,
+        #[command(flatten)]
+        output: Output,
+    },
+    /// Arrange mask overlays from multiple photographs on a mapped contact sheet.
+    Contact {
+        #[arg(value_delimiter = ',', required = true)]
+        masks: Vec<Uuid>,
+        #[arg(long, default_value_t = 3)]
+        columns: u32,
+        #[arg(long, default_value_t = 320)]
+        cell: u32,
+        #[command(flatten)]
+        output: Output,
+    },
+}
+
+#[derive(Subcommand)]
+enum VisionCommand {
+    /// List the qualified platform, models, providers and supported region proposals.
+    Models,
+    /// Register exact user-supplied model files, runtimes and the native worker.
+    Install {
+        config: PathBuf,
+    },
+    Installations,
+    Check {
+        installation: Uuid,
+    },
+    Analyze {
+        photo: String,
+        input: PathBuf,
+    },
+    List {
+        photo: String,
+    },
+    Show {
+        analysis: Uuid,
+    },
+    Cancel {
+        id: Uuid,
+    },
+    /// Produce a color-coded subject, bounding box and landmark overlay.
+    Overlay {
+        analysis: Uuid,
+        #[command(flatten)]
+        area: NativeRoi,
+        #[arg(long)]
+        max_edge: Option<u32>,
+        /// Show semantic class colors instead of subject boxes and landmarks.
+        #[arg(long)]
+        semantic: bool,
+        #[command(flatten)]
+        output: Output,
+    },
+}
+
+#[derive(Subcommand)]
+enum SubjectsCommand {
+    Show { photo: String, subject: Uuid },
+    BindRole { photo: String, input: PathBuf },
+    BindRegion { photo: String, input: PathBuf },
+    CorrectLaterality { photo: String, input: PathBuf },
 }
 
 #[derive(Subcommand)]
@@ -585,6 +741,13 @@ enum PresetsCommand {
         #[arg(short, long)]
         output: PathBuf,
     },
+    /// Resolve subject-role bindings per photo and report skipped slots.
+    Synchronize {
+        id: Uuid,
+        input: PathBuf,
+        #[arg(long)]
+        edition: Option<u32>,
+    },
     Apply {
         id: Uuid,
         #[arg(long)]
@@ -860,6 +1023,7 @@ struct Capabilities {
     commands: Vec<String>,
     supported: Vec<&'static str>,
     unsupported: Vec<&'static str>,
+    optional_vision: VisionCapabilities,
 }
 
 fn capabilities() -> Capabilities {
@@ -870,6 +1034,7 @@ fn capabilities() -> Capabilities {
     Capabilities {
         protocol: PROTOCOL,
         commands,
+        optional_vision: VisionCapabilities::discover(),
         supported: vec![
             "jpeg_import",
             "png_import",
@@ -888,6 +1053,13 @@ fn capabilities() -> Capabilities {
             "color_sampling",
             "reference_matching",
             "presets",
+            "semantic_preset_sync",
+            "persistent_soft_masks",
+            "localized_adjustments",
+            "mask_protection",
+            "mask_inspection",
+            "mask_algebra",
+            "source_color_selections",
             "operation_comparison",
             "clipping_visualization",
             "icc",
@@ -903,10 +1075,6 @@ fn capabilities() -> Capabilities {
             "jobs",
         ],
         unsupported: vec![
-            "semantic_segmentation",
-            "face_landmarks",
-            "pose_landmarks",
-            "sam2",
             "healing",
             "cloning",
             "skin_retouching",
@@ -949,8 +1117,19 @@ enum Response {
     Preset(Preset),
     Presets(Vec<Preset>),
     Revisions(Vec<Revision>),
+    SemanticSync(Vec<SemanticSyncResult>),
     SavedPath(PathBuf),
     Profile(ProfileInfo),
+    Mask(MaskInspection),
+    Masks(Vec<ResolvedMask>),
+    MaskExport(MaskExport),
+    VisionModels(VisionCapabilities),
+    VisionInstallation(VisionInstallation),
+    VisionInstallations(Vec<VisionInstallation>),
+    VisionAnalysis(VisionAnalysis),
+    VisionAnalyses(Vec<Uuid>),
+    VisionCanceled(Uuid),
+    Subject(SubjectInspection),
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -973,6 +1152,7 @@ fn schema(name: SchemaName) -> Result<Response> {
         SchemaName::Preset => schema_for!(Preset),
         SchemaName::PresetSync => schema_for!(PresetSync),
         SchemaName::PresetTargets => schema_for!(Vec<PresetTarget>),
+        SchemaName::SemanticPresetSync => schema_for!(SemanticPresetSync),
         SchemaName::RawSettings => schema_for!(RawSettings),
         SchemaName::SampleInput => schema_for!(SampleInput),
         SchemaName::SampleRegion => schema_for!(SampleRegion),
@@ -984,6 +1164,15 @@ fn schema(name: SchemaName) -> Result<Response> {
         SchemaName::Artifact => schema_for!(Artifact),
         SchemaName::RenderRequest => schema_for!(RenderRequest),
         SchemaName::PhotoQuery => schema_for!(PhotoQuery),
+        SchemaName::SelectionDefinition => schema_for!(SelectionDefinition),
+        SchemaName::ResolveSelection => schema_for!(ResolveSelection),
+        SchemaName::Mask => schema_for!(ResolvedMask),
+        SchemaName::LocalMask => schema_for!(LocalMask),
+        SchemaName::VisionConfig => schema_for!(VisionConfig),
+        SchemaName::AnalyzePhoto => schema_for!(AnalyzePhoto),
+        SchemaName::BindRole => schema_for!(BindRole),
+        SchemaName::BindRegion => schema_for!(BindRegion),
+        SchemaName::CorrectSubject => schema_for!(CorrectSubject),
     })?))
 }
 
@@ -1049,6 +1238,114 @@ fn run(cli: Cli) -> Result<Response> {
             }
         }
         Command::Schema { name } => schema(name),
+        Command::Masks { command } => match command {
+            MasksCommand::Resolve { photo, definition } => Ok(Response::Mask(
+                open()?.resolve_mask(&photo, read_json(&definition)?, request)?,
+            )),
+            MasksCommand::List { photo } => Ok(Response::Masks(open()?.masks(&photo)?)),
+            MasksCommand::Show { id, revision } => {
+                Ok(Response::Mask(open()?.inspect_mask(id, &revision)?))
+            }
+            MasksCommand::Export { id, output, area } => Ok(Response::MaskExport(
+                open()?.export_mask(id, &output, area.roi)?,
+            )),
+            MasksCommand::Overlay {
+                id,
+                area,
+                transparent,
+                output,
+            } => render(
+                RenderInput::MaskEvidence {
+                    mask: id,
+                    roi: area.roi,
+                    transparent,
+                },
+                output,
+            ),
+            MasksCommand::Effective {
+                target,
+                operation,
+                area,
+                transparent,
+                output,
+            } => render(
+                RenderInput::EffectiveMask {
+                    photo: target.photo,
+                    selection: target.revision,
+                    operation,
+                    roi: area.roi,
+                    transparent,
+                },
+                output,
+            ),
+            MasksCommand::Contact {
+                masks,
+                columns,
+                cell,
+                output,
+            } => render(
+                RenderInput::MaskContact {
+                    masks,
+                    columns,
+                    cell,
+                },
+                output,
+            ),
+        },
+        Command::Vision { command } => match command {
+            VisionCommand::Models => Ok(Response::VisionModels(VisionCapabilities::discover())),
+            VisionCommand::Install { config } => Ok(Response::VisionInstallation(
+                open()?.vision_install(read_json(&config)?, request)?,
+            )),
+            VisionCommand::Installations => Ok(Response::VisionInstallations(
+                open()?.vision_installations()?,
+            )),
+            VisionCommand::Check { installation } => Ok(Response::VisionInstallation(
+                open()?.vision_check(installation)?,
+            )),
+            VisionCommand::Analyze { photo, input } => Ok(Response::VisionAnalysis(
+                open()?.vision_analyze(&photo, read_json(&input)?, request)?,
+            )),
+            VisionCommand::List { photo } => {
+                Ok(Response::VisionAnalyses(open()?.vision_analyses(&photo)?))
+            }
+            VisionCommand::Show { analysis } => {
+                Ok(Response::VisionAnalysis(open()?.vision_analysis(analysis)?))
+            }
+            VisionCommand::Cancel { id } => {
+                open()?.vision_cancel(id)?;
+                Ok(Response::VisionCanceled(id))
+            }
+            VisionCommand::Overlay {
+                analysis,
+                area,
+                max_edge,
+                semantic,
+                output,
+            } => render(
+                RenderInput::SubjectEvidence {
+                    analysis,
+                    roi: area.roi,
+                    max_edge,
+                    semantic,
+                },
+                output,
+            ),
+        },
+        Command::Subjects { command } => match command {
+            SubjectsCommand::Show { photo, subject } => {
+                Ok(Response::Subject(open()?.inspect_subject(&photo, subject)?))
+            }
+            SubjectsCommand::BindRole { photo, input } => Ok(Response::Subject(
+                open()?.bind_subject_role(&photo, read_json(&input)?, request)?,
+            )),
+            SubjectsCommand::BindRegion { photo, input } => Ok(Response::Subject(
+                open()?.bind_subject_region(&photo, read_json(&input)?, request)?,
+            )),
+            SubjectsCommand::CorrectLaterality { photo, input } => Ok(Response::Subject(
+                open()?.correct_subject(&photo, read_json(&input)?, request)?,
+            )),
+        },
         Command::Project { command } => match command {
             ProjectCommand::Create => Ok(Response::Project(Project::create(path()?, request)?)),
             ProjectCommand::Open | ProjectCommand::Info => Ok(Response::Project(open()?.info()?)),
@@ -1272,6 +1569,9 @@ fn run(cli: Cli) -> Result<Response> {
                     output,
                 } => Ok(Response::SavedPath(
                     project.preset_export(id, edition, &output)?,
+                )),
+                PresetsCommand::Synchronize { id, input, edition } => Ok(Response::SemanticSync(
+                    project.preset_synchronize(id, edition, &read_json(&input)?, request)?,
                 )),
                 PresetsCommand::Apply {
                     id,

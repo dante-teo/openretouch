@@ -395,12 +395,12 @@ fn limited_output(mut command: Command, directory: &Path, budget: u64) -> Result
             Ok(Some(status)) => break status,
             Ok(None) => {}
             Err(error) => {
-                stop_raw_group(group, &mut child);
+                crate::resource::stop_process_group(group, &mut child);
                 return Err(error.into());
             }
         }
-        if resident_raw_group(group) > budget {
-            stop_raw_group(group, &mut child);
+        if crate::resource::resident_process_group(group) > budget {
+            crate::resource::stop_process_group(group, &mut child);
             return Err(Error::new(
                 ErrorCode::Unsupported,
                 format!("RawTherapee exceeded the configured memory budget of {budget} bytes"),
@@ -419,46 +419,6 @@ fn limited_output(mut command: Command, directory: &Path, budget: u64) -> Result
         stdout: log(&mut stdout)?,
         stderr: log(&mut stderr)?,
     })
-}
-
-#[cfg(target_os = "macos")]
-fn resident_raw_group(group: u32) -> u64 {
-    // Darwin proc_info.h, PROC_PGRP_ONLY. Include the backend payload when
-    // the app launcher starts it as a separate process in the same group.
-    const PROC_PGRP_ONLY: u32 = 2;
-    let mut pids = [0_i32; 32];
-    let available = unsafe {
-        libc::proc_listpids(
-            PROC_PGRP_ONLY,
-            group,
-            pids.as_mut_ptr().cast(),
-            std::mem::size_of_val(&pids) as i32,
-        )
-    };
-    let count = (available.max(0) as usize / std::mem::size_of::<i32>()).min(pids.len());
-    pids[..count]
-        .iter()
-        .filter(|&&pid| pid > 0)
-        .fold(0_u64, |total, &pid| {
-            let mut info = std::mem::MaybeUninit::<libc::rusage_info_v2>::uninit();
-            let success = unsafe {
-                libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V2, info.as_mut_ptr().cast())
-            } == 0;
-            if success {
-                total.saturating_add(unsafe { info.assume_init() }.ri_resident_size)
-            } else {
-                total
-            }
-        })
-}
-
-#[cfg(target_os = "macos")]
-fn stop_raw_group(group: u32, child: &mut std::process::Child) {
-    // This group was created for this conversion. Killing it also stops a launcher child.
-    unsafe {
-        libc::kill(-(group as i32), libc::SIGKILL);
-    }
-    let _ = child.wait();
 }
 
 #[cfg(target_os = "linux")]

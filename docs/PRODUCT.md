@@ -28,6 +28,9 @@ Run `openretouch --help`, then `openretouch <command> --help` or `openretouch <c
 | `import` | Import files or directories with optional `--reference` |
 | `photos list`, `photos show`, `photos tag` | Find files and assign ratings 0–5 and flags `none`, `pick` or `reject` |
 | `raw develop` | Reprocess the original RAW with saved, complete development settings |
+| `vision models`, `install`, `check`, `analyze`, `overlay` | Inspect and run explicitly installed local CPU vision models |
+| `subjects show`, `bind-role`, `bind-region`, `correct-laterality` | Review subject evidence and record per-photo confirmations |
+| `masks resolve`, `show`, `list`, `export`, `overlay`, `effective`, `contact` | Resolve, inspect and export persistent soft masks |
 | `op list`, `op add`, `op lens-profile`, `op exposure`, `op crop`, `op update`, `op move`, `op remove` | Read or edit a photo’s ordered graph |
 | `references import/list/show/remove`, `samples measure/save/list/show/match` | Manage reference photos, measure colors and apply explicit tone and chroma matching |
 | `presets create/import/export/validate/show/list/apply` | Capture and synchronize reusable global adjustments |
@@ -99,6 +102,81 @@ For composition use `{"type":"geometry","parameters":{"rotate_degrees":2.4,"aspe
 
 [The mixed-format example script](../examples/base-correction.sh) executes a complete project workflow with a RAW, a display image and a reference. [The CLI schema](#agent-protocol) covers the standalone preset, sample and matching JSON files.
 
+## Select and protect a local area
+
+Selection recipes use upright source pixel coordinates. The center of the first pixel is `(0.5, 0.5)`. A recipe can produce a new immutable mask or amend an existing recipe. Each resolved asset has a separate ID. Saved edits refer to the exact mask used. To restore earlier coverage, attach the earlier mask ID or navigate to an earlier edit revision.
+
+Read `schema resolve-selection`, `schema selection-definition`, and `schema local-mask` for fields and legal ranges. Create a rectangle by saving this as `target.json`.
+
+```json
+{"definition":{"type":"rectangle","rect":{"x":200,"y":300,"width":600,"height":450}}}
+```
+
+```sh
+openretouch --json --project session.orp masks resolve PHOTO target.json --request-id target-1
+openretouch --json --project session.orp masks show MASK_UUID
+openretouch --json --project session.orp masks overlay MASK_UUID --roi 200,300,512,400 -o selection.png
+openretouch --json --project session.orp masks export MASK_UUID --roi 200,300,512,400 -o coverage.png
+```
+
+Save the ID at `result.data.mask.id`. Pass `expect_revision` and a distinct request ID for each mutation. A recipe amendment uses `"amend":{"id":"RECIPE_UUID","version":1}`, where `version` is the current recipe version. Keep the saved recipe and mask IDs for reopening and review.
+
+| Recipe type | What it selects |
+| --- | --- |
+| `rectangle`, `ellipse` | A rectangle in source pixels using `rect` |
+| `polygon`, `bezier` | A closed freeform outline from points or cubic segments |
+| `brush` | A stroke with radius, hardness, opacity, flow, spacing and per-point pressure. Set `erase:true` and provide an existing `base` mask to erase. Use a single-edge or multi-point path |
+| `import` | Raw grayscale coverage or the alpha channel of a JPEG/PNG/TIFF supported by the image decoder, with exactly the upright source dimensions. Use `channel:"gray"` or `"alpha"` |
+| `combine`, `refine` | Saved mask IDs and an algebra or refinement operation. Use `guided` or `edge_aware` to use native image evidence near the boundary |
+| `color`, `flood` | Linear Rec.2020 luminance, OKLab hue or chroma, sampled color distance, or a connected region starting at a pixel |
+| `subject_region`, `scene_region` | A saved subject region or analysis background/foreground. Pass `accept_proposal:true` to resolve a model proposal for review |
+
+Color, flood and guided selections read the full source grid at `stage`. Stage zero is the developed source. Stage one includes the first operation. Choose a stage before cropping or warping. Point, rectangular mean, and explicit value samples support OKLab, clipped encoded sRGB and linear Rec.2020. Use inclusive ranges and a transition width to select highlights, midtones, shadows, or neighboring colors. Combine a color mask with an anatomical mask using `intersection` to constrain its reach.
+
+An adjustment can use any R2 photographic operator with a mask. Save this example as `local.json` and substitute the IDs.
+
+```json
+{
+  "type":"localized","version":1,
+  "parameters":{"operator":"white_balance","kelvin":5700},
+  "masks":{
+    "target":"TARGET_UUID",
+    "exclusions":["EXCLUDE_UUID"],
+    "protections":[{"mask":"LIPS_UUID","mode":"hard","strength":1}]
+  }
+}
+```
+
+Run `op add PHOTO --parameters local.json --expect-revision REV --request-id local-1`. Run `masks effective PHOTO OP --roi X,Y,W,H --transparent -o effective.png` to check the final weights. Run `inspect operation PHOTO OP` to compare the resulting edit. Exclusions subtract their maximum coverage. Hard protection owns pixels where its sampled weight is at least 0.5 and leaves those pixels untouched by the operation. Soft protection reduces coverage according to its mask and strength. Overlapping protection rules use the strongest blocking value.
+
+Use `masks show MASK --revision REV` to inspect inherited dependencies. If an edit reports `stale_mask`, resolve the recipe again at the updated source stage or explicitly reuse its saved coverage with `use_frozen:true`. A mask that needs review must be accepted explicitly with `accept_review:true`, or use a user-verified region binding. Local operations map source masks through supported crop, projective and lens transforms at render time. `masks contact MASK_A,MASK_B -o sheet.png` produces a mapped comparison across photos. The exact mask export uses 16-bit linear grayscale in PNG. Overlay jobs also return provenance, panel mappings and checksums.
+
+[Executable selection and protection example](../examples/selection-workflow.sh)
+
+## Analyze subjects on Apple Silicon
+
+The main CLI runs without the vision runtime. Set up vision explicitly for each project. The worker uses native LiteRT and MediaPipe Tasks for semantics and landmarks, and ONNX Runtime for point- and box-prompted SAM 2. Models and runtimes are checked against pinned SHA-256 files. The CLI never downloads or changes them during an analysis. Use `vision models` for model licenses, versions, labels, limits and provider details.
+
+```sh
+spikes/vision/fetch-models.sh target/r3-models
+uv --no-managed-python venv --python 3.12 target/r3-vision-venv
+uv pip install --python target/r3-vision-venv/bin/python \
+  'mediapipe==0.10.35' 'onnxruntime==1.24.4'
+LITERT_LIB_DIR="$PWD/target/r3-models/litert" LITERT_NO_DOWNLOAD=1 \
+  CARGO_TARGET_DIR="$PWD/target/r3-vision-build" \
+  cargo build --release --locked --manifest-path crates/vision/Cargo.toml
+```
+
+The wheels supply the two native libraries. OpenRetouch launches a Rust binary for inference. Use `schema vision-config` to create a JSON object with `worker`, `models`, `litert`, `onnx`, `mediapipe` and `provider:"cpu"`. The first two paths point to the compiled `openretouch-vision` worker and `target/r3-models/models`. The last three file paths identify `libLiteRt.dylib`, `libonnxruntime.1.24.4.dylib`, and `libmediapipe.dylib`. The two wheel libraries are under the environment’s `site-packages/onnxruntime/capi` and `site-packages/mediapipe/tasks/c` directories. Run `vision install config.json` and save the returned installation UUID.
+
+1. Run `vision analyze PHOTO INPUT.json` with `{"installation":"INSTALLATION_UUID"}`. To correct a missed or overlapping instance, supply one prompt object per candidate in `prompts`. A prompt has a source-pixel `bounds` rectangle and/or `positive` points, plus optional `negative` points. The analysis keeps the old subject IDs available. An analysis request can include `timeout_seconds` and a caller-supplied `cancel_id` for `vision cancel ID`.
+2. Inspect `vision overlay ANALYSIS --max-edge 1200 -o subjects.png`. Add `--semantic` for class colors or use `--roi X,Y,W,H` in place of the preview edge for native evidence. Read the label legend from the artifact. Use `subjects show PHOTO SUBJECT` for pose and face landmarks, overlap, detection provenance, and region states.
+3. Use `subjects bind-role PHOTO FILE` with `{"subject":"SUBJECT_UUID","name":"client"}`. Bind each photo independently. Use `subjects correct-laterality PHOTO FILE` with `{"subject":"SUBJECT_UUID","laterality":"model"}` after checking the anatomical side, or `"swap"` if reversed. `"unknown"` removes the confirmation. Keep sides unknown when the pose is ambiguous.
+4. Resolve the chosen region and inspect its native boundary. Refine, paint, erase or import a mask where needed. Use `subjects bind-region PHOTO FILE` with `{"subject":"SUBJECT_UUID","region":"neck","mask":"VERIFIED_MASK_UUID"}` to confirm the corrected region. Use `mask:null` to remove that binding. Hair strands, accessories, makeup, eyelashes and natural marks need manual review or protection. A model region with insufficient visibility evidence returns an explicit state.
+5. For role-based sync, add `"semantic":{"target":{"role":"client","region":"neck"}}` to a portable preset item containing a normal global adjustment. A binding can include exclusions or hard/soft protections by role and region. By default synchronization requires verified masks. Set `accept_proposals:true` only when the workflow explicitly allows model proposals. Import the preset, then run `presets synchronize PRESET_UUID SYNC.json` with `{"missing":"skip","targets":[{"photo":"PHOTO_A"},{"photo":"PHOTO_B"}]}`. `"reject"` rolls back the photo revisions on a missing region. `"skip"` reports the slot and leaves it inactive. Both policies preserve per-photo overrides unless `sync.reset_overrides` is enabled.
+
+Use `schema analyze-photo`, `bind-role`, `bind-region`, `correct-subject`, and `semantic-preset-sync` for the JSON contracts. The recorded mask and source stage are sufficient to reopen and render an accepted edit without inference. [Vision measurements and scope](ARCHITECTURE.md#r3-vision-and-mask-validation)
+
 ## Inspect and export
 
 Choose new output paths outside the project with an existing parent. JPEG is 8-bit and composites transparency onto linear black. PNG and TIFF have straight alpha and default to 16-bit, with `--bits 8` available. The default embedded profile is sRGB. Choose `--profile display-p3`, `adobe-rgb`, `prophoto-rgb` or `--icc FILE` for a compatible RGB ICC. `profile display-p3` and `profile --icc FILE` report the destination profile identity. `photos show PHOTO` reports the source profile, assumptions and EXIF fields.
@@ -128,12 +206,12 @@ Pass `--json` for one JSON document on stdout. A success has `status: "ok"`, `sc
 | 1 | I/O, database or internal failure |
 | 2 | Invalid command, arguments or graph |
 | 3 | Missing project, photo, revision or job |
-| 4 | Project already exists, output collision, request conflict, revision conflict or job conflict |
-| 5 | Unsupported capability, file format, color profile or schema version |
+| 4 | Project already exists, output collision, request conflict, revision conflict, job conflict, stale mask or mask needs review |
+| 5 | Unsupported capability, file format, color profile, schema version or inference failure |
 | 6 | Invalid project or image, changed or missing source/artifact |
-| 7 | Canceled job |
+| 7 | Canceled render or analysis |
 
-Use a unique `--request-id` for each intended mutation. For project, photo, RAW, reference, sample, preset and job mutations, the same key and arguments retrieve the saved result, including after reopening. Different arguments with the same key return `request_conflict`. Use `--expect-revision` on operation and history mutations to reject edits based on stale state.
+Use a unique `--request-id` for each intended mutation. For project, photo, RAW, reference, sample, preset, mask, subject and job mutations, the same key and arguments retrieve the saved result, including after reopening. Different arguments with the same key return `request_conflict`. Use `--expect-revision` on operation and history mutations to reject edits based on stale state.
 
 ### Render recovery
 

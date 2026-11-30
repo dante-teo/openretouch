@@ -340,6 +340,13 @@ pub enum Adjustment {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mask: Option<crate::Mask>,
     },
+    Localized {
+        #[serde(default = "operation_version")]
+        #[schemars(range(min = 1, max = 1))]
+        version: u32,
+        parameters: Photographic,
+        masks: crate::LocalMask,
+    },
 }
 
 impl Adjustment {
@@ -367,6 +374,15 @@ impl Adjustment {
             } => {
                 validate_operation_version(*version, "geometry")?;
                 parameters.validate()
+            }
+            Self::Localized {
+                version,
+                parameters,
+                masks,
+            } => {
+                validate_operation_version(*version, "localized")?;
+                parameters.validate()?;
+                masks.validate()
             }
             Self::Photographic {
                 version,
@@ -499,7 +515,10 @@ impl Edit {
                 parameters.validate()?;
                 true
             }
-            Some(Adjustment::Photographic { parameters, .. }) => {
+            Some(
+                Adjustment::Photographic { parameters, .. }
+                | Adjustment::Localized { parameters, .. },
+            ) => {
                 parameters.validate()?;
                 true
             }
@@ -594,6 +613,29 @@ pub enum RenderKind {
         after: RenderTarget,
         max_edge: u32,
     },
+    MaskEvidence {
+        mask: Uuid,
+        roi: Option<PixelRegion>,
+        transparent: bool,
+    },
+    EffectiveMask {
+        target: RenderTarget,
+        operation: Uuid,
+        roi: Option<PixelRegion>,
+        transparent: bool,
+    },
+    SubjectEvidence {
+        analysis: Uuid,
+        roi: Option<PixelRegion>,
+        max_edge: Option<u32>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        semantic: bool,
+    },
+    MaskContact {
+        masks: Vec<Uuid>,
+        columns: u32,
+        cell: u32,
+    },
     Contact {
         targets: Vec<RenderTarget>,
         columns: u32,
@@ -620,6 +662,14 @@ pub struct RenderPlan {
 }
 
 #[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
+pub struct SelectionEvidence {
+    pub masks: Vec<Uuid>,
+    pub analyses: Vec<Uuid>,
+    pub operation: Option<Uuid>,
+    pub legend: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
 pub struct Artifact {
     pub path: PathBuf,
     pub width: u32,
@@ -634,6 +684,8 @@ pub struct Artifact {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub metadata_fields: Vec<String>,
     pub mappings: Vec<Mapping>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<SelectionEvidence>,
     pub blake3: String,
 }
 
@@ -904,7 +956,9 @@ fn operation_stage(previous: &Stage, op: &Operation) -> Result<Stage> {
                 }
             }
         }
-        Adjustment::Photographic { parameters, .. } => active &= !parameters.neutral(),
+        Adjustment::Photographic { parameters, .. } | Adjustment::Localized { parameters, .. } => {
+            active &= !parameters.neutral()
+        }
     }
     if active {
         let mut hash = blake3::Hasher::new();
@@ -1090,6 +1144,30 @@ pub enum RenderInput {
         before: Selection,
         after: Selection,
         max_edge: u32,
+    },
+    MaskEvidence {
+        mask: Uuid,
+        roi: Option<PixelRegion>,
+        transparent: bool,
+    },
+    EffectiveMask {
+        photo: String,
+        selection: Selection,
+        operation: Uuid,
+        roi: Option<PixelRegion>,
+        transparent: bool,
+    },
+    SubjectEvidence {
+        analysis: Uuid,
+        roi: Option<PixelRegion>,
+        max_edge: Option<u32>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        semantic: bool,
+    },
+    MaskContact {
+        masks: Vec<Uuid>,
+        columns: u32,
+        cell: u32,
     },
     Contact {
         photos: Vec<String>,

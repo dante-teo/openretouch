@@ -15,7 +15,7 @@ use uuid::Uuid;
 use crate::{color, model::stages, *};
 
 const APPLICATION_ID: u32 = 0x4f52_4554;
-const SCHEMA_VERSION: u32 = 5;
+const SCHEMA_VERSION: u32 = 6;
 const PHOTO_COLUMNS: &str = "id, short_id, name, source_path, mode, asset_hash, rating, flag, source_json, initial, current, raw_json";
 
 const MIGRATIONS: &[&str] = &[
@@ -43,6 +43,17 @@ const MIGRATIONS: &[&str] = &[
     "CREATE TABLE reference_images (seq INTEGER PRIMARY KEY, id TEXT UNIQUE NOT NULL, record TEXT NOT NULL);
      CREATE TABLE color_samples (seq INTEGER PRIMARY KEY, id TEXT UNIQUE NOT NULL, record TEXT NOT NULL);",
     "CREATE TABLE presets (id TEXT NOT NULL, edition INTEGER NOT NULL, record TEXT NOT NULL, PRIMARY KEY(id, edition));",
+    "CREATE TABLE selection_recipes (id TEXT NOT NULL, version INTEGER NOT NULL, photo_id TEXT NOT NULL REFERENCES photos(id), record TEXT NOT NULL, PRIMARY KEY(id,version));
+     CREATE TABLE resolved_masks (id TEXT PRIMARY KEY, photo_id TEXT NOT NULL REFERENCES photos(id), recipe_id TEXT NOT NULL, recipe_version INTEGER NOT NULL, record TEXT NOT NULL,
+        FOREIGN KEY(recipe_id,recipe_version) REFERENCES selection_recipes(id,version));
+     CREATE INDEX masks_by_photo ON resolved_masks(photo_id);
+     CREATE TABLE vision_analyses (id TEXT PRIMARY KEY, photo_id TEXT NOT NULL REFERENCES photos(id), cache_key TEXT NOT NULL UNIQUE, record TEXT NOT NULL);
+     CREATE TABLE vision_subjects (id TEXT PRIMARY KEY, photo_id TEXT NOT NULL REFERENCES photos(id), analysis_id TEXT NOT NULL REFERENCES vision_analyses(id));
+     CREATE INDEX analyses_by_photo ON vision_analyses(photo_id);
+     CREATE TABLE subject_laterality (subject_id TEXT PRIMARY KEY REFERENCES vision_subjects(id), record TEXT NOT NULL);
+     CREATE TABLE subject_regions (subject_id TEXT NOT NULL REFERENCES vision_subjects(id), region TEXT NOT NULL, mask_id TEXT NOT NULL REFERENCES resolved_masks(id), PRIMARY KEY(subject_id,region));
+     CREATE TABLE vision_installations (id TEXT PRIMARY KEY, record TEXT NOT NULL);
+     CREATE TABLE subject_roles (photo_id TEXT NOT NULL REFERENCES photos(id), name TEXT NOT NULL, subject_id TEXT NOT NULL REFERENCES vision_subjects(id), PRIMARY KEY(photo_id,name));",
 ];
 
 pub struct Project {
@@ -577,10 +588,20 @@ impl Project {
                 {
                     self.open_development(&photo, development)?;
                 }
+                crate::selection::validate_local_refs(&self.db, &photo, &revision)?;
                 seen.insert(revision.id);
                 checked_revisions += 1;
             }
         }
+        let mut masks = self.db.prepare("SELECT record FROM resolved_masks")?;
+        let mut verified = std::collections::HashSet::new();
+        for row in masks.query_map([], |row| row.get::<_, String>(0))? {
+            let mask: crate::ResolvedMask = serde_json::from_str(&row?)?;
+            if verified.insert((mask.asset_blake3.clone(), mask.width, mask.height)) {
+                crate::selection::load(self, &mask)?;
+            }
+        }
+        crate::vision::validate_evidence(self)?;
         let references = self.references()?;
         for reference in &references {
             let photo = &reference.photo;
@@ -989,6 +1010,7 @@ impl Project {
             check_expected(&photo, expected)?;
             let mut revision = revision_in(tx, photo.id, photo.current_revision)?;
             revision.graph.edit(&photo, edit)?;
+            crate::selection::validate_local_refs(tx, &photo, &revision)?;
             commit_revision(tx, revision)
         })
     }
@@ -1123,7 +1145,20 @@ mod tests {
         project
             .db
             .execute_batch(
-                "DROP TABLE jobs; DROP TABLE reference_images; DROP TABLE color_samples; DROP TABLE presets; ALTER TABLE photos DROP COLUMN raw_json; PRAGMA user_version=1;",
+                "DROP TABLE subject_roles;
+                 DROP TABLE subject_regions;
+                 DROP TABLE subject_laterality;
+                 DROP TABLE vision_subjects;
+                 DROP TABLE vision_analyses;
+                 DROP TABLE vision_installations;
+                 DROP TABLE resolved_masks;
+                 DROP TABLE selection_recipes;
+                 DROP TABLE jobs;
+                 DROP TABLE reference_images;
+                 DROP TABLE color_samples;
+                 DROP TABLE presets;
+                 ALTER TABLE photos DROP COLUMN raw_json;
+                 PRAGMA user_version=1;",
             )
             .unwrap();
         drop(project);
