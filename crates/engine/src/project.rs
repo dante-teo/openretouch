@@ -14,9 +14,9 @@ use uuid::Uuid;
 
 use crate::{color, model::stages, *};
 
-const APPLICATION_ID: u32 = 0x4f52_4554;
-const SCHEMA_VERSION: u32 = 8;
-const PHOTO_COLUMNS: &str = "id, short_id, name, source_path, mode, asset_hash, rating, flag, source_json, initial, current, raw_json";
+pub(crate) const APPLICATION_ID: u32 = 0x4f52_4554;
+pub(crate) const SCHEMA_VERSION: u32 = 10;
+pub(crate) const PHOTO_COLUMNS: &str = "id, short_id, name, source_path, mode, asset_hash, rating, flag, source_json, initial, current, raw_json";
 
 const MIGRATIONS: &[&str] = &[
     "CREATE TABLE project (id TEXT NOT NULL PRIMARY KEY);
@@ -56,6 +56,15 @@ const MIGRATIONS: &[&str] = &[
      CREATE TABLE subject_roles (photo_id TEXT NOT NULL REFERENCES photos(id), name TEXT NOT NULL, subject_id TEXT NOT NULL REFERENCES vision_subjects(id), PRIMARY KEY(photo_id,name));",
     "CREATE TABLE blemish_sets (id TEXT PRIMARY KEY, photo_id TEXT NOT NULL REFERENCES photos(id), revision_id TEXT NOT NULL REFERENCES revisions(id), record TEXT NOT NULL);",
     "CREATE TABLE external_preparations (id TEXT PRIMARY KEY, photo_id TEXT NOT NULL REFERENCES photos(id), record TEXT NOT NULL);",
+    "CREATE TABLE export_presets (id TEXT PRIMARY KEY, record TEXT NOT NULL);
+     CREATE TABLE photo_labels (photo_id TEXT NOT NULL REFERENCES photos(id), kind TEXT NOT NULL CHECK(kind IN ('tag','group')),
+         label TEXT NOT NULL, PRIMARY KEY(photo_id, kind, label));
+     CREATE INDEX photo_labels_lookup ON photo_labels(kind, label, photo_id);
+     CREATE TABLE photo_reviews (photo_id TEXT PRIMARY KEY REFERENCES photos(id), status TEXT NOT NULL);
+     CREATE TABLE batches (seq INTEGER PRIMARY KEY, id TEXT UNIQUE NOT NULL, cancel_requested INTEGER NOT NULL DEFAULT 0, record TEXT NOT NULL);
+     CREATE TABLE batch_photos (batch_id TEXT NOT NULL REFERENCES batches(id) ON DELETE CASCADE, position INTEGER NOT NULL,
+         completed INTEGER NOT NULL DEFAULT 0, record TEXT NOT NULL, PRIMARY KEY(batch_id, position));",
+    "CREATE TABLE snapshot_revisions (id TEXT PRIMARY KEY REFERENCES revisions(id));",
 ];
 
 pub struct Project {
@@ -89,7 +98,7 @@ fn row_uuid(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<Uuid> {
     })
 }
 
-fn row_photo(row: &rusqlite::Row<'_>) -> rusqlite::Result<Photo> {
+pub(crate) fn row_photo(row: &rusqlite::Row<'_>) -> rusqlite::Result<Photo> {
     let tag = |column| -> rusqlite::Result<String> {
         Ok(format!("\"{}\"", row.get::<_, String>(column)?))
     };
@@ -147,6 +156,28 @@ pub(crate) fn revision_in(db: &Connection, photo: Uuid, revision: Uuid) -> Resul
     db.query_row("SELECT id, photo_id, parent, created_at, graph FROM revisions WHERE id = ?1 AND photo_id = ?2",
         params![revision.to_string(), photo.to_string()], row_revision).optional()?.ok_or_else(||
         Error::new(ErrorCode::NotFound, format!("revision {revision} was not found for photo {photo}")))
+}
+
+pub(crate) fn visible_revision_in(
+    db: &Connection,
+    photo: Uuid,
+    revision: Uuid,
+) -> Result<Revision> {
+    if db
+        .query_row(
+            "SELECT 1 FROM snapshot_revisions WHERE id=?1",
+            [revision.to_string()],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some()
+    {
+        return Err(Error::new(
+            ErrorCode::NotFound,
+            format!("revision {revision} is a private snapshot dependency"),
+        ));
+    }
+    revision_in(db, photo, revision)
 }
 
 fn insert_revision(db: &Connection, revision: &Revision) -> Result<()> {
@@ -222,7 +253,7 @@ fn migrate(db: &mut Connection, create: Option<Uuid>) -> Result<()> {
     Ok(())
 }
 
-fn check_suffix(path: &Path) -> Result<()> {
+pub(crate) fn check_suffix(path: &Path) -> Result<()> {
     if path.extension().and_then(|e| e.to_str()) != Some("orp") {
         return Err(Error::new(
             ErrorCode::InvalidArgument,
@@ -255,13 +286,13 @@ pub(crate) fn path_text(path: &Path) -> Result<&str> {
 }
 
 #[cfg(any(target_vendor = "apple", target_os = "linux"))]
-fn publish_project(from: &Path, to: &Path) -> io::Result<()> {
+pub(crate) fn publish_project(from: &Path, to: &Path) -> io::Result<()> {
     use rustix::fs::{CWD, RenameFlags, renameat_with};
     renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE).map_err(Into::into)
 }
 
 #[cfg(not(any(target_vendor = "apple", target_os = "linux")))]
-fn publish_project(_from: &Path, _to: &Path) -> io::Result<()> {
+pub(crate) fn publish_project(_from: &Path, _to: &Path) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "atomic directory creation requires macOS or Linux",
@@ -550,6 +581,12 @@ impl Project {
             ));
         }
         crate::external::store::validate_assets(self, &tx)?;
+        for preset in self.export_presets()? {
+            preset.validate()?;
+            for mark in preset.options.watermarks {
+                crate::watermark::load(self, &mark.asset)?;
+            }
+        }
         let mut checked_revisions = 0;
         let mut photos = tx.prepare(&format!("SELECT {PHOTO_COLUMNS} FROM photos"))?;
         for photo in photos.query_map([], row_photo)? {
@@ -794,7 +831,11 @@ impl Project {
         Ok(file)
     }
 
-    fn open_development(&self, photo: &Photo, development: &RawDevelopment) -> Result<File> {
+    pub(crate) fn open_development(
+        &self,
+        photo: &Photo,
+        development: &RawDevelopment,
+    ) -> Result<File> {
         raw::open(
             &self.root,
             &photo.asset_hash,
@@ -845,16 +886,7 @@ impl Project {
                 "rating must be between 0 and 5",
             ));
         }
-        let order = match query.sort {
-            Sort::Imported => "seq",
-            Sort::Name => "name COLLATE NOCASE",
-            Sort::Rating => "rating",
-            Sort::CaptureTime => {
-                "coalesce(json_extract(source_json, '$.exif.DateTimeOriginal'), '')"
-            }
-            Sort::Flag => "CASE flag WHEN 'pick' THEN 2 WHEN 'reject' THEN 0 ELSE 1 END",
-        };
-        let direction = if query.descending { "DESC" } else { "ASC" };
+        let order = crate::collection::sort_order(query.sort, query.descending);
         let filter = "WHERE rating >= ?1 AND (?2 IS NULL OR flag = ?2)";
         let rating = query.min_rating.unwrap_or(0);
         let flag = query.flag.map(flag_text);
@@ -864,7 +896,9 @@ impl Project {
             params![rating, flag],
             |row| row.get::<_, i64>(0),
         )? as u64;
-        let mut statement = tx.prepare(&format!("SELECT {PHOTO_COLUMNS} FROM photos {filter} ORDER BY {order} {direction}, seq ASC LIMIT ?3 OFFSET ?4"))?;
+        let mut statement = tx.prepare(&format!(
+            "SELECT {PHOTO_COLUMNS} FROM photos {filter} ORDER BY {order} LIMIT ?3 OFFSET ?4"
+        ))?;
         let items = statement
             .query_map(params![rating, flag, query.limit, query.offset], row_photo)?
             .collect::<rusqlite::Result<_>>()?;
@@ -964,7 +998,7 @@ impl Project {
             Selection::Original => photo.initial_revision,
             Selection::Revision(id) => *id,
         };
-        revision_in(&self.db, photo.id, id)
+        visible_revision_in(&self.db, photo.id, id)
     }
 
     pub fn history(&self, id: &str, offset: u32, limit: u32) -> Result<Page<Revision>> {
@@ -972,11 +1006,11 @@ impl Project {
         let tx = self.db.unchecked_transaction()?;
         let id = photo_in(&tx, id)?.id.to_string();
         let total = tx.query_row(
-            "SELECT COUNT(*) FROM revisions WHERE photo_id = ?1",
+            "SELECT COUNT(*) FROM revisions WHERE photo_id = ?1 AND id NOT IN (SELECT id FROM snapshot_revisions)",
             [&id],
             |row| row.get::<_, i64>(0),
         )? as u64;
-        let mut statement = tx.prepare("SELECT id, photo_id, parent, created_at, graph FROM revisions WHERE photo_id = ?1 ORDER BY seq DESC LIMIT ?2 OFFSET ?3")?;
+        let mut statement = tx.prepare("SELECT id, photo_id, parent, created_at, graph FROM revisions WHERE photo_id = ?1 AND id NOT IN (SELECT id FROM snapshot_revisions) ORDER BY seq DESC LIMIT ?2 OFFSET ?3")?;
         let items = statement
             .query_map(params![id, limit, offset], row_revision)?
             .collect::<rusqlite::Result<_>>()?;
@@ -1169,7 +1203,13 @@ mod tests {
         project
             .db
             .execute_batch(
-                "DROP TABLE external_preparations;
+                "DROP TABLE snapshot_revisions;
+                 DROP TABLE batch_photos;
+                 DROP TABLE batches;
+                 DROP TABLE photo_reviews;
+                 DROP TABLE photo_labels;
+                 DROP TABLE export_presets;
+                 DROP TABLE external_preparations;
                  DROP TABLE blemish_sets;
                  DROP TABLE subject_roles;
                  DROP TABLE subject_regions;

@@ -74,16 +74,7 @@ pub(crate) fn validate_assets(project: &Project, db: &Connection) -> Result<()> 
                 "external preparation stage is absent from its pinned revision",
             ));
         }
-        for asset in [
-            &manifest.image,
-            &manifest.effective_mask,
-            &prepared.pinned_input,
-        ]
-        .into_iter()
-        .chain(manifest.masks.iter().map(|mask| &mask.asset))
-        .chain(&manifest.references)
-        .chain(prepared.candidates.iter().map(|candidate| &candidate.asset))
-        {
+        for asset in prepared.assets() {
             verify(project, prepared.id, asset)?;
         }
     }

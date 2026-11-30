@@ -32,12 +32,16 @@ pub enum PresetCategory {
     Detail,
     Match,
     Retouch,
+    Composition,
 }
 
 impl PresetCategory {
-    fn of(adjustment: &Adjustment) -> Result<Self> {
+    pub(crate) fn of(adjustment: &Adjustment) -> Result<Self> {
         let category = match adjustment {
             Adjustment::Exposure { .. } => Self::Tone,
+            Adjustment::Geometry { parameters, .. } if parameters.rectify_quad.is_none() => {
+                Self::Composition
+            }
             Adjustment::Photographic {
                 parameters,
                 mask: None,
@@ -60,7 +64,7 @@ impl PresetCategory {
             _ => {
                 return Err(Error::new(
                     ErrorCode::Unsupported,
-                    "presets support photographic adjustments and portable semantic skin or frequency operations",
+                    "presets support photographic adjustments, composition without rectification points, and portable semantic skin or frequency operations",
                 ));
             }
         };
@@ -113,8 +117,12 @@ pub struct Preset {
     pub id: Uuid,
     pub edition: u32,
     pub name: String,
-    #[schemars(length(min = 1, max = 128))]
+    #[serde(default)]
+    #[schemars(length(max = 128))]
     pub items: Vec<PresetItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(length(max = 128))]
+    pub reshapes: Vec<crate::RecipeReshapeSlot>,
 }
 
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
@@ -124,6 +132,12 @@ pub struct PresetBinding {
     pub edition: u32,
     pub category: PresetCategory,
     pub overridden: bool,
+}
+
+impl PresetBinding {
+    pub(crate) fn matches_slot(&self, preset: Uuid, slot: Uuid) -> bool {
+        self.preset_id == preset && self.slot_id == slot
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
@@ -175,6 +189,8 @@ pub struct SemanticPresetSync {
     #[serde(default)]
     pub sync: PresetSync,
     pub missing: MissingRegionPolicy,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reshape_mappings: Vec<crate::RecipeReshapeMapping>,
 }
 
 #[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
@@ -189,10 +205,20 @@ pub struct SemanticSyncIssue {
     pub code: ErrorCode,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub region_state: Option<crate::RegionState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<SemanticRegion>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reshape_area: Option<crate::RecipeReshapeArea>,
     pub message: String,
 }
 
 impl SemanticBinding {
+    pub(crate) fn regions(&self) -> impl Iterator<Item = &SemanticRegion> {
+        std::iter::once(&self.target)
+            .chain(&self.exclusions)
+            .chain(self.protections.iter().map(|protection| &protection.region))
+    }
+
     fn validate(&self) -> Result<()> {
         if self.exclusions.len() + self.protections.len() > 32
             || self.protections.iter().any(|p| {
@@ -205,10 +231,7 @@ impl SemanticBinding {
                 "invalid semantic exclusions or protection strengths",
             ));
         }
-        for region in std::iter::once(&self.target)
-            .chain(&self.exclusions)
-            .chain(self.protections.iter().map(|p| &p.region))
-        {
+        for region in self.regions() {
             validate_role(&region.role)?;
             if matches!(region.region, Region::Foreground | Region::Background) {
                 return Err(Error::new(
@@ -225,7 +248,29 @@ impl SemanticBinding {
 #[serde(default, deny_unknown_fields)]
 pub struct PresetSync {
     pub categories: Vec<PresetCategory>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub slots: Vec<Uuid>,
     pub reset_overrides: bool,
+}
+
+impl PresetSync {
+    pub(crate) fn selects(&self, slot: Uuid, category: PresetCategory) -> bool {
+        (self.categories.is_empty() || self.categories.contains(&category))
+            && (self.slots.is_empty() || self.slots.contains(&slot))
+    }
+
+    fn preserves_override(&self, graph: &Graph, preset: Uuid, slot: Uuid) -> bool {
+        !self.reset_overrides
+            && (graph
+                .preset_removals
+                .iter()
+                .any(|binding| binding.matches_slot(preset, slot))
+                || graph
+                    .operations
+                    .iter()
+                    .filter_map(|op| op.preset.as_ref())
+                    .any(|binding| binding.overridden && binding.matches_slot(preset, slot)))
+    }
 }
 
 impl Preset {
@@ -241,7 +286,7 @@ impl Preset {
             || self.name.trim().is_empty()
             || self.name.len() > 128
             || self.name.chars().any(char::is_control)
-            || !(1..=128).contains(&self.items.len())
+            || !(1..=128).contains(&(self.items.len() + self.reshapes.len()))
         {
             return Err(Error::new(
                 ErrorCode::InvalidArgument,
@@ -250,7 +295,7 @@ impl Preset {
         }
         let mut slots = HashSet::with_capacity(self.items.len());
         for item in &self.items {
-            PresetCategory::of(&item.adjustment)?;
+            let category = PresetCategory::of(&item.adjustment)?;
             if item.slot_id.is_nil() || !slots.insert(item.slot_id) {
                 return Err(Error::new(
                     ErrorCode::InvalidArgument,
@@ -279,16 +324,42 @@ impl Preset {
             } else {
                 item.adjustment.validate_parameters(item.strength)?;
             }
+            if category == PresetCategory::Composition
+                && (item.semantic.is_some() || ![0.0, 1.0].contains(&item.strength))
+            {
+                return Err(Error::new(
+                    ErrorCode::InvalidArgument,
+                    "composition uses strength 0 or 1 and cannot use a semantic mask",
+                ));
+            }
             if let Some(semantic) = &item.semantic {
                 semantic.validate()?;
             }
         }
+        for shape in &self.reshapes {
+            if shape.slot_id.is_nil() || !slots.insert(shape.slot_id) {
+                return Err(Error::new(
+                    ErrorCode::InvalidArgument,
+                    "preset slots must have distinct, non-empty UUIDs",
+                ));
+            }
+        }
         Ok(())
+    }
+
+    pub(crate) fn has_slot(&self, slot: Uuid) -> bool {
+        self.items.iter().any(|item| item.slot_id == slot)
+            || self.reshapes.iter().any(|item| item.slot_id == slot)
     }
 }
 
 impl PresetItem {
-    fn operation(&self, id: Uuid, preset: &Preset, category: PresetCategory) -> Operation {
+    pub(crate) fn operation(
+        &self,
+        id: Uuid,
+        preset: &Preset,
+        category: PresetCategory,
+    ) -> Operation {
         Operation {
             id,
             enabled: self.enabled,
@@ -391,10 +462,38 @@ impl Project {
                 Selection::Original => photo.initial_revision,
                 Selection::Revision(id) => *id,
             };
-            let revision = revision_in(tx, photo.id, revision_id)?;
+            let revision = crate::project::visible_revision_in(tx, photo.id, revision_id)?;
             let operations: HashSet<_> = operations.iter().copied().collect();
             let mut items = Vec::new();
+            let mut reshapes = Vec::new();
             for op in revision.graph.operations {
+                if let Adjustment::Retouch {
+                    parameters:
+                        Retouch::Liquify {
+                            anatomy: Some(anatomy),
+                            ..
+                        },
+                    ..
+                } = &op.adjustment
+                {
+                    if operations.is_empty() || operations.contains(&op.id) {
+                        let area = match anatomy {
+                            crate::AnatomyGeometry::UpperArm(arm) => {
+                                crate::RecipeReshapeArea::UpperArm { side: arm.side }
+                            }
+                            crate::AnatomyGeometry::Contour(shape) => {
+                                crate::RecipeReshapeArea::Contour {
+                                    region: shape.region,
+                                }
+                            }
+                        };
+                        reshapes.push(crate::RecipeReshapeSlot {
+                            slot_id: Uuid::new_v4(),
+                            area,
+                        });
+                    }
+                    continue;
+                }
                 let portable = PresetCategory::of(&op.adjustment).is_ok();
                 if (operations.is_empty() && portable) || operations.contains(&op.id) {
                     items.push(PresetItem {
@@ -406,7 +505,7 @@ impl Project {
                     });
                 }
             }
-            if !operations.is_empty() && operations.len() != items.len() {
+            if !operations.is_empty() && operations.len() != items.len() + reshapes.len() {
                 return Err(Error::new(
                     ErrorCode::NotFound,
                     "one or more selected preset operations were not found",
@@ -418,6 +517,7 @@ impl Project {
                 edition: 1,
                 name,
                 items,
+                reshapes,
             };
             store(tx, &preset)?;
             Ok(preset)
@@ -448,6 +548,52 @@ impl Project {
             }
             store(tx, &preset)?;
             Ok(preset)
+        })
+    }
+
+    pub fn preset_remove(
+        &mut self,
+        id: Uuid,
+        target: &PresetTarget,
+        sync: &PresetSync,
+        request: Option<&str>,
+    ) -> Result<Revision> {
+        let key = signature("presets remove", &(id, target, sync))?;
+        self.mutation(request, &key, |tx| {
+            preset_in(tx, id, None)?;
+            let photo = photo_in(tx, &target.photo)?;
+            check_expected(&photo, target.expect_revision)?;
+            let mut revision = revision_in(tx, photo.id, photo.current_revision)?;
+            let remove = |binding: &PresetBinding| {
+                binding.preset_id == id
+                    && sync.selects(binding.slot_id, binding.category)
+                    && (sync.reset_overrides || !binding.overridden)
+            };
+            let previous = (
+                revision.graph.operations.len(),
+                revision.graph.preset_removals.len(),
+            );
+            revision
+                .graph
+                .operations
+                .retain(|op| !op.preset.as_ref().is_some_and(remove));
+            if sync.reset_overrides {
+                revision
+                    .graph
+                    .preset_removals
+                    .retain(|binding| !remove(binding));
+            }
+            if previous
+                == (
+                    revision.graph.operations.len(),
+                    revision.graph.preset_removals.len(),
+                )
+            {
+                return Ok(revision);
+            }
+            stages(&photo, &revision.graph)?;
+            crate::selection::validate_local_refs(tx, &photo, &revision)?;
+            commit_revision(tx, revision)
         })
     }
 
@@ -483,13 +629,13 @@ impl Project {
                 }
                 check_expected(&photo, target.expect_revision)?;
                 let mut revision = revision_in(tx, photo.id, photo.current_revision)?;
-                if preset.items.iter().any(|item| item.semantic.is_some()) {
+                if !preset.reshapes.is_empty() || preset.items.iter().any(|item| item.semantic.is_some()) {
                     return Err(Error::new(
                         ErrorCode::InvalidArgument,
-                        "use presets synchronize for presets with subject-role bindings",
+                        "use presets synchronize for presets with subject-role bindings or mapped reshapes",
                     ));
                 }
-                if synchronize(&preset, &mut revision.graph, sync, &HashMap::new())? {
+                if synchronize(&preset, &mut revision.graph, sync, &HashMap::new(), false)? {
                     stages(&photo, &revision.graph)?;
                     revision = commit_revision(tx, revision)?;
                 }
@@ -501,22 +647,30 @@ impl Project {
 }
 
 fn validate_slot_history(db: &Connection, preset: &Preset) -> Result<()> {
-    let categories = preset
-        .items
-        .iter()
-        .map(|item| Ok((item.slot_id, PresetCategory::of(&item.adjustment)?)))
-        .collect::<Result<HashMap<_, _>>>()?;
+    let slots = |preset: &Preset| -> Result<HashMap<_, _>> {
+        let mut identities = preset
+            .items
+            .iter()
+            .map(|item| Ok((item.slot_id, (PresetCategory::of(&item.adjustment)?, None))))
+            .collect::<Result<HashMap<_, _>>>()?;
+        identities.extend(
+            preset
+                .reshapes
+                .iter()
+                .map(|slot| (slot.slot_id, (PresetCategory::Retouch, Some(slot.area)))),
+        );
+        Ok(identities)
+    };
+    let categories = slots(preset)?;
     let mut query = db.prepare("SELECT record FROM presets WHERE id = ?1")?;
     let records = query.query_map([preset.id.to_string()], |row| row.get::<_, String>(0))?;
     for record in records {
         let previous: Preset = serde_json::from_str(&record?)?;
-        for item in previous.items {
-            if let Some(category) = categories.get(&item.slot_id)
-                && *category != PresetCategory::of(&item.adjustment)?
-            {
+        for (id, old) in slots(&previous)? {
+            if categories.get(&id).is_some_and(|category| *category != old) {
                 return Err(Error::new(
                     ErrorCode::InvalidArgument,
-                    "preset slot categories are stable; use a new slot ID for a different category",
+                    "preset slot categories and reshape areas are stable; use a new slot ID for a different category or area",
                 ));
             }
         }
@@ -542,10 +696,9 @@ fn synchronize(
     graph: &mut Graph,
     sync: &PresetSync,
     masks: &HashMap<Uuid, LocalMask>,
+    preserve_unresolved: bool,
 ) -> Result<bool> {
-    let selected = |category| sync.categories.is_empty() || sync.categories.contains(&category);
     let belongs = |binding: &PresetBinding| binding.preset_id == preset.id;
-    let has_slot = |slot_id| preset.items.iter().any(|item| item.slot_id == slot_id);
     let has_retouch = preset
         .items
         .iter()
@@ -553,32 +706,32 @@ fn synchronize(
     let original_operations = graph.operations.clone();
     let original_tombstones = graph.preset_removals.clone();
     if sync.reset_overrides {
-        graph
-            .preset_removals
-            .retain(|binding| !belongs(binding) || !selected(binding.category));
+        graph.preset_removals.retain(|binding| {
+            !belongs(binding) || !sync.selects(binding.slot_id, binding.category)
+        });
     }
     graph.operations.retain(|op| {
         op.preset.as_ref().is_none_or(|binding| {
             !belongs(binding)
-                || !selected(binding.category)
-                || has_slot(binding.slot_id)
+                || !sync.selects(binding.slot_id, binding.category)
+                || preset.has_slot(binding.slot_id)
                 || (binding.overridden && !sync.reset_overrides)
         })
     });
     for item in &preset.items {
         let category = PresetCategory::of(&item.adjustment)?;
-        if !selected(category)
+        if !sync.selects(item.slot_id, category)
             || graph
                 .preset_removals
                 .iter()
-                .any(|binding| belongs(binding) && binding.slot_id == item.slot_id)
+                .any(|binding| binding.matches_slot(preset.id, item.slot_id))
         {
             continue;
         }
         let existing = graph.operations.iter_mut().find(|op| {
             op.preset
                 .as_ref()
-                .is_some_and(|binding| belongs(binding) && binding.slot_id == item.slot_id)
+                .is_some_and(|binding| binding.matches_slot(preset.id, item.slot_id))
         });
         if existing.as_ref().is_some_and(|op| {
             op.preset
@@ -588,7 +741,9 @@ fn synchronize(
             continue;
         }
         if item.semantic.is_some() && !masks.contains_key(&item.slot_id) {
-            if let Some(op) = existing {
+            if let Some(op) = existing
+                && !preserve_unresolved
+            {
                 op.enabled = false;
             }
             continue;
@@ -645,12 +800,14 @@ fn synchronize(
     for (index, op) in graph.operations.iter().enumerate() {
         if let Some(binding) = &op.preset
             && belongs(binding)
-            && selected(binding.category)
+            && sync.selects(binding.slot_id, binding.category)
             && !binding.overridden
-            && let Some(position) = preset
-                .items
-                .iter()
-                .position(|item| item.slot_id == binding.slot_id)
+            && let Some(position) = preset.items.iter().position(|item| {
+                item.slot_id == binding.slot_id
+                    && (!preserve_unresolved
+                        || item.semantic.is_none()
+                        || masks.contains_key(&item.slot_id))
+            })
         {
             ordered.push((index, position, op.clone()));
         }
@@ -663,16 +820,20 @@ fn synchronize(
     Ok(graph.operations != original_operations || graph.preset_removals != original_tombstones)
 }
 
-#[derive(Clone, Debug, Serialize, PartialEq)]
-struct RoleSnapshot {
-    role: String,
-    region: Region,
-    subject: Option<Uuid>,
-    verified: Option<Uuid>,
-    laterality: crate::Laterality,
+#[derive(Clone, Debug, Deserialize, JsonSchema, Serialize, PartialEq)]
+pub struct PresetRegionDependency {
+    pub role: String,
+    pub region: Region,
+    pub subject: Option<Uuid>,
+    pub verified: Option<Uuid>,
+    pub laterality: crate::Laterality,
 }
 
-fn role_snapshot(db: &Connection, photo: Uuid, key: &SemanticRegion) -> Result<RoleSnapshot> {
+pub(crate) fn role_snapshot(
+    db: &Connection,
+    photo: Uuid,
+    key: &SemanticRegion,
+) -> Result<PresetRegionDependency> {
     let subject = subject_role(db, photo, &key.role)?;
     let (verified, laterality) = match subject {
         Some(id) => (
@@ -681,7 +842,7 @@ fn role_snapshot(db: &Connection, photo: Uuid, key: &SemanticRegion) -> Result<R
         ),
         None => (None, crate::Laterality::Unknown),
     };
-    Ok(RoleSnapshot {
+    Ok(PresetRegionDependency {
         role: key.role.clone(),
         region: key.region,
         subject,
@@ -701,10 +862,18 @@ fn skip_error(e: &Error) -> bool {
     )
 }
 
+pub(crate) struct FrozenPresetDependencies<'a> {
+    pub regions: &'a [PresetRegionDependency],
+    pub reshapes: &'a [(
+        crate::RecipeReshapeMapping,
+        Option<crate::ReshapeDependencies>,
+    )],
+}
+
 struct PreparedTarget {
     photo: Photo,
     masks: HashMap<Uuid, LocalMask>,
-    snapshots: Vec<RoleSnapshot>,
+    snapshots: Vec<PresetRegionDependency>,
     issues: Vec<SemanticSyncIssue>,
 }
 
@@ -714,7 +883,7 @@ impl Project {
         photo: &Photo,
         key: &SemanticRegion,
         accept_proposals: bool,
-        snapshots: &mut Vec<RoleSnapshot>,
+        snapshots: &mut Vec<PresetRegionDependency>,
     ) -> Result<Uuid> {
         let role = role_snapshot(&self.db, photo.id, key)?;
         snapshots.push(role.clone());
@@ -755,7 +924,7 @@ impl Project {
                 "preset-region-{}",
                 signature("preset region resolution v1", &role)?
             );
-            self.resolve_mask(&photo.id.to_string(), input, Some(&cached))?
+            self.resolve_mask_with_dependency(&photo.id.to_string(), input, Some(&cached), true)?
                 .mask
                 .id
         } else {
@@ -795,32 +964,28 @@ impl Project {
                     continue;
                 };
                 let category = PresetCategory::of(&item.adjustment)?;
-                if !requested.sync.categories.is_empty()
-                    && !requested.sync.categories.contains(&category)
+                if !requested.sync.selects(item.slot_id, category) {
+                    continue;
+                }
+                if requested
+                    .sync
+                    .preserves_override(&revision.graph, preset.id, item.slot_id)
                 {
                     continue;
                 }
-                let belongs = |entry: &PresetBinding| {
-                    entry.preset_id == preset.id && entry.slot_id == item.slot_id
-                };
-                if !requested.sync.reset_overrides
-                    && (revision.graph.preset_removals.iter().any(belongs)
-                        || revision.graph.operations.iter().any(|op| {
-                            op.preset
-                                .as_ref()
-                                .is_some_and(|b| b.overridden && belongs(b))
-                        }))
-                {
-                    continue;
-                }
+                let mut failed_region = None;
                 let result = (|| {
                     let mut resolve = |region: &SemanticRegion| {
-                        self.preset_region_mask(
+                        let result = self.preset_region_mask(
                             &photo,
                             region,
                             binding.accept_proposals,
                             &mut snapshots,
-                        )
+                        );
+                        if result.is_err() {
+                            failed_region = Some(region.clone());
+                        }
+                        result
                     };
                     Ok(LocalMask {
                         target: resolve(&binding.target)?,
@@ -851,6 +1016,8 @@ impl Project {
                     Err(e) if requested.missing == MissingRegionPolicy::Skip && skip_error(&e) => {
                         issues.push(SemanticSyncIssue {
                             slot_id: item.slot_id,
+                            region: failed_region,
+                            reshape_area: None,
                             code: e.code,
                             region_state: e.region_state,
                             message: e.message,
@@ -876,6 +1043,17 @@ impl Project {
         requested: &SemanticPresetSync,
         request: Option<&str>,
     ) -> Result<Vec<SemanticSyncResult>> {
+        self.preset_synchronize_guarded(id, edition, requested, None, request)
+    }
+
+    pub(crate) fn preset_synchronize_guarded(
+        &mut self,
+        id: Uuid,
+        edition: Option<u32>,
+        requested: &SemanticPresetSync,
+        frozen: Option<FrozenPresetDependencies<'_>>,
+        request: Option<&str>,
+    ) -> Result<Vec<SemanticSyncResult>> {
         if !(1..=200).contains(&requested.targets.len()) {
             return Err(Error::new(
                 ErrorCode::InvalidArgument,
@@ -886,8 +1064,243 @@ impl Project {
         if let Some(result) = receipt(&self.db, request, &key)? {
             return Ok(result);
         }
+        let verify_frozen = |db: &Connection, photo: &Photo| -> Result<()> {
+            let Some(frozen) = &frozen else {
+                return Ok(());
+            };
+            for dependency in frozen.regions {
+                let key = SemanticRegion {
+                    role: dependency.role.clone(),
+                    region: dependency.region,
+                };
+                if role_snapshot(db, photo.id, &key)? != *dependency {
+                    return Err(Error::new(
+                        ErrorCode::RevisionConflict,
+                        format!(
+                            "role {} / {:?} changed after batch planning",
+                            key.role, key.region
+                        ),
+                    ));
+                }
+            }
+            for (mapping, pinned) in frozen.reshapes {
+                if mapping.dependencies(db, photo).ok().as_ref() != pinned.as_ref() {
+                    return Err(Error::new(
+                        ErrorCode::RevisionConflict,
+                        format!(
+                            "reshape dependencies changed after planning for slot {}",
+                            mapping.slot
+                        ),
+                    ));
+                }
+            }
+            Ok(())
+        };
+        if frozen.is_some() {
+            if requested.targets.len() != 1 {
+                return Err(Error::new(
+                    ErrorCode::Internal,
+                    "frozen bindings require a single target",
+                ));
+            }
+            verify_frozen(&self.db, &self.photo(&requested.targets[0].photo)?)?;
+        }
         let preset = self.preset(id, edition)?;
+        let mappings = crate::preset_shape::index_mappings(&preset, &requested.reshape_mappings)?;
         let prepared = self.prepare_semantic(&preset, requested)?;
+        let photos: HashSet<_> = prepared.iter().map(|target| target.photo.id).collect();
+        if requested
+            .reshape_mappings
+            .iter()
+            .any(|mapping| !photos.contains(&mapping.photo))
+        {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                "reshape mapping names a photo outside the target list",
+            ));
+        }
+        let mut candidates = Vec::with_capacity(prepared.len());
+        for mut target in prepared {
+            let photo = &target.photo;
+            let mut revision = revision_in(&self.db, photo.id, photo.current_revision)?;
+            let old_ops = revision.graph.operations.clone();
+            let old_removals = revision.graph.preset_removals.clone();
+            synchronize(
+                &preset,
+                &mut revision.graph,
+                &requested.sync,
+                &target.masks,
+                frozen.is_some(),
+            )?;
+            let mut issues = std::mem::take(&mut target.issues);
+            for index in 0..revision.graph.operations.len() {
+                let op = revision.graph.operations[index].clone();
+                let Some(binding) = &op.preset else {
+                    continue;
+                };
+                if binding.preset_id != id
+                    || binding.overridden
+                    || !op.enabled
+                    || !target.masks.contains_key(&binding.slot_id)
+                {
+                    continue;
+                }
+                let prefix = stages(photo, &revision.graph)?;
+                let slot_id = binding.slot_id;
+                let prepared = match &op.adjustment {
+                    Adjustment::Localized { masks, .. } => {
+                        check_local(&self.db, photo, masks, &prefix[..=index])
+                    }
+                    Adjustment::Retouch {
+                        masks: Some(masks),
+                        parameters,
+                        ..
+                    } => crate::retouch::check_masks(&self.db, photo, masks, &prefix[..=index])
+                        .and_then(|()| {
+                            let stage = &prefix[index];
+                            let record = mask_in(&self.db, masks.target)?;
+                            let bounds = record.bounds.ok_or_else(|| {
+                                Error::new(
+                                    ErrorCode::RetouchNeedsReview,
+                                    "retouch preset region is empty",
+                                )
+                            })?;
+                            if !crate::retouch::native(stage.geometry) {
+                                return Err(Error::new(
+                                    ErrorCode::RetouchNeedsReview,
+                                    "move this preset retouch slot before geometry",
+                                ));
+                            }
+                            let mut settings = parameters.clone();
+                            scale_retouch(
+                                &mut settings,
+                                (bounds.width.min(bounds.height) as f32 / 1000.0).clamp(0.25, 4.0),
+                            );
+                            let prior = old_ops.iter().find(|old| old.id == op.id);
+                            let anchor = prior
+                                .and_then(|old| match &old.adjustment {
+                                    Adjustment::Retouch {
+                                        parameters: old_settings,
+                                        masks: old_masks,
+                                        ..
+                                    } if *old_settings == settings
+                                        && old_masks.as_ref() == Some(masks) =>
+                                    {
+                                        old.anchor.clone().filter(|anchor| {
+                                            anchor.transform_id == stage.transform_id
+                                        })
+                                    }
+                                    _ => None,
+                                })
+                                .unwrap_or_else(|| SpatialAnchor {
+                                    stage: index,
+                                    source_revision: Some(revision.id),
+                                    input_stage_key: Some(stage.key.clone()),
+                                    transform_id: stage.transform_id.clone(),
+                                    source_window: stage.geometry.window,
+                                    stage_unit_to_source: None,
+                                    lens: None,
+                                });
+                            let operation = &mut revision.graph.operations[index];
+                            operation.anchor = Some(anchor);
+                            if let Adjustment::Retouch { parameters, .. } =
+                                &mut operation.adjustment
+                            {
+                                *parameters = settings;
+                            }
+                            Ok(())
+                        }),
+                    _ => continue,
+                };
+                if let Err(e) = prepared {
+                    if requested.missing != MissingRegionPolicy::Skip || !skip_error(&e) {
+                        return Err(e);
+                    }
+                    issues.push(SemanticSyncIssue {
+                        slot_id,
+                        region: preset
+                            .items
+                            .iter()
+                            .find(|item| item.slot_id == slot_id)
+                            .and_then(|item| item.semantic.as_ref().map(|b| b.target.clone())),
+                        reshape_area: None,
+                        code: e.code,
+                        region_state: e.region_state,
+                        message: e.message,
+                    });
+                    revision.graph.operations[index].enabled = false;
+                }
+            }
+
+            let mut qualifications = vec![];
+            let mut reshape_slots: Vec<_> = preset
+                .reshapes
+                .iter()
+                .filter(|slot| {
+                    requested
+                        .sync
+                        .selects(slot.slot_id, PresetCategory::Retouch)
+                        && !requested
+                            .sync
+                            .preserves_override(&revision.graph, id, slot.slot_id)
+                })
+                .collect();
+            let insertion = crate::preset_shape::reshape_insertion_index(&revision.graph);
+            reshape_slots.sort_by_cached_key(|slot| {
+                let index =
+                    crate::preset_shape::reshape_slot_index(&revision.graph, id, slot.slot_id);
+                (index.unwrap_or(insertion), index.is_none())
+            });
+            for slot in reshape_slots {
+                let mapping = mappings.get(&(photo.id, slot.slot_id)).copied();
+                let qualification = mapping
+                    .ok_or_else(crate::preset_shape::missing_mapping)
+                    .and_then(|mapping| {
+                        self.synchronize_reshape(photo, &mut revision, &preset, slot, mapping)
+                            .map(|dependencies| (mapping, dependencies))
+                    });
+                match qualification {
+                    Ok(value) => qualifications.push(value),
+                    Err(error)
+                        if requested.missing == MissingRegionPolicy::Skip
+                            && (skip_error(&error)
+                                || matches!(
+                                    error.code,
+                                    ErrorCode::InvalidArgument
+                                        | ErrorCode::InvalidGraph
+                                        | ErrorCode::InvalidProject
+                                        | ErrorCode::SourceModified
+                                )) =>
+                    {
+                        issues.push(SemanticSyncIssue {
+                            slot_id: slot.slot_id,
+                            region: None,
+                            reshape_area: Some(slot.area),
+                            code: error.code,
+                            region_state: error.region_state,
+                            message: error.message,
+                        });
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            let changed = revision.graph.operations != old_ops
+                || revision.graph.preset_removals != old_removals;
+            if frozen.is_some() {
+                self.validate_batch_revision(photo, &revision)?;
+            } else {
+                if !qualifications.is_empty() {
+                    self.checked_stages(photo, &revision)?;
+                } else if changed {
+                    stages(photo, &revision.graph)?;
+                }
+                if changed {
+                    crate::selection::validate_local_refs(&self.db, photo, &revision)?;
+                }
+            }
+            candidates.push((target, revision, issues, qualifications, changed));
+        }
+
         self.mutation(request, &key, |tx| {
             if preset_in(tx, id, edition)?.edition != preset.edition {
                 return Err(Error::new(
@@ -895,10 +1308,11 @@ impl Project {
                     "preset edition changed during semantic resolution",
                 ));
             }
-            let mut report = Vec::with_capacity(prepared.len());
-            for target in prepared {
+            let mut report = Vec::with_capacity(candidates.len());
+            for (target, mut revision, issues, qualifications, changed) in candidates {
                 let photo = photo_in(tx, &target.photo.id.to_string())?;
                 check_expected(&photo, Some(target.photo.current_revision))?;
+                verify_frozen(tx, &photo)?;
                 for given in target.snapshots {
                     let region = SemanticRegion {
                         role: given.role.clone(),
@@ -911,109 +1325,15 @@ impl Project {
                         ));
                     }
                 }
-                let mut revision = revision_in(tx, photo.id, photo.current_revision)?;
-                let old_ops = revision.graph.operations.clone();
-                let old_removals = revision.graph.preset_removals.clone();
-                synchronize(&preset, &mut revision.graph, &requested.sync, &target.masks)?;
-                let mut issues = target.issues;
-                for index in 0..revision.graph.operations.len() {
-                    let op = revision.graph.operations[index].clone();
-                    let Some(binding) = &op.preset else {
-                        continue;
-                    };
-                    if binding.preset_id != id
-                        || binding.overridden
-                        || !op.enabled
-                        || !target.masks.contains_key(&binding.slot_id)
-                    {
-                        continue;
-                    }
-                    let prefix = stages(&photo, &revision.graph)?;
-                    let slot_id = binding.slot_id;
-                    let prepared = match &op.adjustment {
-                        Adjustment::Localized { masks, .. } => {
-                            check_local(tx, &photo, masks, &prefix[..=index])
-                        }
-                        Adjustment::Retouch {
-                            masks: Some(masks),
-                            parameters,
-                            ..
-                        } => crate::retouch::check_masks(tx, &photo, masks, &prefix[..=index])
-                            .and_then(|()| {
-                                let stage = &prefix[index];
-                                let record = mask_in(tx, masks.target)?;
-                                let bounds = record.bounds.ok_or_else(|| {
-                                    Error::new(
-                                        ErrorCode::RetouchNeedsReview,
-                                        "retouch preset region is empty",
-                                    )
-                                })?;
-                                if !crate::retouch::native(stage.geometry) {
-                                    return Err(Error::new(
-                                        ErrorCode::RetouchNeedsReview,
-                                        "move this preset retouch slot before geometry",
-                                    ));
-                                }
-                                let mut settings = parameters.clone();
-                                scale_retouch(
-                                    &mut settings,
-                                    (bounds.width.min(bounds.height) as f32 / 1000.0)
-                                        .clamp(0.25, 4.0),
-                                );
-                                let prior = old_ops.iter().find(|old| old.id == op.id);
-                                let anchor = prior
-                                    .and_then(|old| match &old.adjustment {
-                                        Adjustment::Retouch {
-                                            parameters: old_settings,
-                                            masks: old_masks,
-                                            ..
-                                        } if *old_settings == settings
-                                            && old_masks.as_ref() == Some(masks) =>
-                                        {
-                                            old.anchor.clone().filter(|anchor| {
-                                                anchor.transform_id == stage.transform_id
-                                            })
-                                        }
-                                        _ => None,
-                                    })
-                                    .unwrap_or_else(|| SpatialAnchor {
-                                        stage: index,
-                                        source_revision: Some(revision.id),
-                                        input_stage_key: Some(stage.key.clone()),
-                                        transform_id: stage.transform_id.clone(),
-                                        source_window: stage.geometry.window,
-                                        stage_unit_to_source: None,
-                                        lens: None,
-                                    });
-                                let operation = &mut revision.graph.operations[index];
-                                operation.anchor = Some(anchor);
-                                if let Adjustment::Retouch { parameters, .. } =
-                                    &mut operation.adjustment
-                                {
-                                    *parameters = settings;
-                                }
-                                Ok(())
-                            }),
-                        _ => continue,
-                    };
-                    if let Err(e) = prepared {
-                        if requested.missing != MissingRegionPolicy::Skip || !skip_error(&e) {
-                            return Err(e);
-                        }
-                        issues.push(SemanticSyncIssue {
-                            slot_id,
-                            code: e.code,
-                            region_state: e.region_state,
-                            message: e.message,
-                        });
-                        revision.graph.operations[index].enabled = false;
+                for (mapping, given) in qualifications {
+                    if mapping.dependencies(tx, &photo).as_ref().ok() != Some(&given) {
+                        return Err(Error::new(
+                            ErrorCode::RevisionConflict,
+                            "reshape dependencies changed during qualification",
+                        ));
                     }
                 }
-                if revision.graph.operations != old_ops
-                    || revision.graph.preset_removals != old_removals
-                {
-                    stages(&photo, &revision.graph)?;
-                    crate::selection::validate_local_refs(tx, &photo, &revision)?;
+                if changed {
                     revision = commit_revision(tx, revision)?;
                 }
                 report.push(SemanticSyncResult { revision, issues });

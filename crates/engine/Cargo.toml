@@ -14,6 +14,7 @@ blake3 = "1"
 bytemuck = { version = "1", features = ["extern_crate_alloc"] }
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "tiff", "rayon"] }
 tiff = "0.11"
+jpeg-encoder = "0.7.1"
 font8x8 = "0.3"
 flate2 = "1"
 sha2 = "0.10"
@@ -22,6 +23,8 @@ libloading = "0.8"
 kamadak-exif = "0.6"
 lcms2 = { version = "6.1", features = ["static"] }
 rayon = "1"
+resvg = { version = "0.45.1", default-features = false }
+roxmltree = "0.20"
 rusqlite = { version = "0.38", features = ["bundled"] }
 tempfile = "3"
 thiserror = "2"

@@ -1,14 +1,21 @@
 mod adjustment;
+mod batch;
+mod collection;
 mod color;
+mod delivery;
 mod error;
 mod export;
+mod export_preset;
 mod external;
 mod geometry;
 mod heif;
 mod lens;
 mod model;
+mod package;
+mod package_current;
 mod pipeline;
 mod preset;
+mod preset_shape;
 mod project;
 mod raw;
 mod render;
@@ -17,18 +24,31 @@ mod retouch;
 mod sampling;
 mod selection;
 mod vision;
+mod watermark;
 
 pub use adjustment::{Channel, CurvePoint, DetailKind, HueRange, Photographic, ToneZone};
+pub use batch::*;
+pub use collection::*;
+pub use delivery::{ExportResample, ExportResize, ResizeMode};
 pub use error::{Error, ErrorCode, Result};
-pub use export::{ExportOptions, ExportProfile, MetadataField, MetadataPolicy, ProfileInfo};
+pub use export::{
+    ExportOptions, ExportProfile, JpegSubsampling, MetadataField, MetadataPolicy, PngCompression,
+    ProfileInfo, TiffCompression,
+};
+pub use export_preset::ExportPreset;
 pub use external::*;
 pub use geometry::{AspectRatio, Canvas, Composition, Homography, Resample};
 pub use lens::{Distortion, LensMapping, LensProfile, LensSelection, RadialMap};
 pub use model::*;
+pub use package::{PackageEntry, PackageManifest, PackageScope};
 pub use preset::{
-    MissingRegionPolicy, Preset, PresetBinding, PresetCategory, PresetItem, PresetSync,
-    PresetTarget, SemanticBinding, SemanticPresetSync, SemanticProtection, SemanticRegion,
-    SemanticSyncIssue, SemanticSyncResult,
+    MissingRegionPolicy, Preset, PresetBinding, PresetCategory, PresetItem, PresetRegionDependency,
+    PresetSync, PresetTarget, SemanticBinding, SemanticPresetSync, SemanticProtection,
+    SemanticRegion, SemanticSyncIssue, SemanticSyncResult,
+};
+pub use preset_shape::{
+    RecipeReshapeArea, RecipeReshapeMapping, RecipeReshapeSlot, ReshapeDependencies,
+    ReshapeMaskDependency,
 };
 pub use project::Project;
 pub use raw::{
@@ -43,3 +63,5 @@ pub use sampling::{
 
 pub use selection::*;
 pub use vision::*;
+
+pub use watermark::{Watermark, WatermarkAnchor, WatermarkPosition, WatermarkWidth};

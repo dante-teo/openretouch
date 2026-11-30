@@ -813,6 +813,9 @@ pub struct Diagnostics {
     pub render_threads: usize,
     pub libheif: Option<String>,
     pub memory_budget_mib: Option<u64>,
+    pub cache_budget_mib: Option<u64>,
+    pub stage_budget_mib: Option<u64>,
+    pub rawtherapee_path: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug)]

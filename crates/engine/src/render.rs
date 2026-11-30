@@ -24,7 +24,16 @@ pub fn doctor() -> Diagnostics {
         little_cms: lcms2::version().to_string(),
         render_threads: rayon::current_num_threads(),
         libheif: heif::version(),
+        rawtherapee_path: raw::backend().ok(),
+        cache_budget_mib: resource::cache_limit()
+            .ok()
+            .flatten()
+            .map(|bytes| bytes / 1024 / 1024),
         memory_budget_mib: resource::budget().ok().map(|bytes| bytes / 1024 / 1024),
+        stage_budget_mib: resource::stage_limit()
+            .ok()
+            .flatten()
+            .map(|bytes| bytes / 1024 / 1024),
     }
 }
 
@@ -83,7 +92,12 @@ fn verify_artifact(job: &Job) -> Result<()> {
             "succeeded job is missing artifact metadata",
         )
     })?;
-    if hash_path(&artifact.path).ok().as_ref() != Some(&artifact.blake3) {
+    if !artifact
+        .path
+        .symlink_metadata()
+        .is_ok_and(|entry| entry.is_file())
+        || hash_path(&artifact.path).ok().as_ref() != Some(&artifact.blake3)
+    {
         return Err(error(
             ErrorCode::SourceModified,
             format!(
@@ -482,7 +496,25 @@ impl Project {
                 "output must be outside the project directory",
             ));
         }
-        request.options.bits(request.format)?;
+        request.options.validate(request.format)?;
+        resource::cache_limit()?;
+        resource::stage_limit()?;
+        if !matches!(
+            &request.input,
+            RenderInput::Single {
+                roi: None,
+                max_edge: None,
+                ..
+            }
+        ) && (request.options.resize.is_some()
+            || request.options.sharpening != 0.0
+            || !request.options.watermarks.is_empty())
+        {
+            return Err(error(
+                ErrorCode::InvalidArgument,
+                "delivery settings require a full single-photo export",
+            ));
+        }
         if !(1..=100).contains(&request.quality) {
             return Err(error(
                 ErrorCode::InvalidArgument,
@@ -696,7 +728,17 @@ impl Project {
         if dest.symlink_metadata().is_ok() {
             return Err(output_collision(dest));
         }
-        let (raster, mut mappings) = self.raster(&job.plan.kind)?;
+        let (mut raster, mut mappings) = self.raster(&job.plan.kind)?;
+        let options = &job.plan.options;
+        if let Some(settings) = &options.resize {
+            raster = crate::delivery::resize(raster, settings, &mut mappings[0])?;
+        }
+        if options.sharpening != 0.0 {
+            crate::delivery::sharpen(&mut raster, options.sharpening)?;
+        }
+        for watermark in &options.watermarks {
+            crate::watermark::apply(self, &mut raster, watermark)?;
+        }
         mappings
             .iter_mut()
             .for_each(Mapping::set_artifact_transform_id);
@@ -752,6 +794,9 @@ impl Project {
                 bits_per_sample,
                 &icc,
             )?;
+            if let Some(sampling) = options.jpeg_subsampling {
+                export::verify_subsampling(&path, sampling)?;
+            }
             let metadata_fields = metadata.verify(&path)?;
             let icc_blake3 = Some(blake3::hash(&icc).to_hex().to_string());
             file.sync_all()?;

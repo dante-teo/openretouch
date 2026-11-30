@@ -135,6 +135,20 @@ pub struct ExternalPreparation {
     pub(crate) pinned_input: ExternalAsset,
 }
 
+impl ExternalPreparation {
+    pub(crate) fn assets(&self) -> impl Iterator<Item = &ExternalAsset> {
+        [
+            &self.manifest.image,
+            &self.manifest.effective_mask,
+            &self.pinned_input,
+        ]
+        .into_iter()
+        .chain(self.manifest.masks.iter().map(|mask| &mask.asset))
+        .chain(&self.manifest.references)
+        .chain(self.candidates.iter().map(|candidate| &candidate.asset))
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
 pub struct ExternalComparison {
     pub artifact: ExternalAsset,

@@ -142,12 +142,33 @@ enum Command {
         #[command(flatten)]
         output: Output,
     },
-    /// Export one photo at full resolution as JPEG, PNG or TIFF.
+    /// Export one photo as JPEG, PNG or TIFF.
     Export {
         #[command(flatten)]
         target: Target,
         #[command(flatten)]
         output: Output,
+        /// One-off JSON settings using the export-options schema.
+        #[arg(long, conflicts_with_all=["preset", "profile", "icc", "bits", "metadata", "metadata_fields", "metadata_tags"])]
+        settings: Option<PathBuf>,
+        /// Reuse a saved export preset. The output extension must match its format.
+        #[arg(long, conflicts_with_all=["quality", "profile", "icc", "bits", "metadata", "metadata_fields", "metadata_tags"])]
+        preset: Option<Uuid>,
+    },
+    /// Plan, inspect and run persistent recipe and delivery batches.
+    Batch {
+        #[command(subcommand)]
+        command: BatchCommand,
+    },
+    /// Import, inspect and save reusable delivery settings.
+    ExportPresets {
+        #[command(subcommand)]
+        command: ExportPresetsCommand,
+    },
+    /// Persist a self-contained SVG or PNG for use in exports.
+    Watermarks {
+        #[command(subcommand)]
+        command: WatermarksCommand,
     },
     /// List, inspect, cancel or retry persisted render jobs.
     Jobs {
@@ -194,6 +215,13 @@ enum SchemaName {
     ExternalManifest,
     ImportExternal,
     PatchApplication,
+    PackageManifest,
+    ExportPreset,
+    ExportOptions,
+    Watermark,
+    CollectionSelection,
+    CollectionMetadata,
+    BatchRequest,
 }
 
 #[derive(Args, Clone, Copy)]
@@ -337,6 +365,17 @@ enum ProjectCommand {
     Info,
     /// Check SQLite, revision graphs and the hash of every imported original.
     Validate,
+    /// Write a verified portable project directory.
+    Package {
+        destination: PathBuf,
+        /// Keep the active edits, original baselines and required dependencies.
+        #[arg(long)]
+        current_revision_only: bool,
+    },
+    /// Validate a portable directory and its dependencies.
+    ValidatePackage { package: PathBuf },
+    /// Restore a portable directory to a new --project PATH.orp.
+    Restore { package: PathBuf },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -403,6 +442,14 @@ struct Paging {
 
 #[derive(Subcommand)]
 enum PhotosCommand {
+    /// Filter and page through the existing photo catalog using a JSON selection.
+    Select {
+        input: PathBuf,
+        #[command(flatten)]
+        paging: Paging,
+    },
+    /// Set a photo's tags, groups and review status from JSON.
+    Catalog { photo: String, input: PathBuf },
     /// List photos with filters, sorting, pagination and optional field projection.
     List {
         #[arg(long, value_parser = clap::value_parser!(u8).range(0..=5))]
@@ -551,6 +598,7 @@ impl Output {
                 profile,
                 bits: self.bits,
                 metadata,
+                ..Default::default()
             },
         })
     }
@@ -731,7 +779,7 @@ impl From<CropArgs> for Rect {
 
 #[derive(Subcommand)]
 enum PresetsCommand {
-    /// Capture global photographic operations from the selected revision.
+    /// Capture portable adjustments and qualified reshape slot types from a revision.
     Create {
         name: String,
         #[command(flatten)]
@@ -762,12 +810,21 @@ enum PresetsCommand {
         #[arg(short, long)]
         output: PathBuf,
     },
-    /// Resolve subject-role bindings per photo and report skipped slots.
+    /// Resolve subject-role bindings and qualify explicit per-photo reshape mappings.
     Synchronize {
         id: Uuid,
         input: PathBuf,
         #[arg(long)]
         edition: Option<u32>,
+    },
+    /// Remove the recipe-owned slots from one photo, preserving overrides by default.
+    Remove {
+        id: Uuid,
+        photo: String,
+        #[command(flatten)]
+        guard: Guard,
+        #[arg(long)]
+        include_overrides: bool,
     },
     Apply {
         id: Uuid,
@@ -1201,6 +1258,60 @@ enum HistoryCommand {
 }
 
 #[derive(Subcommand)]
+enum BatchCommand {
+    /// Freeze the selected photographs, recipe edition, bindings and output paths.
+    Plan {
+        input: PathBuf,
+        /// Inspect the plan without storing it or altering edits or outputs.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// List batches with their overall status and photo counts.
+    List {
+        #[command(flatten)]
+        paging: Paging,
+    },
+    /// Show a complete saved batch, including issues and deliverables.
+    Show { batch: Uuid },
+    /// Page through the photo results of a batch.
+    Photos {
+        batch: Uuid,
+        #[command(flatten)]
+        paging: Paging,
+    },
+    /// Run a saved plan.
+    Run { batch: Uuid },
+    /// Resume a batch or retry one photo using the saved inputs.
+    Resume {
+        batch: Uuid,
+        #[arg(long)]
+        photo: Option<Uuid>,
+    },
+    /// Ask a worker to stop between photos or deliverables.
+    Cancel { batch: Uuid },
+}
+
+#[derive(Subcommand)]
+enum ExportPresetsCommand {
+    /// Validate a JSON definition without saving it.
+    Validate { input: PathBuf },
+    /// Save a validated preset under its JSON ID.
+    Import { input: PathBuf },
+    /// List stored export presets.
+    List,
+    /// Show one stored export preset.
+    Show { preset: Uuid },
+    /// Write a preset definition to a new JSON file.
+    Save { preset: Uuid, output: PathBuf },
+}
+
+#[derive(Subcommand)]
+enum WatermarksCommand {
+    /// Import a PNG or an SVG with outlined lettering, then return its content hash.
+    Import { input: PathBuf },
+}
+
+#[derive(Subcommand)]
 enum JobsCommand {
     /// List persisted jobs from most recent to oldest.
     List {
@@ -1209,6 +1320,8 @@ enum JobsCommand {
     },
     /// Read job state, plan and any artifact metadata or failure.
     Show { job: Uuid },
+    /// Check that the published artifact still matches its recorded checksum.
+    Verify { job: Uuid },
     /// Prevent a running job from publishing its artifact.
     Cancel { job: Uuid },
     /// Continue an interrupted publication or start another attempt at the same pinned revisions.
@@ -1279,6 +1392,16 @@ fn capabilities() -> Capabilities {
             "contact_sheet",
             "history",
             "jobs",
+            "export_verification",
+            "export_presets",
+            "collection_selection",
+            "batch_recipes",
+            "export_resize",
+            "jpeg_subsampling",
+            "watermark_presets",
+            "portable_project_directories",
+            "current_revision_packages",
+            "mapped_reshape_recipes",
             "healing",
             "classical_inpainting",
             "cloning",
@@ -1295,13 +1418,7 @@ fn capabilities() -> Capabilities {
             "semantic_retouch_presets",
             "external_patch_integration",
         ],
-        unsupported: vec![
-            "generative_editing",
-            "watermark_presets",
-            "batch_recipes",
-            "project_archive",
-            "gui",
-        ],
+        unsupported: vec!["generative_editing", "project_archive", "gui"],
     }
 }
 
@@ -1317,13 +1434,23 @@ enum Response {
     Schema(Value),
     Project(ProjectInfo),
     Validation(Validation),
+    PackageManifest(PackageManifest),
+    ExportPreset(ExportPreset),
+    ExportPresets(Vec<ExportPreset>),
+    WatermarkAsset(String),
+    Batch(Batch),
+    Batches(Page<BatchSummary>),
+    BatchPhotos(Page<BatchPhoto>),
     Imported(Vec<Photo>),
     Photo(Photo),
     Photos(Page<Photo>),
+    CollectionPhotos(Page<CollectionPhoto>),
+    CollectionPhoto(CollectionPhoto),
     ProjectedPhotos(Page<BTreeMap<String, Value>>),
     Revision(Revision),
     History(Page<Revision>),
     Job(Job),
+    Artifact(Artifact),
     Jobs(Page<Job>),
     Point(Point),
     Reference(ReferenceImage),
@@ -1408,6 +1535,13 @@ fn schema(name: SchemaName) -> Result<Response> {
         SchemaName::ExternalManifest => schema_for!(ExternalManifest),
         SchemaName::ImportExternal => schema_for!(ImportExternal),
         SchemaName::PatchApplication => schema_for!(PatchApplication),
+        SchemaName::PackageManifest => schema_for!(PackageManifest),
+        SchemaName::ExportPreset => schema_for!(ExportPreset),
+        SchemaName::ExportOptions => schema_for!(ExportOptions),
+        SchemaName::Watermark => schema_for!(Watermark),
+        SchemaName::CollectionSelection => schema_for!(CollectionSelection),
+        SchemaName::CollectionMetadata => schema_for!(CollectionMetadata),
+        SchemaName::BatchRequest => schema_for!(BatchRequest),
     })?))
 }
 
@@ -1656,6 +1790,26 @@ fn run(cli: Cli) -> Result<Response> {
             ProjectCommand::Create => Ok(Response::Project(Project::create(path()?, request)?)),
             ProjectCommand::Open | ProjectCommand::Info => Ok(Response::Project(open()?.info()?)),
             ProjectCommand::Validate => Ok(Response::Validation(open()?.validate()?)),
+            ProjectCommand::Package {
+                destination,
+                current_revision_only,
+            } => {
+                let scope = if current_revision_only {
+                    PackageScope::CurrentRevisionOnly
+                } else {
+                    PackageScope::FullHistory
+                };
+                Ok(Response::PackageManifest(
+                    open()?.package_with_scope(&destination, scope)?,
+                ))
+            }
+            ProjectCommand::ValidatePackage { package } => Ok(Response::PackageManifest(
+                Project::validate_package(&package)?,
+            )),
+            ProjectCommand::Restore { package } => Ok(Response::Project(Project::restore_package(
+                &package,
+                path()?,
+            )?)),
         },
         Command::Import { paths, reference } => Ok(Response::Imported(open()?.import(
             &paths,
@@ -1667,6 +1821,12 @@ fn run(cli: Cli) -> Result<Response> {
             request,
         )?)),
         Command::Photos { command } => match command {
+            PhotosCommand::Select { input, paging } => Ok(Response::CollectionPhotos(
+                open()?.select_collection(&read_json(&input)?, paging.offset, paging.limit)?,
+            )),
+            PhotosCommand::Catalog { photo, input } => Ok(Response::CollectionPhoto(
+                open()?.set_collection_metadata(&photo, read_json(&input)?, request)?,
+            )),
             PhotosCommand::List {
                 min_rating,
                 flag,
@@ -1879,6 +2039,23 @@ fn run(cli: Cli) -> Result<Response> {
                 PresetsCommand::Synchronize { id, input, edition } => Ok(Response::SemanticSync(
                     project.preset_synchronize(id, edition, &read_json(&input)?, request)?,
                 )),
+                PresetsCommand::Remove {
+                    id,
+                    photo,
+                    guard,
+                    include_overrides,
+                } => Ok(Response::Revision(project.preset_remove(
+                    id,
+                    &PresetTarget {
+                        photo,
+                        expect_revision: guard.expect_revision,
+                    },
+                    &PresetSync {
+                        reset_overrides: include_overrides,
+                        ..Default::default()
+                    },
+                    request,
+                )?)),
                 PresetsCommand::Apply {
                     id,
                     edition,
@@ -2186,14 +2363,80 @@ fn run(cli: Cli) -> Result<Response> {
                 )?)),
             }
         }
-        Command::Render { target, output } | Command::Export { target, output } => {
-            render(single(target, None, None), output)
+        Command::Render { target, output } => render(single(target, None, None), output),
+        Command::Export {
+            target,
+            output,
+            settings,
+            preset,
+        } => {
+            let mut project = open()?;
+            let mut render = output.request(single(target, None, None))?;
+            if let Some(settings) = settings {
+                render.options = read_json(&settings)?;
+            }
+            if let Some(id) = preset {
+                let preset = project.export_preset(id)?;
+                if render.format != preset.format {
+                    return Err(Error::new(
+                        ErrorCode::InvalidArgument,
+                        "output extension differs from the saved export format",
+                    ));
+                }
+                render.quality = preset.quality;
+                render.options = preset.options;
+            }
+            Ok(Response::Job(project.render(render, request)?))
         }
+        Command::ExportPresets { command } => match command {
+            ExportPresetsCommand::Validate { input } => {
+                let preset: ExportPreset = read_json(&input)?;
+                preset.validate()?;
+                Ok(Response::ExportPreset(preset))
+            }
+            ExportPresetsCommand::Import { input } => Ok(Response::ExportPreset(
+                open()?.import_export_preset(read_json(&input)?, request)?,
+            )),
+            ExportPresetsCommand::List => Ok(Response::ExportPresets(open()?.export_presets()?)),
+            ExportPresetsCommand::Show { preset } => {
+                Ok(Response::ExportPreset(open()?.export_preset(preset)?))
+            }
+            ExportPresetsCommand::Save { preset, output } => Ok(Response::SavedPath(
+                open()?.save_export_preset(preset, &output)?,
+            )),
+        },
+        Command::Watermarks { command } => match command {
+            WatermarksCommand::Import { input } => {
+                Ok(Response::WatermarkAsset(open()?.import_watermark(&input)?))
+            }
+        },
+        Command::Batch { command } => match command {
+            BatchCommand::Plan { input, dry_run } => Ok(Response::Batch(open()?.plan_batch(
+                &read_json(&input)?,
+                dry_run,
+                request,
+            )?)),
+            BatchCommand::List { paging } => Ok(Response::Batches(
+                open()?.batches(paging.offset, paging.limit)?,
+            )),
+            BatchCommand::Show { batch } => Ok(Response::Batch(open()?.batch(batch)?)),
+            BatchCommand::Photos { batch, paging } => Ok(Response::BatchPhotos(
+                open()?.batch_photos(batch, paging.offset, paging.limit)?,
+            )),
+            BatchCommand::Run { batch } => {
+                Ok(Response::Batch(open()?.run_batch(batch, None, false)?))
+            }
+            BatchCommand::Resume { batch, photo } => {
+                Ok(Response::Batch(open()?.run_batch(batch, photo, true)?))
+            }
+            BatchCommand::Cancel { batch } => Ok(Response::Batch(open()?.cancel_batch(batch)?)),
+        },
         Command::Jobs { command } => match command {
             JobsCommand::List { paging } => {
                 Ok(Response::Jobs(open()?.jobs(paging.offset, paging.limit)?))
             }
             JobsCommand::Show { job } => Ok(Response::Job(open()?.job(job)?)),
+            JobsCommand::Verify { job } => Ok(Response::Artifact(open()?.verified_artifact(job)?)),
             JobsCommand::Cancel { job } => Ok(Response::Job(open()?.cancel_job(job, request)?)),
             JobsCommand::Retry { job } => Ok(Response::Job(open()?.retry_job(job, request)?)),
         },

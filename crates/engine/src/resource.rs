@@ -18,6 +18,32 @@ pub(crate) fn budget() -> Result<u64> {
         })
 }
 
+pub(crate) fn cache_limit() -> Result<Option<u64>> {
+    storage_limit("OPENRETOUCH_CACHE_MIB")
+}
+
+pub(crate) fn stage_limit() -> Result<Option<u64>> {
+    storage_limit("OPENRETOUCH_STAGE_MIB")
+}
+
+fn storage_limit(name: &str) -> Result<Option<u64>> {
+    std::env::var_os(name)
+        .map(|value| {
+            value
+                .to_str()
+                .and_then(|v| v.parse::<u64>().ok())
+                .filter(|v| *v <= 1_048_576)
+                .map(|v| v * 1024 * 1024)
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::InvalidArgument,
+                        format!("{name} must be 0–1048576"),
+                    )
+                })
+        })
+        .transpose()
+}
+
 pub(crate) fn check_pixels(width: u32, height: u32, bytes_per_pixel: u64) -> Result<()> {
     check_bytes((u64::from(width) * u64::from(height)).saturating_mul(bytes_per_pixel))
 }

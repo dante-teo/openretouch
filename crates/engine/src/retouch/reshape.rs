@@ -3,10 +3,10 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
-    Adjustment, Edit, Error, ErrorCode, Laterality, LocalMask, Photo, Point, Project, Result,
-    Revision, Selection, Subject,
+    Adjustment, Edit, Error, ErrorCode, Laterality, LocalMask, Operation, Photo, Point, Project,
+    Result, Revision, Selection, Subject,
     model::stages,
-    project::{check_expected, commit_revision, photo_in, receipt, revision_in, signature},
+    project::{check_expected, commit_revision, photo_in, receipt, signature},
 };
 
 use super::contour::{ContourGeometry, ContourMeasurement};
@@ -192,22 +192,14 @@ pub(super) fn push_stroke(center: Point, vector: [f32; 2], radius: f32) -> Liqui
     }
 }
 
-pub(super) struct ShapeCommit<'a> {
-    pub masks: LocalMask,
-    pub laterality: Laterality,
-    pub key: &'a str,
-    pub request: Option<&'a str>,
-}
-
-pub(super) fn commit_reshape(
-    project: &mut Project,
+pub(super) fn qualify_reshape(
+    project: &Project,
     photo: &Photo,
-    revision: Revision,
+    revision: &Revision,
     strokes: Vec<LiquifyStroke>,
     geometry: AnatomyGeometry,
-    options: ShapeCommit<'_>,
-) -> Result<Revision> {
-    let (subject, _) = geometry.identity();
+    masks: LocalMask,
+) -> Result<Operation> {
     let requested = geometry.requested();
     let adjustment = Adjustment::Retouch {
         version: 1,
@@ -216,7 +208,7 @@ pub(super) fn commit_reshape(
             max_displacement: requested * 1.7,
             anatomy: Some(geometry),
         },
-        masks: Some(options.masks),
+        masks: Some(masks),
         group: None,
     };
     let mut prepared = revision.clone();
@@ -229,16 +221,16 @@ pub(super) fn commit_reshape(
             index: None,
         },
     )?;
-    let op = prepared.graph.operations.last().unwrap();
+    let op = prepared.graph.operations.pop().expect("appended reshape");
     let prefix = stages(photo, &revision.graph)?;
-    super::check_dependencies(project, photo, op, &prefix)?;
+    super::check_dependencies(project, photo, &op, &prefix)?;
     let (raster, _) = project.render_prefix_scaled(
         photo,
         revision.clone(),
         revision.graph.operations.len(),
         None,
     )?;
-    let (_, _, warp) = make_patch(project, photo, &raster, op)?;
+    let (_, _, warp) = make_patch(project, photo, &raster, &op)?;
     let result = warp
         .and_then(|w| w.anatomy)
         .ok_or_else(|| review("contour has no accepted deformation"))?;
@@ -249,19 +241,32 @@ pub(super) fn commit_reshape(
             "requested {requested:.2} px inward, measured {minimum:.2}–{maximum:.2} px; review transition mask and contour",
         )));
     }
-    project.mutation(options.request, options.key, |tx| {
-        let current = photo_in(tx, &photo.id.to_string())?;
-        check_expected(&current, Some(revision.id))?;
-        if crate::vision::subject_laterality(tx, subject)? != options.laterality {
-            return Err(Error::new(
-                ErrorCode::RevisionConflict,
-                "subject laterality changed during reshape",
-            ));
-        }
-        let mut saved = revision_in(tx, photo.id, revision.id)?;
-        saved.graph = prepared.graph;
-        commit_revision(tx, saved)
-    })
+    Ok(op)
+}
+
+impl Project {
+    pub(super) fn commit_qualified_reshape(
+        &mut self,
+        mut revision: Revision,
+        op: Operation,
+        subject: Uuid,
+        laterality: Laterality,
+        key: &str,
+        request: Option<&str>,
+    ) -> Result<Revision> {
+        revision.graph.operations.push(op);
+        self.mutation(request, key, |tx| {
+            let current = photo_in(tx, &revision.photo_id.to_string())?;
+            check_expected(&current, Some(revision.id))?;
+            if crate::vision::subject_laterality(tx, subject)? != laterality {
+                return Err(Error::new(
+                    ErrorCode::RevisionConflict,
+                    "subject laterality changed during reshape",
+                ));
+            }
+            commit_revision(tx, revision)
+        })
+    }
 }
 
 impl ArmGeometry {
@@ -338,9 +343,20 @@ impl Project {
         let photo = self.photo(id)?;
         check_expected(&photo, expected)?;
         let revision = self.revision(id, &Selection::Revision(photo.current_revision))?;
-        let inspection = self.inspect_subject(id, input.subject)?;
+        let subject = input.subject;
+        let (operation, laterality) = self.qualify_upper_arm(&photo, &revision, input)?;
+        self.commit_qualified_reshape(revision, operation, subject, laterality, &key, request)
+    }
+
+    pub(crate) fn qualify_upper_arm(
+        &self,
+        photo: &Photo,
+        revision: &Revision,
+        input: UpperArmReshape,
+    ) -> Result<(Operation, Laterality)> {
+        let inspection = self.inspect_subject(&photo.id.to_string(), input.subject)?;
         let (analysis, _) = crate::vision::subject_in(&self.db, photo.id, input.subject)?;
-        let prefix = stages(&photo, &revision.graph)?;
+        let prefix = stages(photo, &revision.graph)?;
         if inspection.laterality == Laterality::Unknown || prefix[0].key != analysis.input.stage_key
         {
             return Err(review(
@@ -425,18 +441,14 @@ impl Project {
             }
             strokes.push(push_stroke(center, vector, input.radius));
         }
-        commit_reshape(
+        let operation = qualify_reshape(
             self,
-            &photo,
+            photo,
             revision,
             strokes,
             AnatomyGeometry::UpperArm(geometry),
-            ShapeCommit {
-                masks: input.masks,
-                laterality: inspection.laterality,
-                key: &key,
-                request,
-            },
-        )
+            input.masks,
+        )?;
+        Ok((operation, inspection.laterality))
     }
 }

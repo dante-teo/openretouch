@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
-    Laterality, LocalMask, Point, Project, Result, Revision, Selection, Subject,
+    Laterality, LocalMask, Operation, Photo, Point, Project, Result, Revision, Selection, Subject,
     model::stages,
     project::{check_expected, receipt, signature},
 };
@@ -12,7 +12,7 @@ use super::{
     Area, Retouch,
     brush::distance,
     in_frame, invalid,
-    reshape::{BodySide, ShapeCommit, commit_reshape, forward_point, pose_anchor, push_stroke},
+    reshape::{BodySide, forward_point, pose_anchor, push_stroke, qualify_reshape},
     review,
 };
 
@@ -364,6 +364,20 @@ impl Project {
         if let Some(saved) = receipt(&self.db, request, &key)? {
             return Ok(saved);
         }
+        let photo = self.photo(id)?;
+        check_expected(&photo, expected)?;
+        let revision = self.revision(id, &Selection::Revision(photo.current_revision))?;
+        let subject = input.subject;
+        let (operation, laterality) = self.qualify_contour(&photo, &revision, input)?;
+        self.commit_qualified_reshape(revision, operation, subject, laterality, &key, request)
+    }
+
+    pub(crate) fn qualify_contour(
+        &self,
+        photo: &Photo,
+        revision: &Revision,
+        input: ContourReshape,
+    ) -> Result<(Operation, Laterality)> {
         if !(1..=5).contains(&input.contour.len())
             || !(8.0..=512.0).contains(&input.radius)
             || !(0.5..=40.0).contains(&input.inward_pixels)
@@ -373,13 +387,10 @@ impl Project {
                 "reshape needs 1–5 contour points, an 8–512 px radius and a 0.5–40 px shift up to 18% of radius",
             ));
         }
-        let photo = self.photo(id)?;
-        check_expected(&photo, expected)?;
-        let revision = self.revision(id, &Selection::Revision(photo.current_revision))?;
-        let inspection = self.inspect_subject(id, input.subject)?;
+        let inspection = self.inspect_subject(&photo.id.to_string(), input.subject)?;
         let (analysis, index) = crate::vision::subject_in(&self.db, photo.id, input.subject)?;
         let subject = &analysis.subjects[index];
-        if stages(&photo, &revision.graph)?[0].key != analysis.input.stage_key
+        if stages(photo, &revision.graph)?[0].key != analysis.input.stage_key
             || matches!(
                 subject.state,
                 crate::RegionState::NotVisible | crate::RegionState::Ambiguous
@@ -487,19 +498,15 @@ impl Project {
             contour: input.contour,
             requested_inward_pixels: input.inward_pixels,
         };
-        commit_reshape(
+        let operation = qualify_reshape(
             self,
-            &photo,
+            photo,
             revision,
             strokes,
             super::reshape::AnatomyGeometry::Contour(geometry),
-            ShapeCommit {
-                masks: input.masks,
-                laterality: inspection.laterality,
-                key: &key,
-                request,
-            },
-        )
+            input.masks,
+        )?;
+        Ok((operation, inspection.laterality))
     }
 }
 
@@ -568,6 +575,330 @@ mod tests {
             overlaps: vec![],
             state: RegionState::NeedsReview,
         }
+    }
+
+    #[test]
+    fn mapped_recipe_qualifies_and_reuses_a_face_slot_and_rejects_missing_or_foreign_mappings() {
+        use crate::{
+            AnalysisTiming, ExecutionProvider, ImportMode, MaskStage, MissingRegionPolicy, Preset,
+            PresetSync, PresetTarget, Project, RecipeReshapeArea, RecipeReshapeMapping,
+            RecipeReshapeSlot, Rect, ResolveSelection, SelectionDefinition, SemanticPresetSync,
+            VisionAnalysis, VisionConfig, VisionInstallation, model::base_stage,
+        };
+        use rusqlite::params;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("face.orp");
+        Project::create(&root, None).unwrap();
+        let mut project = Project::open(&root).unwrap();
+        let image = dir.path().join("face.png");
+        image::RgbImage::from_fn(240, 640, |x, y| {
+            image::Rgb([100 + (x % 100) as u8, 100 + (y % 100) as u8, 130])
+        })
+        .save(&image)
+        .unwrap();
+        let photo = project
+            .import(std::slice::from_ref(&image), ImportMode::Copy, None)
+            .unwrap()
+            .remove(0);
+        let other = project
+            .import(&[image], ImportMode::Copy, None)
+            .unwrap()
+            .remove(0);
+        let stage = base_stage(&photo, None);
+        let mut subject = frontal_subject();
+        for point in subject
+            .face_landmarks
+            .iter_mut()
+            .chain(&mut subject.pose_landmarks)
+        {
+            point.x *= 2.0;
+            point.y *= 2.0;
+        }
+        let subject_id = subject.id;
+        let analysis = VisionAnalysis {
+            version: 1,
+            id: Uuid::new_v4(),
+            photo_id: photo.id,
+            source_blake3: photo.asset_hash.clone(),
+            width: 240,
+            height: 640,
+            input: MaskStage {
+                revision_id: photo.initial_revision,
+                stage: 0,
+                stage_key: stage.key,
+                transform_id: stage.transform_id,
+            },
+            installation: VisionInstallation {
+                id: Uuid::new_v4(),
+                config: VisionConfig {
+                    worker: Default::default(),
+                    models: Default::default(),
+                    litert: Default::default(),
+                    onnx: Default::default(),
+                    mediapipe: Default::default(),
+                    provider: ExecutionProvider::Cpu,
+                },
+                worker_sha256: String::new(),
+                models: vec![],
+                runtimes: vec![],
+            },
+            inference_image: [240, 640],
+            timing: AnalysisTiming {
+                prepare_ms: 0,
+                worker_ms: 0,
+                peak_worker_rss_bytes: 0,
+                landmark_ms: 0,
+                semantic_ms: 0,
+                sam_ms: 0,
+                sam_encoder_ms: None,
+            },
+            models_used: vec![],
+            semantic_margins: subject.mask_logits.clone(),
+            subjects: vec![subject],
+            unassigned_faces: vec![],
+            unassigned_poses: vec![],
+            warnings: vec![],
+        };
+        project
+            .db
+            .execute(
+                "INSERT INTO vision_analyses VALUES (?1,?2,?1,?3)",
+                params![
+                    analysis.id.to_string(),
+                    photo.id.to_string(),
+                    serde_json::to_string(&analysis).unwrap()
+                ],
+            )
+            .unwrap();
+        project
+            .db
+            .execute(
+                "INSERT INTO vision_subjects VALUES (?1,?2,?3)",
+                params![
+                    subject_id.to_string(),
+                    photo.id.to_string(),
+                    analysis.id.to_string()
+                ],
+            )
+            .unwrap();
+
+        let mask = project
+            .resolve_mask(
+                &photo.short_id,
+                ResolveSelection {
+                    definition: SelectionDefinition::Rectangle {
+                        rect: Rect {
+                            x: 38.0,
+                            y: 135.0,
+                            width: 55.0,
+                            height: 52.0,
+                        },
+                    },
+                    revision: Selection::Original,
+                    stage: None,
+                    amend: None,
+                    expect_revision: None,
+                },
+                None,
+            )
+            .unwrap()
+            .mask
+            .id;
+        let area = RecipeReshapeArea::Contour {
+            region: ReshapeRegion::Face,
+        };
+        let slot = Uuid::new_v4();
+        let preset = Preset {
+            version: 1,
+            id: Uuid::new_v4(),
+            edition: 1,
+            name: "Test mapped face".into(),
+            items: vec![],
+            reshapes: vec![RecipeReshapeSlot {
+                slot_id: slot,
+                area,
+            }],
+        };
+        project.preset_import(preset.clone(), None, None).unwrap();
+        let mapping = RecipeReshapeMapping {
+            photo: photo.id,
+            slot,
+            subject: subject_id,
+            contour: vec![Point { x: 66.0, y: 160.0 }],
+            inward_pixels: 1.0,
+            radius: 12.0,
+            masks: LocalMask {
+                target: mask,
+                exclusions: vec![],
+                protections: vec![],
+                use_frozen: false,
+                accept_review: false,
+            },
+        };
+        let mut request = SemanticPresetSync {
+            targets: vec![
+                PresetTarget {
+                    photo: photo.short_id.clone(),
+                    expect_revision: None,
+                },
+                PresetTarget {
+                    photo: other.short_id.clone(),
+                    expect_revision: None,
+                },
+            ],
+            sync: PresetSync::default(),
+            missing: MissingRegionPolicy::Skip,
+            reshape_mappings: vec![mapping.clone()],
+        };
+        let first = project
+            .preset_synchronize(preset.id, None, &request, None)
+            .unwrap();
+        assert!(first[0].issues.is_empty(), "{:#?}", first[0].issues);
+        assert_eq!(first[0].revision.graph.operations.len(), 1);
+        assert_eq!(first[1].issues[0].reshape_area, Some(area));
+        assert_eq!(first[1].revision.id, other.initial_revision);
+        let op = first[0].revision.graph.operations[0].id;
+        let measurement = project
+            .retouch_report(&photo.short_id, &Selection::Current, op)
+            .unwrap();
+        assert!(measurement.warp.unwrap().anatomy.is_some());
+        request.reshape_mappings.push(RecipeReshapeMapping {
+            photo: other.id,
+            ..mapping
+        });
+        let repeat = project
+            .preset_synchronize(preset.id, None, &request, None)
+            .unwrap();
+        assert_eq!(repeat[0].revision.id, first[0].revision.id);
+        assert_eq!(repeat[0].revision.graph.operations[0].id, op);
+        assert_eq!(repeat[1].revision.id, other.initial_revision);
+        assert_eq!(repeat[1].issues[0].code, crate::ErrorCode::NotFound);
+        request.reshape_mappings[0].inward_pixels = 1.4;
+        request.missing = MissingRegionPolicy::Reject;
+        assert!(
+            project
+                .preset_synchronize(preset.id, None, &request, None)
+                .is_err()
+        );
+        assert_eq!(
+            project.photo(&photo.short_id).unwrap().current_revision,
+            first[0].revision.id
+        );
+        request.missing = MissingRegionPolicy::Skip;
+        let updated = project
+            .preset_synchronize(preset.id, None, &request, None)
+            .unwrap();
+        assert_ne!(updated[0].revision.id, first[0].revision.id);
+        assert_eq!(updated[0].revision.graph.operations[0].id, op);
+        let first_mapping = request.reshape_mappings[0].clone();
+        request.reshape_mappings.clear();
+        let missing = project
+            .preset_synchronize(preset.id, None, &request, None)
+            .unwrap();
+        assert_eq!(missing[0].revision.id, updated[0].revision.id);
+        assert!(missing[0].revision.graph.operations[0].enabled);
+
+        let other_mask = project
+            .resolve_mask(
+                &photo.short_id,
+                ResolveSelection {
+                    definition: SelectionDefinition::Rectangle {
+                        rect: Rect {
+                            x: 147.0,
+                            y: 135.0,
+                            width: 55.0,
+                            height: 52.0,
+                        },
+                    },
+                    revision: Selection::Original,
+                    stage: None,
+                    amend: None,
+                    expect_revision: None,
+                },
+                None,
+            )
+            .unwrap()
+            .mask
+            .id;
+        let second_slot = Uuid::new_v4();
+        let mut edition = preset.clone();
+        edition.edition = 2;
+        edition.reshapes.push(RecipeReshapeSlot {
+            slot_id: second_slot,
+            area,
+        });
+        project
+            .preset_import(edition.clone(), Some(1), None)
+            .unwrap();
+        request.targets.truncate(1);
+        request.reshape_mappings = vec![
+            first_mapping.clone(),
+            RecipeReshapeMapping {
+                slot: second_slot,
+                contour: vec![Point { x: 174.0, y: 160.0 }],
+                masks: LocalMask {
+                    target: other_mask,
+                    use_frozen: true,
+                    ..first_mapping.masks
+                },
+                ..first_mapping
+            },
+        ];
+        let both = project
+            .preset_synchronize(preset.id, None, &request, None)
+            .unwrap();
+        assert!(both[0].issues.is_empty(), "{:#?}", both[0].issues);
+        let ops: Vec<_> = both[0]
+            .revision
+            .graph
+            .operations
+            .iter()
+            .map(|op| op.id)
+            .collect();
+        assert_eq!(ops.len(), 2);
+
+        // Reordering the recipe definition leaves existing operation positions intact.
+        edition.edition = 3;
+        edition.reshapes.reverse();
+        project.preset_import(edition, Some(2), None).unwrap();
+        request.reshape_mappings[0].inward_pixels = 1.2;
+        request.reshape_mappings[1].inward_pixels = 1.6;
+        let revised = project
+            .preset_synchronize(preset.id, None, &request, None)
+            .unwrap();
+        assert!(revised[0].issues.is_empty(), "{:#?}", revised[0].issues);
+        assert_ne!(revised[0].revision.id, both[0].revision.id);
+        let revised_ops: Vec<_> = revised[0]
+            .revision
+            .graph
+            .operations
+            .iter()
+            .map(|op| op.id)
+            .collect();
+        assert_eq!(revised_ops, ops);
+        for op in ops {
+            assert!(
+                project
+                    .retouch_report(&photo.short_id, &Selection::Current, op)
+                    .unwrap()
+                    .warp
+                    .unwrap()
+                    .anatomy
+                    .is_some()
+            );
+        }
+
+        request.reshape_mappings.truncate(1);
+        request.reshape_mappings[0].inward_pixels = 1.5;
+        let error = project
+            .preset_synchronize(preset.id, None, &request, None)
+            .unwrap_err();
+        assert_eq!(error.code, crate::ErrorCode::StaleRetouch);
+        assert_eq!(
+            project.photo(&photo.short_id).unwrap().current_revision,
+            revised[0].revision.id
+        );
     }
 
     #[test]

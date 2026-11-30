@@ -544,7 +544,7 @@ fn convert<const N: usize>(
     }
 }
 
-fn srgb_to_linear(value: f32) -> f32 {
+pub(crate) fn srgb_to_linear(value: f32) -> f32 {
     if value < 0.0 {
         return -srgb_to_linear(-value);
     }
@@ -555,7 +555,7 @@ fn srgb_to_linear(value: f32) -> f32 {
     }
 }
 
-fn srgb_linear_to_rec2020([r, g, b]: [f32; 3]) -> [f32; 3] {
+pub(crate) fn srgb_linear_to_rec2020([r, g, b]: [f32; 3]) -> [f32; 3] {
     [
         0.6274039 * r + 0.329_283 * g + 0.0433131 * b,
         0.0690973 * r + 0.9195404 * g + 0.0113623 * b,

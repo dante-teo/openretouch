@@ -8,10 +8,12 @@ Prefer built-in operations when they are sufficient. Provide fine-grained primit
 
 ## Start a project
 
-Build on Apple Silicon macOS with stable Rust (1.89 or newer), Cargo, and the Apple Command Line Tools. SQLite and Little CMS are built by Cargo.
+Build on Apple Silicon macOS with stable Rust (1.89 or newer), Cargo, and the Apple Command Line Tools. SQLite and Little CMS are built by Cargo. See the [third-party notices](../THIRD_PARTY_NOTICES.md) for dependency licenses.
 
 ```sh
 cargo build --release --locked
+# Optional installation to the Cargo bin directory:
+# cargo install --path crates/cli --locked
 export PATH="$PWD/target/release:$PATH"
 openretouch doctor
 openretouch --project session.orp project create
@@ -29,8 +31,10 @@ Run `openretouch --help`, then `openretouch <command> --help` or `openretouch <c
 | --- | --- |
 | `doctor`, `capabilities`, `schema` | Check linked runtimes, discover features and publish JSON Schema |
 | `project create`, `project open`, `project info`, `project validate` | Manage a `.orp` directory and verify original bytes and revision integrity |
+| `project package`, `project validate-package`, `project restore` | Verify and relocate a portable project directory |
 | `import` | Import files or directories with optional `--reference` |
 | `photos list`, `photos show`, `photos tag` | Find files and assign ratings 0–5 and flags `none`, `pick` or `reject` |
+| `photos select`, `photos catalog` | Filter the catalog and set groups, tags and review status |
 | `raw develop` | Reprocess the original RAW with saved, complete development settings |
 | `vision models`, `install`, `check`, `analyze`, `overlay` | Inspect and run explicitly installed local CPU vision models |
 | `subjects show`, `bind-role`, `bind-region`, `correct-laterality` | Review subject evidence and record per-photo confirmations |
@@ -38,17 +42,116 @@ Run `openretouch --help`, then `openretouch <command> --help` or `openretouch <c
 | `external prepare/import/show/list/compare/decide/apply/inspect/evidence` | Exchange image files with external tools and review or apply editable patches |
 | `op list`, `op add`, `op lens-profile`, `op exposure`, `op crop`, `op update`, `op move`, `op remove` | Read or edit a photo’s ordered graph |
 | `references import/list/show/remove`, `samples measure/save/list/show/match` | Manage reference photos, measure colors and apply explicit tone and chroma matching |
-| `presets create/import/export/validate/show/list/apply` | Capture and synchronize reusable global adjustments |
+| `presets create/import/export/validate/show/list/apply/synchronize/remove` | Capture and synchronize reusable global adjustments |
 | `profile` | Inspect a built-in output profile or custom ICC file |
 | `history list`, `history show`, `history undo`, `history redo` | Read immutable snapshots or move the current revision pointer |
 | `inspect image/roi/compare/operation/clipping/contact` | Review previews, native regions, revision and operation comparisons, clipping and contact sheets |
 | `coords map` | Convert a subpixel point using a render job’s saved mapping |
-| `render`, `export` | Produce a full-resolution image through the same renderer |
-| `jobs list`, `jobs show`, `jobs cancel`, `jobs retry` | Inspect, cancel or recover persisted render work |
+| `render`, `export` | Render a full editing revision, with optional delivery settings on export |
+| `export-presets validate/import/list/show/save`, `watermarks import` | Manage reusable export settings and SVG watermark assets |
+| `batch plan/list/show/photos/run/resume/cancel` | Freeze, inspect, execute and recover a collection workflow |
+| `jobs list`, `jobs show`, `jobs verify`, `jobs cancel`, `jobs retry` | Inspect, cancel or recover persisted render work |
 
 Photo commands accept either the short ID (`p-…`) or UUID. Render and history reads accept `--revision original`, `current`, or a revision UUID. List commands use `--limit 1..200` (default 50) and `--offset` (default 0). Photo sorting uses `imported`, `name`, `rating`, `capture-time` or `flag`, with `--descending` when needed. Capture sorting uses the camera’s recorded local EXIF time and puts missing timestamps first in ascending order. Flag order is reject, none, pick. Use `photos list --fields short_id,name,current_revision` to request selected fields.
 
 Exposure is an absolute setting from −10 to +10 EV. An EV of `1` doubles linear-light RGB at strength `1`. Every operation has a strength from `0` to `1`. Setting crop strength below `1` moves its edges partway from the upstream image boundaries toward the requested crop. `op update --enabled false` bypasses an operation. `--index` is zero-based. Reordering, enabling or updating a crop can fail if it would put an active crop outside its upstream image.
+
+## Select and process a collection
+
+Set groups, tags and review together with `photos catalog PHOTO METADATA.json`. For example, use `{"groups":["portraits"],"tags":["studio"],"review":"accepted"}`. The command replaces those three catalog values. Use `photos tag` for ratings and pick or reject flags.
+
+Use `photos select SELECTION.json --limit 50 --offset 0` and `schema collection-selection`. A filter matches all supplied fields. Lists within a field match any of their entries. An optional `exclude` removes photos that match that filter. Use full or short IDs, groups, tags, rating bounds, flags, source formats such as `jpeg`, inclusive local EXIF capture dates, current edit status, review status, operation UUIDs and types, and preset UUIDs. In JSON the capture sort is `capture_time` and dates use `YYYY:MM:DD HH:MM:SS`. Ties use import order. Each `photos select` item contains a `photo` record and its `catalog` fields.
+
+For operation types, use the `adjustment.type` values from `op list PHOTO`. For example, `{"include":{"operation_types":["retouch"]}}` selects photos with a retouch operation in the current revision. Use `exclude` to omit those photos. Matching uses only the current revision’s graph, including disabled operations. The same filter applies under `selection` in a batch request.
+
+Editing recipes use the same versioned JSON as `presets`. Use `presets create` to capture portable adjustments from an edit, `presets validate` to check an authored file, and `presets import` and `presets export` to exchange it. Preserve a slot’s UUID when changing its settings. A captured preset does not claim the source photo’s original manual operation. Check the dry run before applying back to the source photo to avoid stacking two adjustments. Use a fresh preset UUID for an intentional second application. The existing operation ID is kept when a slot updates. The default respects per-photo overrides and removed-slot decisions. The optional `sync.categories` and `sync.slots` restrict updates and `sync.reset_overrides` deliberately resets selected overrides. `presets remove PRESET PHOTO` removes recipe-owned operations. Add `--include-overrides` to remove local overrides belonging to the same preset. Semantic slots resolve subject roles separately on each photo. Bind verified regions and protections before planning. Coordinates for brushes, donor points, liquify and external patches belong to their original photo.
+
+Inspect `schema batch-request` and prepare a request such as:
+
+```json
+{
+  "selection": {"include": {"groups": ["portraits"], "min_rating": 4}},
+  "recipe": {"preset": "0e5577b8-0c7b-451b-aa45-b2a806f80d0e"},
+  "deliveries": [
+    {"preset": "0af88058-f5a2-4674-a75a-47cb7022beba", "directory": "./delivery", "name": "{short_id}-master"}
+  ]
+}
+```
+
+Use your project’s preset UUIDs and existing output directories. Include a recipe, deliveries, or both. A delivery appends its preset’s extension. File names may contain ASCII letters, digits, periods, underscores and hyphens. Templates accept `{id}`, `{short_id}` and `{stem}`. Prefer an ID token when filenames may repeat. A delivery can include `overrides` entries with a `photo` ID and new `quality` and/or a complete replacement `options` object. Other photos use the saved settings.
+
+1. Use `batch plan FILE --dry-run` to inspect selected photo UUIDs, exact inputs, planned actions, semantic dependencies, required or missing watermarks, estimated decoder bytes and path collisions. The dry run writes no edits, exports or batch record. A semantic action of `resolve` still requires validation during execution.
+2. Use `batch plan FILE --request-id KEY` to save the plan. Use `batch run BATCH`. Later changes to catalog filters do not change its saved photo list. An unexpected active revision or changed role binding produces a conflict for that photo.
+3. Use `batch list` for counts, `batch photos BATCH --limit 50 --offset 0` for per-photo results, and `batch show BATCH` for the full plan and result. Check `result.data.status` on the run response even when the command exits successfully.
+4. Use `batch cancel BATCH` to stop between photos or deliverables. Resume after the worker exits.
+
+The photo page is under `result.data.items`.
+
+```sh
+openretouch --json --project SOURCE.orp batch photos BATCH --limit 50 --offset 0 |
+  jq '.result.data.items[] | {photo, short_id, status, result_revision, issues, error, output_errors}'
+```
+
+- `issues` describes skipped recipe slots. If a new binding is missing, a previously applied slot can stay active with its prior mask. Check `result_revision` and `applied_operations` before treating an edit as applied. After correcting a slot, create a fresh plan with `recipe.sync.slots` set to the affected slot UUIDs.
+- `error` describes a photo-level failure. If a candidate makes an existing repair, mask or patch stale, the batch reports `needs_review` and leaves the previous revision active. Inspect the dependency and prepare a new plan for the affected photo. Also create a new plan after intentional changes to a pinned revision or binding.
+- `output_errors` and `export_jobs` follow the order of `outputs`. After an interruption or a delivery failure with unchanged inputs, run `batch resume BATCH` or add `--photo PHOTO_UUID` to retry one photo. Resume verifies successful output checksums before reusing the existing job IDs. An already completed output whose file is missing or changed needs a new export request at an unused path.
+
+The runner handles one photo at a time. Set `OPENRETOUCH_MEMORY_MIB` to bound estimated raster allocations and `RAYON_NUM_THREADS` to limit rendering threads. Set `OPENRETOUCH_CACHE_MIB` to cap new disposable render cache writes in the project. Use 0 to disable writes. `OPENRETOUCH_STAGE_MIB` limits the size of each temporary encoded output. A file exceeding that limit is never published. Status reports include each photo’s elapsed time and render job IDs. Recipe and export errors do not discard completed work on other photos.
+
+### Reuse a qualified anatomical reshape
+
+A recipe can declare one or more `reshapes` slots. Specify `area` as `{"type":"upper_arm","side":"left"}` or `{"type":"contour","region":{"type":"face"}}`. Contour regions also include `waist` and `leg` with an explicit `side` and `segment` of `thigh` or `lower_leg`. Author the slots in `schema preset` or use `presets create NAME PHOTO --operations OP_UUID` to capture the anatomical area from an accepted reshape.
+
+Supply one `reshape_mappings` entry per photo and slot. Put the list at the top level of the `presets synchronize` JSON, or under `recipe` in a batch request. See `schema semantic-preset-sync` or `schema batch-request` for all fields. For example:
+
+```json
+{
+  "photo": "5612e875-357d-4ec1-b82e-62b6830601e4",
+  "slot": "02520166-b97c-40a6-9183-236abbd45f2a",
+  "subject": "5a381ada-34a3-413a-a185-4a0ad8422eda",
+  "contour": [{"x": 3191, "y": 2465}],
+  "inward_pixels": 8,
+  "radius": 106,
+  "masks": {"target": "585dd516-5b41-4279-a635-9da6e975a049"}
+}
+```
+
+Use that photo’s subject, reviewed transition mask and protections, and source-oriented contour points. Confirm laterality when required and inspect each result with `retouch report` and a native `retouch inspect` crop. A batch plan records the mapping and its analysis and mask identities. Execution uses the same landmark, contour and deformation checks as a direct reshape. Missing or unusable mappings produce slot-level issues with the affected anatomical area. The batch preserves prior accepted slots and local overrides. Reapplying a mapping updates the same operation, and identical mappings keep the existing revision when the result is unchanged. When updating several existing shapes on the same photo, supply all affected mappings so each can be requalified in graph order.
+
+## Prepare professional deliveries
+
+Use `export PHOTO --revision REV -o NEW.tiff` for a full-resolution 16-bit master. JPEG defaults to 8 bits, quality 90 and an opaque black matte. PNG and TIFF default to 16 bits and keep straight alpha. The original and edit graph stay intact when you export resized, sharpened or watermarked copies.
+
+Use `schema export-options` and `export PHOTO -o NEW.EXT --settings OPTIONS.json` for one-off settings. Use `schema export-preset` and `export-presets import PRESET.json` for a saved definition. A preset has a UUID, a name, version 1, a format, optional quality and an options object. `export PHOTO -o NEW.EXT --preset UUID` uses the saved definition. Use `export-presets save UUID NEW.json` to exchange it. Import each referenced watermark into the receiving project before importing the preset. The [batch delivery example](../examples/batch-delivery.sh) creates a full-resolution master, JPEG delivery, cropped social image, archival TIFF and dual-watermark publishing copy from pinned revisions.
+
+- Resize settings take pixels. `fit` uses width, height and/or long- and short-edge caps to preserve aspect ratio. `crop` centers an exact width and height. `pad` centers a fitted image on a transparent canvas in PNG and TIFF or a black canvas in JPEG. Lanczos3 is the default, with linear and nearest filters available. Set `allow_upscale` explicitly to enlarge image content. Choose output dimensions in the target ratio, such as 1080 × 1350 for 4:5.
+- Choose `png_compression` from `uncompressed`, `fast`, `default` and `best`, or `tiff_compression` from `uncompressed`, `lzw` and `deflate`. `sharpening` applies a final pixel-level detail adjustment from 0 through 2, before applying any watermarks.
+- sRGB, Display P3, Adobe RGB, ProPhoto RGB and compatible custom ICC profiles are embedded. Conversion uses relative colorimetric interpretation, clips out-of-gamut encoded channels and rounds to the nearest code value at the requested sample depth. Set `jpeg_subsampling` explicitly to `4:4:4`, `4:2:2` or `4:2:0` to choose how much color detail JPEG retains.
+- Metadata defaults to `strip`. Select `camera`, `copyright` or `custom` with `fields` and/or exact `tags`. GPS requires explicit selection. `jobs verify JOB` checks the published file against its saved checksum. The artifact also reports verified dimensions, bit depth, ICC and preserved metadata fields.
+- Use `watermarks import LOGO.svg` or `watermarks import LOGO.png` and pass the returned asset hash for each instance. For SVG, use self-contained vector graphics with lettering converted to paths. Review placement per photo on the delivered image. Specify width in pixels or as a fraction of output width. Pick an anchor and edge margins, an absolute pixel position or a relative position. Relative 0 and 1 move the rotated watermark’s bounding box to the opposite edges of its available travel. Control opacity, linear brightness, optional sRGB tint and clockwise rotation independently for each instance.
+
+## Move a project
+
+Run `project package DESTINATION` with `--project SOURCE.orp`. Use a new directory outside the project. Run `project validate-package DESTINATION` to check the manifest and all saved dependencies. Restore with `--project NEW.orp project restore DESTINATION`. The receiving directory must be new. A package uses relative paths, copies referenced originals as verified local originals, and includes all retained revisions, reference photos, generated RAW baselines, masks, semantic evidence, external preparations and patches, and saved presets with their required watermarks. Use `schema package-manifest` for file sizes and BLAKE3 hashes.
+
+Packages omit render and batch queues, request receipts, local runtime installations and disposable render caches. Historical edits and accepted patches can be rendered with the materialized inputs. New RAW development needs the matching RawTherapee backend, opening HEIC sources needs libheif, and new semantic analysis needs a configured vision worker and model bundle. Use `doctor --json` to check the configured RAW executable path, libheif version and memory and cache settings. Use `vision models` to check model and worker requirements. The portable directory workflow accepts regular files and disallows traversal, symbolic-link entries and overwriting an existing destination.
+
+Use `project package DESTINATION --current-revision-only` when transferring the active edits. The restored history shows the original baseline and current revision for each photo, or one entry for an untouched photo. Undo returns to the original baseline. Current masks, verified bindings, current external preparations and saved presets remain available. The package keeps older snapshots privately when an active edit or a saved dependency needs their exact pixels, such as a pinned external patch or a clone donor. The manifest reports the number of these supporting snapshots. Source history is unchanged.
+
+To verify a handoff, export the same approved revision with the same settings on both sides. Run `jobs verify` with the new job ID after restoration. Compare the two files directly when using the same OpenRetouch version and export settings.
+
+```sh
+openretouch --project SOURCE.orp export PHOTO --revision REV --preset PRESET -o approved.tiff
+openretouch --project SOURCE.orp project package portable --current-revision-only
+openretouch project validate-package portable
+openretouch --project RESTORED.orp project restore portable
+job=$(openretouch --json --project RESTORED.orp export PHOTO --revision REV --preset PRESET -o restored.tiff |
+  jq -er '.result.data.id')
+openretouch --project RESTORED.orp jobs verify "$job"
+cmp approved.tiff restored.tiff
+```
+
+Use an active revision UUID, a stored TIFF preset UUID and `jq` for this example. The destination directories and export paths must be new.
 
 ## Develop camera RAW
 
@@ -287,6 +390,8 @@ Use a unique `--request-id` for each intended mutation. For project, photo, RAW,
 ### Render recovery
 
 When a render fails or the process is interrupted, use `jobs list` and `jobs show` to locate the job. Ordinary render failures also include `error.job_id`. An interrupted render can still appear as `running`.
+
+Run `jobs verify JOB` to read the artifact record after checking that its published file still matches the recorded checksum. Missing or modified exports return an error.
 
 Once the worker has stopped and the cause is resolved, run `jobs retry JOB`. It uses the same saved revisions. If a new attempt is needed, the CLI removes the previous attempt’s partial file before rendering again. A prepared job can finish publishing its staged file. If another worker still holds the job lock, retry returns `job_conflict`.
 

@@ -267,7 +267,7 @@ fn command(backend: &Path, directory: &Path) -> Command {
     cmd
 }
 
-fn backend() -> Result<PathBuf> {
+pub(crate) fn backend() -> Result<PathBuf> {
     let fallback = Path::new("/Applications/RawTherapee.app/Contents/MacOS/rawtherapee-cli");
     std::env::var_os("OPENRETOUCH_RAWTHERAPEE")
         .map(PathBuf::from)

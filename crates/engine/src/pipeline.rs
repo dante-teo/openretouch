@@ -1,5 +1,5 @@
 use std::{
-    fs::{self, File},
+    fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     path::Path,
 };
@@ -111,9 +111,34 @@ fn cached_region(directory: &Path, stage: &Stage, roi: PixelRegion) -> Option<Ra
 fn cache_stage(directory: &Path, stage: &Stage, raster: &Raster) {
     // Caches are disposable. An unavailable or interrupted cache write cannot block a correct render.
     let write = || -> io::Result<()> {
+        let budget = match resource::cache_limit() {
+            Ok(Some(0)) | Err(_) => return Ok(()),
+            Ok(budget) => budget,
+        };
         fs::create_dir_all(directory)?;
-        let mut staged = NamedTempFile::new_in(directory)?;
         let bytes = bytemuck::cast_slice(&raster.pixels);
+        let _lock = if let Some(budget) = budget {
+            let lock = OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(directory.join("budget.lock"))?;
+            lock.lock()?;
+            let mut used = (bytes.len() + blake3::OUT_LEN) as u64;
+            for entry in fs::read_dir(directory)? {
+                let metadata = entry?.path().symlink_metadata()?;
+                if metadata.is_file() {
+                    used = used.saturating_add(metadata.len());
+                }
+            }
+            if used > budget {
+                return Ok(());
+            }
+            Some(lock)
+        } else {
+            None
+        };
+        let mut staged = NamedTempFile::new_in(directory)?;
         let digest = cache_hasher(stage).update(bytes).finalize();
         staged.write_all(digest.as_bytes())?;
         staged.write_all(bytes)?;
@@ -393,14 +418,7 @@ impl Project {
         self.render_revision(photo, &revision, None, None, max_edge)
     }
 
-    fn render_revision(
-        &self,
-        photo: &Photo,
-        revision: &Revision,
-        bypass: Option<Uuid>,
-        roi: Option<PixelRegion>,
-        max_edge: Option<u32>,
-    ) -> Result<(Raster, Mapping)> {
+    pub(crate) fn checked_stages(&self, photo: &Photo, revision: &Revision) -> Result<Vec<Stage>> {
         let stages = stages(photo, &revision.graph)?;
         for (index, op) in revision.graph.operations.iter().enumerate() {
             if let Adjustment::Localized { masks, .. } = &op.adjustment
@@ -413,6 +431,18 @@ impl Project {
                 crate::external::patch::check_dependencies(self, photo, op, &stages[..=index])?;
             }
         }
+        Ok(stages)
+    }
+
+    fn render_revision(
+        &self,
+        photo: &Photo,
+        revision: &Revision,
+        bypass: Option<Uuid>,
+        roi: Option<PixelRegion>,
+        max_edge: Option<u32>,
+    ) -> Result<(Raster, Mapping)> {
+        let stages = self.checked_stages(photo, revision)?;
         let final_stage = &stages[stages.len() - 1];
         let lens = final_stage
             .geometry

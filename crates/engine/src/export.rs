@@ -1,14 +1,17 @@
 use std::{
     borrow::Cow,
     fs::File,
-    io::{BufRead, BufReader, BufWriter, Cursor, Seek, Write},
+    io::{self, BufRead, BufReader, BufWriter, Cursor, Read, Seek, SeekFrom, Write},
     path::Path,
 };
 
 use exif::{Context, Field, In, Tag, Value};
 use image::{
     ExtendedColorType, ImageDecoder, ImageEncoder, ImageFormat, ImageReader,
-    codecs::{jpeg::JpegEncoder, png::PngEncoder},
+    codecs::{
+        jpeg::JpegEncoder,
+        png::{CompressionType, FilterType, PngEncoder},
+    },
 };
 use lcms2::{
     ColorSpaceSignature, Intent, Locale, MLU, PixelFormat, Profile, TagSignature, ToneCurve,
@@ -26,7 +29,7 @@ use tiff::{
 };
 
 use crate::{
-    Error, ErrorCode, OutputFormat, Result,
+    Error, ErrorCode, ExportResize, OutputFormat, Result, Watermark,
     color::{self, Raster},
 };
 
@@ -68,6 +71,43 @@ pub enum MetadataPolicy {
     },
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+pub enum JpegSubsampling {
+    #[serde(rename = "4:4:4")]
+    Full,
+    #[serde(rename = "4:2:2")]
+    Horizontal,
+    #[serde(rename = "4:2:0")]
+    Both,
+}
+
+impl JpegSubsampling {
+    fn encoder(self) -> jpeg_encoder::SamplingFactor {
+        match self {
+            Self::Full => jpeg_encoder::SamplingFactor::F_1_1,
+            Self::Horizontal => jpeg_encoder::SamplingFactor::F_2_1,
+            Self::Both => jpeg_encoder::SamplingFactor::F_2_2,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PngCompression {
+    Uncompressed,
+    Fast,
+    Default,
+    Best,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TiffCompression {
+    Uncompressed,
+    Lzw,
+    Deflate,
+}
+
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ExportOptions {
@@ -75,9 +115,50 @@ pub struct ExportOptions {
     /// Defaults to 8 for JPEG and 16 for PNG and TIFF.
     pub bits: Option<u8>,
     pub metadata: MetadataPolicy,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resize: Option<ExportResize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub jpeg_subsampling: Option<JpegSubsampling>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub png_compression: Option<PngCompression>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tiff_compression: Option<TiffCompression>,
+    #[schemars(range(min = 0.0, max = 2.0))]
+    #[serde(skip_serializing_if = "is_zero")]
+    pub sharpening: f32,
+    #[schemars(length(max = 16))]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub watermarks: Vec<Watermark>,
+}
+
+fn is_zero(value: &f32) -> bool {
+    *value == 0.0
 }
 
 impl ExportOptions {
+    pub(crate) fn validate(&self, format: OutputFormat) -> Result<()> {
+        self.bits(format)?;
+        if self.png_compression.is_some() && format != OutputFormat::Png
+            || self.tiff_compression.is_some() && format != OutputFormat::Tiff
+            || self.jpeg_subsampling.is_some() && format != OutputFormat::Jpeg
+        {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                "compression and subsampling settings must match the output format",
+            ));
+        }
+        if !(0.0..=2.0).contains(&self.sharpening) || self.watermarks.len() > 16 {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                "use sharpening from 0 to 2 and up to 16 watermarks",
+            ));
+        }
+        if let Some(resize) = &self.resize {
+            resize.validate()?;
+        }
+        self.watermarks.iter().try_for_each(Watermark::validate)
+    }
+
     pub(crate) fn is_default(&self) -> bool {
         *self == Self::default()
     }
@@ -672,17 +753,57 @@ fn tiff_error(err: tiff::TiffError) -> Error {
     Error::new(ErrorCode::InvalidImage, format!("TIFF: {err}"))
 }
 
+struct StagedOutput<'a> {
+    file: &'a mut File,
+    position: u64,
+    limit: u64,
+}
+
+impl Write for StagedOutput<'_> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if self.position.saturating_add(data.len() as u64) > self.limit {
+            return Err(io::Error::other(format!(
+                "staged output exceeds the configured budget of {} bytes",
+                self.limit,
+            )));
+        }
+        let size = self.file.write(data)?;
+        self.position += size as u64;
+        Ok(size)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
+impl Seek for StagedOutput<'_> {
+    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+        self.position = self.file.seek(position)?;
+        Ok(self.position)
+    }
+}
+
 fn tiff<C: colortype::ColorType>(
-    destination: &mut BufWriter<&mut File>,
+    destination: &mut BufWriter<StagedOutput<'_>>,
     raster: &Raster,
     metadata: &Metadata,
     icc: &[u8],
     samples: &[C::Inner],
+    compression: Option<TiffCompression>,
 ) -> Result<()>
 where
     [C::Inner]: tiff::encoder::TiffValue,
 {
-    let mut writer = TiffEncoder::new(destination).map_err(tiff_error)?;
+    use tiff::encoder::{Compression, DeflateLevel};
+    let compression = match compression.unwrap_or(TiffCompression::Uncompressed) {
+        TiffCompression::Uncompressed => Compression::Uncompressed,
+        TiffCompression::Lzw => Compression::Lzw,
+        TiffCompression::Deflate => Compression::Deflate(DeflateLevel::Balanced),
+    };
+    let mut writer = TiffEncoder::new(destination)
+        .map_err(tiff_error)?
+        .with_compression(compression);
     let mut pointers = Vec::new();
     for (context, tag) in [
         (Context::Exif, TiffTag::ExifDirectory),
@@ -743,28 +864,64 @@ pub(crate) fn encode(
             "render contains a non-finite sample",
         ));
     }
-    let mut writer = BufWriter::new(file);
+    let position = file.stream_position()?;
+    let mut writer = BufWriter::new(StagedOutput {
+        file,
+        position,
+        limit: crate::resource::stage_limit()?.unwrap_or(u64::MAX),
+    });
     let png = matches!(format, OutputFormat::Png);
+    let png_compression = match options.png_compression.unwrap_or(PngCompression::Fast) {
+        PngCompression::Uncompressed => CompressionType::Uncompressed,
+        PngCompression::Fast => CompressionType::Fast,
+        PngCompression::Default => CompressionType::Default,
+        PngCompression::Best => CompressionType::Best,
+    };
     let size = (raster.width, raster.height);
     let sample8 = |v: f32| (v * 255.0).round() as u8;
     let sample16 = |v: f32| (v * 65535.0).round() as u16;
     let color = &options.profile;
     if format == OutputFormat::Jpeg {
         let samples = color_samples(raster, color, icc, true, |rgb, _| rgb.map(sample8))?;
-        let mut encoder = JpegEncoder::new_with_quality(&mut writer, quality);
-        set_metadata(&mut encoder, metadata, icc)?;
-        encoder.write_image(
-            bytemuck::cast_slice(&samples),
-            size.0,
-            size.1,
-            ExtendedColorType::Rgb8,
-        )?;
+        if let Some(sampling) = options.jpeg_subsampling {
+            let jpeg_error = |message: jpeg_encoder::EncodingError| {
+                if let jpeg_encoder::EncodingError::IoError(err) = message {
+                    err.into()
+                } else {
+                    Error::new(ErrorCode::InvalidImage, format!("JPEG: {message}"))
+                }
+            };
+            let mut encoder = jpeg_encoder::Encoder::new(&mut writer, quality);
+            encoder.set_sampling_factor(sampling.encoder());
+            encoder.add_icc_profile(icc).map_err(jpeg_error)?;
+            if let Some(exif) = metadata.exif()? {
+                encoder.add_exif_metadata(&exif).map_err(jpeg_error)?;
+            }
+            encoder
+                .encode(
+                    bytemuck::cast_slice(&samples),
+                    size.0 as u16,
+                    size.1 as u16,
+                    jpeg_encoder::ColorType::Rgb,
+                )
+                .map_err(jpeg_error)?;
+        } else {
+            let mut encoder = JpegEncoder::new_with_quality(&mut writer, quality);
+            set_metadata(&mut encoder, metadata, icc)?;
+            encoder.write_image(
+                bytemuck::cast_slice(&samples),
+                size.0,
+                size.1,
+                ExtendedColorType::Rgb8,
+            )?;
+        }
     } else if bits == 8 {
         let samples = color_samples(raster, color, icc, false, |[r, g, b], a| {
             [r, g, b, a].map(sample8)
         })?;
         if png {
-            let mut encoder = PngEncoder::new(&mut writer);
+            let mut encoder =
+                PngEncoder::new_with_quality(&mut writer, png_compression, FilterType::Adaptive);
             set_metadata(&mut encoder, metadata, icc)?;
             encoder.write_image(
                 bytemuck::cast_slice(&samples),
@@ -779,6 +936,7 @@ pub(crate) fn encode(
                 metadata,
                 icc,
                 bytemuck::cast_slice(&samples),
+                options.tiff_compression,
             )?;
         }
     } else {
@@ -786,7 +944,8 @@ pub(crate) fn encode(
             [r, g, b, a].map(sample16)
         })?;
         if png {
-            let mut encoder = PngEncoder::new(&mut writer);
+            let mut encoder =
+                PngEncoder::new_with_quality(&mut writer, png_compression, FilterType::Adaptive);
             set_metadata(&mut encoder, metadata, icc)?;
             encoder.write_image(
                 bytemuck::cast_slice(&samples),
@@ -801,6 +960,7 @@ pub(crate) fn encode(
                 metadata,
                 icc,
                 bytemuck::cast_slice(&samples),
+                options.tiff_compression,
             )?;
         }
     }
@@ -818,6 +978,47 @@ fn set_metadata(encoder: &mut impl ImageEncoder, metadata: &Metadata, icc: &[u8]
             .map_err(image::ImageError::Unsupported)?;
     }
     Ok(())
+}
+
+pub(crate) fn verify_subsampling(path: &Path, sampling: JpegSubsampling) -> Result<()> {
+    // The explicit sampling encoder emits a baseline SOF0 before the first scan.
+    let error = || {
+        Error::new(
+            ErrorCode::InvalidImage,
+            "encoded JPEG chroma sampling does not match the request",
+        )
+    };
+    let mut reader = BufReader::new(File::open(path)?);
+    let mut marker = [0u8; 2];
+    reader.read_exact(&mut marker)?;
+    if marker != [0xff, 0xd8] {
+        return Err(error());
+    }
+    loop {
+        reader.read_exact(&mut marker)?;
+        if marker[0] != 0xff || matches!(marker[1], 0xda | 0xd9) {
+            return Err(error());
+        }
+        let mut length = [0u8; 2];
+        reader.read_exact(&mut length)?;
+        let payload = u16::from_be_bytes(length)
+            .checked_sub(2)
+            .ok_or_else(error)?;
+        if marker[1] == 0xc0 {
+            let mut frame = [0u8; 15];
+            if payload != frame.len() as u16 {
+                return Err(error());
+            }
+            reader.read_exact(&mut frame)?;
+            if frame[5] != 3
+                || [frame[7], frame[10], frame[13]] != [sampling.encoder() as u8, 0x11, 0x11]
+            {
+                return Err(error());
+            }
+            return Ok(());
+        }
+        reader.seek_relative(i64::from(payload))?;
+    }
 }
 
 pub(crate) fn verify(
@@ -1078,6 +1279,7 @@ mod tests {
                 profile,
                 bits: Some(bits),
                 metadata,
+                ..Default::default()
             };
             let metadata =
                 Metadata::from_file(&mut File::open(&source).unwrap(), &options.metadata).unwrap();

@@ -2318,3 +2318,652 @@ fn external_full_frame_import_uses_oriented_alpha_and_independent_opacity() {
     assert_eq!(actual.get_pixel(0, 6).0, [90, 90, 90]);
     assert!((110..155).contains(&actual.get_pixel(15, 6).0[0]));
 }
+
+#[test]
+fn batch_selection_is_frozen_and_reports_partial_recipes_and_revision_conflicts() {
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path();
+    let project = root.join("batch.orp");
+    ok(&project, &["project", "create"]);
+    let mut imported = Vec::new();
+    for file in ["a.png", "b.png", "c.png"] {
+        let source = root.join(file);
+        image::RgbImage::from_pixel(32, 20, image::Rgb([50, 65, 70]))
+            .save(&source)
+            .unwrap();
+        imported.push(ok(&project, &["import", as_path(&source)])[0].clone());
+    }
+    let a = as_str(&imported[0]["short_id"]);
+    let b = as_str(&imported[1]["short_id"]);
+    let c = as_str(&imported[2]["short_id"]);
+    let metadata = root.join("metadata.json");
+    fs::write(
+        &metadata,
+        r#"{"groups":["portraits"],"tags":["studio"],"review":"accepted"}"#,
+    )
+    .unwrap();
+    for photo in [a, b] {
+        ok(&project, &["photos", "catalog", photo, as_path(&metadata)]);
+        ok(
+            &project,
+            &["photos", "tag", photo, "--rating", "4", "--flag", "pick"],
+        );
+    }
+    let selector = serde_json::json!({"include":{"groups":["portraits"],"min_rating":4,"tags":["studio"],
+        "formats":["png"],"review":["accepted"],"flags":["pick"]},"exclude":{"flags":["reject"]},
+        "sort":"name","descending":true});
+    let select_file = root.join("select.json");
+    fs::write(&select_file, serde_json::to_vec(&selector).unwrap()).unwrap();
+    let selection = ok(
+        &project,
+        &["photos", "select", as_path(&select_file), "--limit", "1"],
+    );
+    assert_eq!(selection["total"], 2);
+    assert_eq!(selection["items"][0]["photo"]["short_id"], b);
+    assert_eq!(selection["items"][0]["catalog"]["review"], "accepted");
+
+    let preset_id = uuid::Uuid::new_v4().to_string();
+    let slot = uuid::Uuid::new_v4().to_string();
+    let region_slot = uuid::Uuid::new_v4().to_string();
+    let preset = root.join("recipe.json");
+    fs::write(&preset, serde_json::to_vec(&serde_json::json!({
+        "version":1,"id":preset_id,"edition":1,"name":"Test portrait",
+        "items":[
+            {"slot_id":slot,"adjustment":{"type":"exposure","ev":0.25},"strength":1.0,"enabled":true},
+            {"slot_id":region_slot,"adjustment":{"type":"exposure","ev":0.1},"strength":1.0,"enabled":true,
+                "semantic":{"target":{"role":"client","region":"facial_skin"}}}
+        ]
+    })).unwrap()).unwrap();
+    ok(&project, &["presets", "import", as_path(&preset)]);
+    let input = root.join("batch.json");
+    fs::write(
+        &input,
+        serde_json::to_vec(&serde_json::json!({
+            "selection":selector,"recipe":{"preset":preset_id}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let dry = ok(&project, &["batch", "plan", as_path(&input), "--dry-run"]);
+    assert_eq!(dry["photos"][0]["operations"][0]["action"], "create");
+    assert_eq!(dry["photos"][0]["operations"][1]["action"], "blocked");
+    assert_eq!(
+        dry["photos"][0]["operations"][1]["regions"][0]["role"],
+        "client"
+    );
+    assert_eq!(ok(&project, &["batch", "list"])["total"], 0);
+    assert_eq!(
+        ok(&project, &["photos", "show", b])["current_revision"],
+        imported[1]["current_revision"]
+    );
+
+    let prepared = ok(
+        &project,
+        &["batch", "plan", as_path(&input), "--request-id", "plan"],
+    );
+    assert_eq!(
+        prepared,
+        ok(
+            &project,
+            &["batch", "plan", as_path(&input), "--request-id", "plan"]
+        )
+    );
+    let batch = as_str(&prepared["id"]);
+    ok(&project, &["photos", "tag", b, "--flag", "reject"]);
+    ok(&project, &["photos", "catalog", c, as_path(&metadata)]);
+    let manual = ok(&project, &["op", "exposure", a, "--ev", "0.5"]);
+    let result = ok(&project, &["batch", "run", batch]);
+    assert_eq!(result["status"], "partially_completed");
+    let first = &result["photos"][0];
+    assert_eq!(first["short_id"], b);
+    assert_eq!(first["status"], "partially_completed");
+    assert_eq!(first["issues"][0]["slot_id"], region_slot);
+    assert_eq!(first["applied_operations"].as_array().unwrap().len(), 1);
+    assert_eq!(result["photos"][1]["error"]["code"], "revision_conflict");
+    assert_eq!(
+        ok(&project, &["photos", "show", a])["current_revision"],
+        manual["id"]
+    );
+    assert_eq!(
+        ok(&project, &["photos", "show", c])["current_revision"],
+        imported[2]["current_revision"]
+    );
+    let resumed = ok(
+        &project,
+        &[
+            "batch",
+            "resume",
+            batch,
+            "--photo",
+            as_str(&imported[1]["id"]),
+        ],
+    );
+    assert_eq!(
+        resumed["photos"][0]["result_revision"],
+        first["result_revision"]
+    );
+    assert_eq!(
+        resumed["photos"][0]["applied_operations"],
+        first["applied_operations"]
+    );
+    assert_eq!(
+        ok(
+            &project,
+            &["batch", "photos", batch, "--offset", "1", "--limit", "1"]
+        )["items"][0]["short_id"],
+        a
+    );
+    let manual = ok(&project, &["op", "exposure", b, "--ev", "0.4"]);
+    let manual_operation = manual["graph"]["operations"][1]["id"].clone();
+    let removed = ok(
+        &project,
+        &[
+            "presets",
+            "remove",
+            &preset_id,
+            b,
+            "--expect-revision",
+            as_str(&manual["id"]),
+        ],
+    );
+    assert_eq!(removed["graph"]["operations"].as_array().unwrap().len(), 1);
+    assert_eq!(removed["graph"]["operations"][0]["id"], manual_operation);
+}
+
+#[test]
+fn separate_master_and_svg_delivery_verify_and_restore_with_historical_pixels() {
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path();
+    let project = root.join("delivery.orp");
+    ok(&project, &["project", "create"]);
+    let source = root.join("photo.png");
+    image::RgbImage::from_pixel(60, 40, image::Rgb([30, 40, 50]))
+        .save(&source)
+        .unwrap();
+    let original = fs::read(&source).unwrap();
+    let photo = &ok(&project, &["import", "--reference", as_path(&source)])[0];
+    let short = as_str(&photo["short_id"]);
+    let baseline = as_str(&photo["current_revision"]);
+    let saved = ok(&project, &["op", "exposure", short, "--ev", "0.45"]);
+    let accepted = as_str(&saved["id"]);
+    let svg = root.join("identity.svg");
+    fs::write(&svg, "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 8'><rect x='1' y='1' width='10' height='6' fill='#ffffff'/></svg>").unwrap();
+    let digest = ok(&project, &["watermarks", "import", as_path(&svg)]);
+    let master_id = uuid::Uuid::new_v4().to_string();
+    let social_id = uuid::Uuid::new_v4().to_string();
+    let master = serde_json::json!({"version":1,"id":master_id,"name":"Archive",
+        "format":"tiff","options":{"bits":16,"profile":{"type":"adobe_rgb"},"tiff_compression":"deflate"}});
+    let social = serde_json::json!({"version":1,"id":social_id,"name":"Publishing",
+    "format":"png","options":{"bits":8,"profile":{"type":"display_p3"},"png_compression":"best",
+    "resize":{"width":40,"height":40,"mode":"pad"},
+    "watermarks":[
+        {"asset":digest,"position":{"type":"anchor","anchor":"top_left","margin_x":2,"margin_y":1},
+            "size":{"type":"pixels","width":12},"opacity":0.45,"tint":[255,255,255]},
+        {"asset":digest,"position":{"type":"relative","x":0.9,"y":0.9},
+            "size":{"type":"pixels","width":9},"opacity":0.85,"rotation_degrees":12.0,"tint":[255,0,0]}
+    ]}});
+    for (name, preset) in [("master", master), ("publishing", social)] {
+        let file = root.join(format!("{name}.json"));
+        fs::write(&file, serde_json::to_vec(&preset).unwrap()).unwrap();
+        ok(&project, &["export-presets", "import", as_path(&file)]);
+    }
+    let batch_file = root.join("batch.json");
+    fs::write(
+        &batch_file,
+        serde_json::to_vec(&serde_json::json!({
+            "selection":{"include":{"ids":[short]}},
+            "deliveries":[{"preset":master_id,"directory":root,"name":"{stem}-master"},
+                          {"preset":social_id,"directory":root,"name":"{stem}-social"}]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let plan = ok(&project, &["batch", "plan", as_path(&batch_file)]);
+    let batch = as_str(&plan["id"]);
+    let result = ok(&project, &["batch", "run", batch]);
+    assert_eq!(result["status"], "completed", "{result:#}");
+    let master_job = as_str(&result["photos"][0]["export_jobs"][0]);
+    let social_job = as_str(&result["photos"][0]["export_jobs"][1]);
+    let master_artifact = ok(&project, &["jobs", "verify", master_job]);
+    let social_artifact = ok(&project, &["jobs", "verify", social_job]);
+    assert_eq!(master_artifact["width"], 60);
+    assert_eq!(master_artifact["height"], 40);
+    assert_eq!(master_artifact["bits_per_sample"], 16);
+    assert_eq!(social_artifact["width"], 40);
+    assert_eq!(social_artifact["height"], 40);
+    assert_eq!(social_artifact["bits_per_sample"], 8);
+    assert_ne!(social_artifact["icc_blake3"], master_artifact["icc_blake3"]);
+    let clean_path = root.join("photo-master.tiff");
+    let social_path = root.join("photo-social.png");
+    let clean = image::open(&clean_path).unwrap().to_rgba16();
+    assert!(clean.pixels().all(|pixel| pixel == clean.get_pixel(0, 0)));
+    let marked = image::open(&social_path).unwrap().to_rgba8();
+    assert_eq!(marked.get_pixel(19, 1).0[3], 0);
+    assert!(marked.get_pixel(6, 3).0[0] > 220);
+    let red = marked.get_pixel(32, 33).0;
+    assert!(red[0] > red[1] * 2 && red[3] > 180, "{red:?}");
+
+    let initial_output = root.join("historical.tiff");
+    let earlier = ok(
+        &project,
+        &[
+            "export",
+            short,
+            "--revision",
+            baseline,
+            "-o",
+            as_path(&initial_output),
+            "--preset",
+            &master_id,
+        ],
+    );
+    let package = root.join("package");
+    ok(&project, &["project", "package", as_path(&package)]);
+    assert_eq!(
+        ok(
+            &project,
+            &["project", "validate-package", as_path(&package)]
+        )["project_id"],
+        ok(&project, &["project", "info"])["id"]
+    );
+    assert_eq!(fs::read(&source).unwrap(), original);
+    fs::remove_file(&source).unwrap();
+    let restored = root.join("restored.orp");
+    ok(&restored, &["project", "restore", as_path(&package)]);
+    assert_eq!(
+        ok(&restored, &["photos", "show", short])["current_revision"],
+        accepted
+    );
+    assert_eq!(
+        ok(&restored, &["project", "validate"])["checked_revisions"],
+        2
+    );
+    for (name, revision, preset, checksum) in [
+        (
+            "again.tiff",
+            baseline,
+            &master_id,
+            &earlier["artifact"]["blake3"],
+        ),
+        (
+            "published.png",
+            accepted,
+            &social_id,
+            &social_artifact["blake3"],
+        ),
+    ] {
+        let path = root.join(name);
+        let job = ok(
+            &restored,
+            &[
+                "export",
+                short,
+                "--revision",
+                revision,
+                "-o",
+                as_path(&path),
+                "--preset",
+                preset,
+            ],
+        );
+        assert_eq!(job["artifact"]["blake3"], *checksum);
+    }
+    fs::write(&social_path, b"unrelated file").unwrap();
+    assert_eq!(
+        invoke(&project, &["jobs", "verify", social_job], 6)["error"]["code"],
+        "source_modified"
+    );
+
+    #[cfg(unix)]
+    {
+        let link = package.join("originals").join(as_str(&photo["asset_hash"]));
+        let asset = root.join("outside-original.png");
+        fs::rename(&link, &asset).unwrap();
+        std::os::unix::fs::symlink(&asset, &link).unwrap();
+        let unsafe_restore = root.join("symlink.orp");
+        assert_eq!(
+            invoke(
+                &unsafe_restore,
+                &["project", "restore", as_path(&package)],
+                6
+            )["error"]["code"],
+            "invalid_project"
+        );
+        assert!(!unsafe_restore.exists());
+        fs::remove_file(&link).unwrap();
+        fs::rename(asset, link).unwrap();
+    }
+
+    let manifest_path = package.join("openretouch-package.json");
+    let mut manifest: Value = serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+    manifest["files"][0]["path"] = "../outside".into();
+    fs::write(manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    let target = root.join("traversal.orp");
+    assert_eq!(
+        invoke(&target, &["project", "restore", as_path(&package)], 6)["error"]["code"],
+        "invalid_project"
+    );
+    assert!(!target.exists());
+}
+
+#[test]
+fn per_photo_delivery_override_uses_png_alpha_and_explicit_jpeg_sampling() {
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path();
+    let project = root.join("override.orp");
+    ok(&project, &["project", "create"]);
+    let source = root.join("original.png");
+    image::RgbImage::from_pixel(48, 48, image::Rgb([20, 40, 80]))
+        .save(&source)
+        .unwrap();
+    let photo = &ok(&project, &["import", as_path(&source)])[0];
+    let photo = as_str(&photo["short_id"]);
+    let mark = root.join("mark.png");
+    image::RgbaImage::from_fn(12, 12, |x, y| {
+        if (3..9).contains(&x) && (3..9).contains(&y) {
+            image::Rgba([235, 120, 55, 150])
+        } else {
+            image::Rgba([255, 0, 0, 0])
+        }
+    })
+    .save(&mark)
+    .unwrap();
+    let digest = ok(&project, &["watermarks", "import", as_path(&mark)]);
+    let saved_file = root.join("preset.json");
+    let id = uuid::Uuid::new_v4().to_string();
+    fs::write(&saved_file, serde_json::to_vec(&serde_json::json!({
+        "version":1, "id":id, "name":"Delivery", "format":"jpeg", "options":{"jpeg_subsampling":"4:4:4"}
+    })).unwrap()).unwrap();
+    ok(
+        &project,
+        &["export-presets", "import", as_path(&saved_file)],
+    );
+    let plan_file = root.join("batch.json");
+    fs::write(
+        &plan_file,
+        serde_json::to_vec(&serde_json::json!({
+            "deliveries":[{"preset":id,"name":"custom","directory":root,
+                "overrides":[{"photo":photo,"quality":99,"options":{"jpeg_subsampling":"4:2:0",
+                    "watermarks":[{"asset":digest,"size":{"type":"pixels","width":12},
+                                   "position":{"type":"pixels","x":5,"y":5}}]}}]}]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let plan = ok(&project, &["batch", "plan", as_path(&plan_file)]);
+    let output = &plan["photos"][0]["outputs"][0];
+    assert_eq!(output["required_watermarks"][0], digest);
+    assert_eq!(output["overrides"]["options"]["jpeg_subsampling"], "4:2:0");
+    let result = ok(&project, &["batch", "run", as_str(&plan["id"])]);
+    assert_eq!(result["status"], "completed", "{result:#}");
+    let capped = root.join("capped.jpg");
+    let failure = decode(
+        command(&project)
+            .env("OPENRETOUCH_STAGE_MIB", "0")
+            .args(["export", photo, "-o", as_path(&capped)])
+            .output()
+            .unwrap(),
+        1,
+    );
+    assert!(as_str(&failure["error"]["message"]).contains("staged output exceeds"));
+    assert!(!capped.exists());
+    assert!(fs::read_dir(root).unwrap().all(|entry| {
+        !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .ends_with(".part")
+    }));
+    let output = root.join("custom.jpg");
+    let marked = image::open(output).unwrap().to_rgb8();
+    let outside = marked.get_pixel(40, 40).0;
+    let center = marked.get_pixel(11, 11).0;
+    assert!(center[0] > outside[0] + 70 && center[2] < 100);
+    assert_eq!(marked.get_pixel(30, 30).0, outside);
+}
+
+#[test]
+fn current_only_package_keeps_active_patch_inputs_and_prunes_abandoned_artifacts() {
+    use serde_json::json;
+
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path();
+    let project = root.join("source.orp");
+    let input = root.join("source.png");
+    let replacement = root.join("replacement.png");
+    let definition = root.join("definition.json");
+    ImageBuffer::from_fn(48, 32, |x, y| Rgba([70 + x as u8, 80 + y as u8, 90, 255]))
+        .save(&input)
+        .unwrap();
+    ImageBuffer::from_pixel(16, 12, Rgba([180_u8, 130, 90, 255]))
+        .save(&replacement)
+        .unwrap();
+    let write = |value: Value| fs::write(&definition, serde_json::to_vec(&value).unwrap()).unwrap();
+    ok(&project, &["project", "create"]);
+    let imported = ok(&project, &["import", "--reference", as_path(&input)]);
+    let photo = as_str(&imported[0]["short_id"]);
+    let original = as_str(&imported[0]["initial_revision"]);
+    let base = ok(&project, &["op", "exposure", photo, "--ev", "0.25"]);
+    let base = as_str(&base["id"]);
+    let abandoned = ok(&project, &["op", "exposure", photo, "--ev", "-0.3"]);
+    let abandoned = as_str(&abandoned["id"]);
+    write(json!({"photo":photo,"crop":{"x":2,"y":2,"width":10,"height":9}}));
+    let orphan = ok(&project, &["external", "prepare", as_path(&definition)]);
+    let orphan_path = as_str(&orphan["manifest"]["image"]["path"]);
+    ok(&project, &["history", "undo", photo]);
+    write(json!({"definition":{"type":"rectangle","rect":{"x":8,"y":8,"width":16,"height":12}}}));
+    let target = ok(&project, &["masks", "resolve", photo, as_path(&definition)]);
+    write(
+        json!({"photo":photo,"crop":{"x":8,"y":8,"width":16,"height":12},
+        "masks":{"target":target["mask"]["id"]}}),
+    );
+    let prepared = ok(&project, &["external", "prepare", as_path(&definition)]);
+    assert_eq!(prepared["manifest"]["source_revision"], base);
+    write(json!({"preparation":prepared["id"],"path":replacement}));
+    let candidate = ok(&project, &["external", "import", as_path(&definition)]);
+    write(
+        json!({"preparation":prepared["id"],"candidate":candidate["id"],"expected_revision":base}),
+    );
+    let revision = ok(&project, &["external", "apply", as_path(&definition)]);
+    let active = as_str(&revision["id"]);
+    let before = root.join("original-export.png");
+    ok(&project, &["export", photo, "-o", as_path(&before)]);
+
+    let full = root.join("full");
+    let compact = root.join("compact");
+    let full_manifest = ok(&project, &["project", "package", as_path(&full)]);
+    let manifest = ok(
+        &project,
+        &[
+            "project",
+            "package",
+            as_path(&compact),
+            "--current-revision-only",
+        ],
+    );
+    assert_eq!(manifest["scope"], "current_revision_only");
+    assert_eq!(manifest["support_revisions"], 1);
+    assert!(full.join(orphan_path).is_file());
+    assert!(!compact.join(orphan_path).exists());
+    assert!(
+        manifest["files"].as_array().unwrap().len()
+            < full_manifest["files"].as_array().unwrap().len()
+    );
+    assert_eq!(ok(&project, &["history", "list", photo])["total"], 4);
+
+    fs::remove_file(input).unwrap();
+    fs::remove_file(replacement).unwrap();
+    ok(
+        &project,
+        &["project", "validate-package", as_path(&compact)],
+    );
+    let restored = root.join("restore.orp");
+    ok(&restored, &["project", "restore", as_path(&compact)]);
+    let history = ok(&restored, &["history", "list", photo]);
+    assert_eq!(history["total"], 2);
+    assert_eq!(history["items"][0]["id"], active);
+    assert_eq!(history["items"][0]["parent_id"], original);
+    assert_eq!(history["items"][1]["id"], original);
+    for revision in [base, abandoned] {
+        assert_eq!(
+            invoke(
+                &restored,
+                &["history", "show", photo, "--revision", revision],
+                3
+            )["error"]["code"],
+            "not_found"
+        );
+    }
+    let after = root.join("restored-export.png");
+    ok(
+        &restored,
+        &["export", photo, "--revision", active, "-o", as_path(&after)],
+    );
+    assert_eq!(fs::read(before).unwrap(), fs::read(after).unwrap());
+    assert_eq!(ok(&restored, &["history", "undo", photo])["id"], original);
+    assert_eq!(ok(&restored, &["history", "redo", photo])["id"], active);
+}
+
+#[test]
+fn collection_operation_types_filter_current_revisions_and_freeze_batch_selection() {
+    use serde_json::json;
+
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path();
+    let project = root.join("operation-types.orp");
+    let input = root.join("input.png");
+    image::RgbImage::new(32, 24).save(&input).unwrap();
+    ok(&project, &["project", "create"]);
+    let first = ok(&project, &["import", as_path(&input)]);
+    let second = ok(&project, &["import", as_path(&input)]);
+    let photo_a = as_str(&first[0]["short_id"]);
+    let photo_b = as_str(&second[0]["short_id"]);
+    ok(&project, &["op", "exposure", photo_a, "--ev", "0.5"]);
+    ok(&project, &["op", "exposure", photo_b, "--ev", "0.25"]);
+    ok(&project, &["history", "undo", photo_b]);
+
+    let selection = root.join("selection.json");
+    for (key, expected) in [("include", photo_a), ("exclude", photo_b)] {
+        fs::write(
+            &selection,
+            serde_json::to_vec(&json!({(key):{"operation_types":["exposure"]}})).unwrap(),
+        )
+        .unwrap();
+        let selected = ok(&project, &["photos", "select", as_path(&selection)]);
+        assert_eq!(selected["total"], 1);
+        assert_eq!(selected["items"][0]["photo"]["short_id"], expected);
+    }
+
+    let preset = ok(&project, &["presets", "create", "Exposure", photo_a]);
+    let request = root.join("batch.json");
+    fs::write(
+        &request,
+        serde_json::to_vec(&json!({
+            "selection":{"include":{"operation_types":["exposure"]}},
+            "recipe":{"preset":preset["id"]},
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let planned = ok(&project, &["batch", "plan", as_path(&request)]);
+    assert_eq!(planned["photos"].as_array().unwrap().len(), 1);
+    assert_eq!(planned["photos"][0]["short_id"], photo_a);
+}
+
+#[test]
+fn batch_recipe_preserves_a_renderable_revision_when_an_update_would_stale_a_clone() {
+    use serde_json::json;
+
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path();
+    let project = root.join("retouch.orp");
+    let input = root.join("input.png");
+    ImageBuffer::from_fn(48, 32, |x, y| Rgba([60 + x as u8, 70 + y as u8, 90, 255]))
+        .save(&input)
+        .unwrap();
+    ok(&project, &["project", "create"]);
+    let first = ok(&project, &["import", as_path(&input)]);
+    let second = ok(&project, &["import", as_path(&input)]);
+    let photo_a = as_str(&first[0]["short_id"]);
+    let photo_b = as_str(&second[0]["short_id"]);
+    let preset_file = root.join("preset.json");
+    let preset_id = uuid::Uuid::new_v4().to_string();
+    let slot = uuid::Uuid::new_v4().to_string();
+    let mut preset = json!({
+        "version":1,"id":preset_id,"edition":1,"name":"Exposure",
+        "items":[{"slot_id":slot,"adjustment":{"type":"exposure","ev":0.2},"strength":1.0,"enabled":true}]
+    });
+    fs::write(&preset_file, serde_json::to_vec(&preset).unwrap()).unwrap();
+    ok(&project, &["presets", "import", as_path(&preset_file)]);
+    ok(
+        &project,
+        &[
+            "presets",
+            "apply",
+            &preset_id,
+            &format!("{photo_a},{photo_b}"),
+        ],
+    );
+    let clone = root.join("clone.json");
+    fs::write(&clone, serde_json::to_vec(&json!({
+        "type":"retouch",
+        "parameters":{"tool":"clone","source":{"type":"input"},"strokes":[{
+            "stroke":{"id":uuid::Uuid::new_v4(),"path":[{"x":12.5,"y":12.5}],"brush":{"radius":3.0,"hardness":1.0}},
+            "donor":{"type":"point","point":{"x":28.5,"y":12.5}}
+        }]}
+    })).unwrap()).unwrap();
+    let original = ok(
+        &project,
+        &["op", "add", photo_a, "--parameters", as_path(&clone)],
+    );
+    let original_path = root.join("original.png");
+    let rendered = ok(
+        &project,
+        &["export", photo_a, "-o", as_path(&original_path)],
+    );
+    preset["edition"] = 2.into();
+    preset["items"][0]["adjustment"]["ev"] = 0.5.into();
+    fs::write(&preset_file, serde_json::to_vec(&preset).unwrap()).unwrap();
+    ok(
+        &project,
+        &[
+            "presets",
+            "import",
+            as_path(&preset_file),
+            "--expect-edition",
+            "1",
+        ],
+    );
+    let request = root.join("batch.json");
+    fs::write(
+        &request,
+        serde_json::to_vec(&json!({"recipe":{"preset":preset_id}})).unwrap(),
+    )
+    .unwrap();
+    let planned = ok(&project, &["batch", "plan", as_path(&request)]);
+    let batch = as_str(&planned["id"]);
+    let result = ok(&project, &["batch", "run", batch]);
+    assert_eq!(result["status"], "partially_completed");
+    let photos = result["photos"].as_array().unwrap();
+    assert_eq!(photos[0]["short_id"], photo_a);
+    assert_eq!(photos[0]["status"], "needs_review");
+    assert_eq!(photos[0]["error"]["code"], "stale_retouch");
+    assert!(photos[0]["result_revision"].is_null());
+    assert_eq!(photos[1]["short_id"], photo_b);
+    assert_eq!(photos[1]["status"], "completed");
+    assert_eq!(
+        ok(&project, &["photos", "show", photo_a])["current_revision"],
+        original["id"]
+    );
+    assert_eq!(
+        ok(&project, &["op", "list", photo_b])["graph"]["operations"][0]["adjustment"]["ev"],
+        0.5
+    );
+    let preserved = root.join("preserved.png");
+    let rerendered = ok(&project, &["export", photo_a, "-o", as_path(&preserved)]);
+    assert_eq!(
+        rendered["artifact"]["blake3"],
+        rerendered["artifact"]["blake3"]
+    );
+}

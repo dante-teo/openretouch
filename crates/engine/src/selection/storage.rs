@@ -376,13 +376,28 @@ impl Project {
         command: ResolveSelection,
         request: Option<&str>,
     ) -> Result<MaskInspection> {
+        self.resolve_mask_with_dependency(photo_id, command, request, false)
+    }
+
+    pub(crate) fn resolve_mask_with_dependency(
+        &mut self,
+        photo_id: &str,
+        command: ResolveSelection,
+        request: Option<&str>,
+        allow_dependency: bool,
+    ) -> Result<MaskInspection> {
         let key = signature("masks resolve", &(photo_id, &command))?;
         if let Some(existing) = receipt(&self.db, request, &key)? {
             return Ok(existing);
         }
         let photo = self.photo(photo_id)?;
         check_expected(&photo, command.expect_revision)?;
-        let revision = self.revision(photo_id, &command.revision)?;
+        let revision = match command.revision {
+            Selection::Revision(id) if allow_dependency => {
+                crate::project::revision_in(&self.db, photo.id, id)?
+            }
+            _ => self.revision(photo_id, &command.revision)?,
+        };
         let stages = stages(&photo, &revision.graph)?;
         let read_pixels = needs_raster(&command.definition);
         let index = command.stage.unwrap_or(0);
