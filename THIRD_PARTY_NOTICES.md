@@ -14,4 +14,6 @@ OpenRetouch's own code is MIT licensed. The dependency versions used by the Rust
 | BLAKE3 | [CC0-1.0, Apache-2.0 or Apache-2.0 with LLVM exception](https://github.com/BLAKE3-team/BLAKE3) |
 | clap, serde, schemars, rayon, rusqlite and tempfile | MIT or Apache-2.0. The distribution crate sources include the license and copyright text. |
 
+This software is based in part on the work of the Independent JPEG Group.
+
 RawTherapee, Lensfun, libheif, vision executables, external tools and model weights have separate distribution terms. The CLI builds without bundling those installations. OpenRetouch records the model source and license in the vision manifest.
