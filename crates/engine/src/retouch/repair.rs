@@ -265,19 +265,20 @@ fn automatic(
     Ok(candidates)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn apply(
     input: &Raster,
     donor: &Raster,
     patch: &mut Patch,
     coverage: &Coverage,
     strokes: &[RepairStroke],
+    mut repaired: Vec<Area>,
     strength: f32,
     heal: bool,
 ) -> Result<Vec<DonorCandidate>> {
     let size = (input.width, input.height);
     let mut options = Vec::new();
     let mut used = Vec::new();
-    let mut repaired = Vec::new();
     for entry in strokes.iter().filter(|s| s.stroke.active()) {
         let stroke = &entry.stroke;
         let Some(area) = stroke.area(size).and_then(|a| a.intersection(patch.area)) else {

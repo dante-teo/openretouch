@@ -2,7 +2,9 @@
 mod blemish;
 mod brush;
 mod evidence;
+mod inpaint;
 mod repair;
+mod reshape;
 mod tone;
 mod warp;
 
@@ -23,6 +25,7 @@ pub use blemish::*;
 pub use brush::{Brush, BrushPoint, Stroke};
 pub use evidence::RetouchView;
 pub use repair::{Donor, DonorSource, RepairStroke};
+pub use reshape::{ArmGeometry, ArmMeasurement, BodySide, UpperArmReshape};
 pub use tone::{Frequency, SkinCorrection, SkinReference};
 pub use warp::{LiquifyMode, LiquifyStroke};
 
@@ -36,6 +39,9 @@ pub enum Retouch {
     Heal {
         source: DonorSource,
         strokes: Vec<RepairStroke>,
+    },
+    Inpaint {
+        strokes: Vec<Stroke>,
     },
     Dodge {
         ev: f32,
@@ -56,6 +62,8 @@ pub enum Retouch {
     Liquify {
         strokes: Vec<LiquifyStroke>,
         max_displacement: f32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        anatomy: Option<ArmGeometry>,
     },
 }
 
@@ -79,6 +87,14 @@ impl Retouch {
                             "automatic healing requires an input-stage donor and a verified target mask",
                         ));
                     }
+                }
+            }
+            Self::Inpaint { strokes } => {
+                validate_strokes(strokes.iter())?;
+                if strokes.iter().any(|stroke| stroke.brush.radius > 8.0) {
+                    return Err(invalid(
+                        "classical reconstruction supports brushes with a radius of 0.5–8 px",
+                    ));
                 }
             }
             Self::Dodge {
@@ -112,6 +128,7 @@ impl Retouch {
             Self::Liquify {
                 strokes,
                 max_displacement,
+                anatomy,
             } => {
                 if !(0.25..=256.0).contains(max_displacement) {
                     return Err(invalid(
@@ -121,6 +138,9 @@ impl Retouch {
                 validate_strokes(strokes.iter().map(|stroke| &stroke.stroke))?;
                 for stroke in strokes {
                     stroke.validate()?;
+                }
+                if let Some(anatomy) = anatomy {
+                    anatomy.validate()?;
                 }
             }
         }
@@ -132,7 +152,9 @@ impl Retouch {
             Self::Clone { strokes, .. } | Self::Heal { strokes, .. } => {
                 Box::new(strokes.iter().map(|stroke| &stroke.stroke))
             }
-            Self::Dodge { strokes, .. } | Self::Burn { strokes, .. } => Box::new(strokes.iter()),
+            Self::Inpaint { strokes }
+            | Self::Dodge { strokes, .. }
+            | Self::Burn { strokes, .. } => Box::new(strokes.iter()),
             Self::Liquify { strokes, .. } => Box::new(strokes.iter().map(|stroke| &stroke.stroke)),
             Self::Frequency { .. } | Self::Skin { .. } => Box::new(std::iter::empty()),
         }
@@ -141,7 +163,7 @@ impl Retouch {
     pub(crate) fn sensitive(&self) -> bool {
         matches!(
             self,
-            Self::Clone { .. } | Self::Heal { .. } | Self::Liquify { .. }
+            Self::Clone { .. } | Self::Heal { .. } | Self::Inpaint { .. } | Self::Liquify { .. }
         )
     }
 
@@ -477,6 +499,8 @@ pub struct WarpDiagnostics {
     pub max_jacobian: f32,
     pub maximum_displacement: f32,
     pub mean_displacement: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anatomy: Option<ArmMeasurement>,
 }
 
 #[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
@@ -587,11 +611,53 @@ fn support(
         }
     } else {
         match settings {
-            Retouch::Clone { .. } | Retouch::Heal { .. } | Retouch::Liquify { .. } => None,
+            Retouch::Clone { .. }
+            | Retouch::Heal { .. }
+            | Retouch::Inpaint { .. }
+            | Retouch::Liquify { .. } => None,
             _ => mask_area,
         }
     };
     Ok(area)
+}
+
+pub(crate) fn check_masks(
+    db: &rusqlite::Connection,
+    photo: &crate::Photo,
+    masks: &LocalMask,
+    stages: &[Stage],
+) -> Result<()> {
+    crate::selection::check_local(db, photo, masks, stages)?;
+    if masks.use_frozen {
+        return Ok(());
+    }
+    let input = stages.last().expect("a photo has a base stage");
+    for id in masks.ids() {
+        let record = crate::selection::mask_in(db, id)?;
+        if stages[0].transform_id != input.transform_id
+            && record.anchor.transform_id != input.transform_id
+        {
+            return Err(Error::new(
+                ErrorCode::StaleMask,
+                format!(
+                    "mask {id} predates a nonlinear edit; review it on the new canvas or explicitly use frozen coverage"
+                ),
+            ));
+        }
+        if record.semantic_dependencies.iter().any(|dependency| {
+            !stages.iter().any(|stage| {
+                stage.key == dependency.stage_key && stage.transform_id == dependency.transform_id
+            })
+        }) {
+            return Err(Error::new(
+                ErrorCode::StaleMask,
+                format!(
+                    "semantic mask {id} requires a refreshed analysis or explicitly frozen coverage"
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn check_dependencies(
@@ -609,25 +675,7 @@ pub(crate) fn check_dependencies(
     let input = stages.last().expect("a photo has a base stage");
     checked_input(op, input)?;
     if let Some(masks) = masks {
-        crate::selection::check_local(&project.db, photo, masks, stages)?;
-        if !masks.use_frozen {
-            for id in masks.ids() {
-                let record = crate::selection::mask_in(&project.db, id)?;
-                if record.semantic_dependencies.iter().any(|dependency| {
-                    !stages.iter().any(|stage| {
-                        stage.key == dependency.stage_key
-                            && stage.transform_id == dependency.transform_id
-                    })
-                }) {
-                    return Err(Error::new(
-                        ErrorCode::StaleMask,
-                        format!(
-                            "semantic mask {id} requires a refreshed analysis or explicitly frozen coverage"
-                        ),
-                    ));
-                }
-            }
-        }
+        check_masks(&project.db, photo, masks, stages)?;
     }
     if let Retouch::Skin { correction } = parameters {
         match correction.reference() {
@@ -639,7 +687,7 @@ pub(crate) fn check_dependencies(
                     use_frozen: false,
                     accept_review: false,
                 };
-                crate::selection::check_local(&project.db, photo, &reference, stages)?;
+                check_masks(&project.db, photo, &reference, stages)?;
             }
             Some(tone::SkinReference::NamedSample { id }) => {
                 project.named_sample(*id)?;
@@ -663,6 +711,18 @@ pub(crate) fn validate_refs(
     photo: &crate::Photo,
     parameters: &Retouch,
 ) -> Result<()> {
+    if let Retouch::Liquify {
+        anatomy: Some(anatomy),
+        ..
+    } = parameters
+    {
+        let (analysis, _) = crate::vision::subject_in(db, photo.id, anatomy.subject)?;
+        if analysis.id != anatomy.analysis {
+            return Err(invalid(
+                "upper-arm operation refers to a different subject analysis",
+            ));
+        }
+    }
     if let Some(DonorSource::Revision {
         photo_id,
         revision_id,
@@ -763,6 +823,43 @@ fn donor(
     }
 }
 
+fn earlier_repairs(
+    project: &Project,
+    photo: &crate::Photo,
+    op: &crate::Operation,
+    size: (u32, u32),
+) -> Result<Vec<Area>> {
+    let Some(anchor) = &op.anchor else {
+        return Ok(vec![]);
+    };
+    let Some(revision) = anchor.source_revision else {
+        return Ok(vec![]);
+    };
+    let authored = crate::project::revision_in(&project.db, photo.id, revision)?;
+    let areas = authored
+        .graph
+        .operations
+        .iter()
+        .take(anchor.stage)
+        .filter(|op| op.enabled && op.strength > 0.0)
+        .filter_map(|op| match &op.adjustment {
+            crate::Adjustment::Retouch { parameters, .. }
+                if matches!(
+                    parameters,
+                    Retouch::Clone { .. } | Retouch::Heal { .. } | Retouch::Inpaint { .. }
+                ) =>
+            {
+                Some(parameters.strokes())
+            }
+            _ => None,
+        })
+        .flatten()
+        .filter(|stroke| stroke.active())
+        .filter_map(|stroke| stroke.area(size))
+        .collect();
+    Ok(areas)
+}
+
 fn make_patch(
     project: &Project,
     photo: &crate::Photo,
@@ -805,7 +902,7 @@ fn make_patch(
             .unwrap_or(0),
         Retouch::Liquify {
             max_displacement, ..
-        } => max_displacement.ceil() as u32 + 5,
+        } => max_displacement.ceil() as u32 + warp::transition_width(*max_displacement) + 2,
         _ => 0,
     };
     let extended = area.grow(halo, size);
@@ -819,7 +916,14 @@ fn make_patch(
         + additional
             .as_ref()
             .map_or(0, |r| 16 * r.pixels.len() as u64);
-    crate::resource::check_bytes(readonly + 48 * area.len() as u64 + 8 * extended.len() as u64)?;
+    let mask_memory = if masks.is_some() {
+        4 * input.pixels.len() as u64
+    } else {
+        0
+    };
+    crate::resource::check_bytes(
+        readonly + mask_memory + 48 * area.len() as u64 + 8 * extended.len() as u64,
+    )?;
     let coverage = weights(project, masks.as_ref(), extended, size)?;
     let mut patch = Patch::new(input, area);
     let strength = op.strength as f32;
@@ -827,15 +931,27 @@ fn make_patch(
     let mut warp = None;
     match parameters {
         Retouch::Clone { strokes, .. } | Retouch::Heal { strokes, .. } => {
+            let earlier = if strokes
+                .iter()
+                .any(|s| s.stroke.active() && matches!(s.donor, Donor::Auto { .. }))
+            {
+                earlier_repairs(project, photo, op, size)?
+            } else {
+                vec![]
+            };
             donors = repair::apply(
                 input,
                 source,
                 &mut patch,
                 &coverage,
                 strokes,
+                earlier,
                 strength,
                 matches!(parameters, Retouch::Heal { .. }),
             )?
+        }
+        Retouch::Inpaint { strokes } => {
+            inpaint::apply(input, &mut patch, &coverage, strokes, strength)?
         }
         Retouch::Dodge {
             ev,
@@ -871,6 +987,7 @@ fn make_patch(
         Retouch::Liquify {
             strokes,
             max_displacement,
+            anatomy,
         } => {
             warp = Some(warp::apply(
                 input,
@@ -879,6 +996,7 @@ fn make_patch(
                 strokes,
                 strength,
                 *max_displacement,
+                anatomy.as_ref(),
             )?)
         }
     }

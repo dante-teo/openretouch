@@ -12,8 +12,8 @@ use uuid::Uuid;
 
 use crate::{
     Adjustment, Error, ErrorCode, Graph, LocalMask, Operation, Photo, Photographic, Project,
-    Protection, ProtectionMode, Region, ResolveSelection, Result, Revision, Selection,
-    SelectionDefinition,
+    Protection, ProtectionMode, Region, ResolveSelection, Result, Retouch, Revision, Selection,
+    SelectionDefinition, SkinCorrection, SkinReference, SpatialAnchor,
     model::stages,
     project::{
         check_expected, commit_revision, photo_in, receipt, revision_in, signature, sync_dir,
@@ -31,6 +31,7 @@ pub enum PresetCategory {
     Curves,
     Detail,
     Match,
+    Retouch,
 }
 
 impl PresetCategory {
@@ -51,15 +52,45 @@ impl PresetCategory {
                 Photographic::Detail { .. } => Self::Detail,
                 Photographic::Match { .. } => Self::Match,
             },
+            Adjustment::Retouch {
+                parameters,
+                masks: None,
+                ..
+            } if portable_retouch(parameters) => Self::Retouch,
             _ => {
                 return Err(Error::new(
                     ErrorCode::Unsupported,
-                    "presets support global photographic operations",
+                    "presets support photographic adjustments and portable semantic skin or frequency operations",
                 ));
             }
         };
         Ok(category)
     }
+}
+
+fn portable_retouch(value: &Retouch) -> bool {
+    match value {
+        Retouch::Skin {
+            correction: SkinCorrection::ChromaMatch { reference, .. },
+        } => matches!(reference, SkinReference::Oklab { .. }),
+        Retouch::Skin { .. } | Retouch::Frequency { .. } => true,
+        Retouch::Dodge { strokes, .. } | Retouch::Burn { strokes, .. } => strokes.is_empty(),
+        _ => false,
+    }
+}
+
+fn scale_retouch(value: &mut Retouch, scale: f32) {
+    let radius = match value {
+        Retouch::Frequency { settings } => &mut settings.radius,
+        Retouch::Skin {
+            correction:
+                SkinCorrection::ToneEven { radius, .. }
+                | SkinCorrection::TextureRecover { radius, .. }
+                | SkinCorrection::Smooth { radius, .. },
+        } => radius,
+        _ => return,
+    };
+    *radius = (*radius as f32 * scale).round().clamp(1.0, 64.0) as u32;
 }
 
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
@@ -226,7 +257,28 @@ impl Preset {
                     "preset slots must have distinct, non-empty UUIDs",
                 ));
             }
-            item.adjustment.validate_parameters(item.strength)?;
+            if let Adjustment::Retouch { .. } = &item.adjustment {
+                if item.semantic.is_none() {
+                    return Err(Error::new(
+                        ErrorCode::InvalidArgument,
+                        "a retouch preset item requires a semantic binding",
+                    ));
+                }
+                // A preset carries the region description. A photo mask is bound at synchronization.
+                let mut sample = item.adjustment.clone();
+                if let Adjustment::Retouch { masks, .. } = &mut sample {
+                    *masks = Some(LocalMask {
+                        target: Uuid::nil(),
+                        exclusions: vec![],
+                        protections: vec![],
+                        use_frozen: false,
+                        accept_review: false,
+                    });
+                }
+                sample.validate_parameters(item.strength)?;
+            } else {
+                item.adjustment.validate_parameters(item.strength)?;
+            }
             if let Some(semantic) = &item.semantic {
                 semantic.validate()?;
             }
@@ -494,6 +546,10 @@ fn synchronize(
     let selected = |category| sync.categories.is_empty() || sync.categories.contains(&category);
     let belongs = |binding: &PresetBinding| binding.preset_id == preset.id;
     let has_slot = |slot_id| preset.items.iter().any(|item| item.slot_id == slot_id);
+    let has_retouch = preset
+        .items
+        .iter()
+        .any(|item| matches!(item.adjustment, Adjustment::Retouch { .. }));
     let original_operations = graph.operations.clone();
     let original_tombstones = graph.preset_removals.clone();
     if sync.reset_overrides {
@@ -543,19 +599,44 @@ fn synchronize(
             category,
         );
         if let Some(masks) = masks.get(&item.slot_id) {
-            let parameters = match &item.adjustment {
-                Adjustment::Photographic { parameters, .. } => parameters.clone(),
-                Adjustment::Exposure { ev } => Photographic::Exposure { ev: *ev },
-                _ => unreachable!("validated photographic preset adjustment"),
-            };
-            operation.adjustment = Adjustment::Localized {
-                version: 1,
-                parameters,
-                masks: masks.clone(),
-            };
+            match &mut operation.adjustment {
+                Adjustment::Retouch {
+                    masks: adjustment_masks,
+                    ..
+                } => {
+                    *adjustment_masks = Some(masks.clone());
+                    operation.anchor = existing.as_ref().and_then(|op| op.anchor.clone());
+                }
+                adjustment => {
+                    let parameters = match adjustment {
+                        Adjustment::Photographic { parameters, .. } => parameters.clone(),
+                        Adjustment::Exposure { ev } => Photographic::Exposure { ev: *ev },
+                        _ => unreachable!("validated preset adjustment"),
+                    };
+                    *adjustment = Adjustment::Localized {
+                        version: 1,
+                        parameters,
+                        masks: masks.clone(),
+                    };
+                }
+            }
         }
         if let Some(existing) = existing {
             *existing = operation;
+        } else if has_retouch {
+            let index = graph
+                .operations
+                .iter()
+                .position(|op| {
+                    matches!(
+                        op.adjustment,
+                        Adjustment::LensProfile { .. }
+                            | Adjustment::Crop { .. }
+                            | Adjustment::Geometry { .. }
+                    )
+                })
+                .unwrap_or(graph.operations.len());
+            graph.operations.insert(index, operation);
         } else {
             graph.operations.push(operation);
         }
@@ -616,6 +697,7 @@ fn skip_error(e: &Error) -> bool {
             | ErrorCode::MaskNeedsReview
             | ErrorCode::StaleMask
             | ErrorCode::Unsupported
+            | ErrorCode::RetouchNeedsReview
     )
 }
 
@@ -835,7 +917,7 @@ impl Project {
                 synchronize(&preset, &mut revision.graph, &requested.sync, &target.masks)?;
                 let mut issues = target.issues;
                 for index in 0..revision.graph.operations.len() {
-                    let op = &revision.graph.operations[index];
+                    let op = revision.graph.operations[index].clone();
                     let Some(binding) = &op.preset else {
                         continue;
                     };
@@ -846,16 +928,80 @@ impl Project {
                     {
                         continue;
                     }
-                    let Adjustment::Localized { masks, .. } = &op.adjustment else {
-                        continue;
-                    };
                     let prefix = stages(&photo, &revision.graph)?;
-                    if let Err(e) = check_local(tx, &photo, masks, &prefix[..=index]) {
+                    let slot_id = binding.slot_id;
+                    let prepared = match &op.adjustment {
+                        Adjustment::Localized { masks, .. } => {
+                            check_local(tx, &photo, masks, &prefix[..=index])
+                        }
+                        Adjustment::Retouch {
+                            masks: Some(masks),
+                            parameters,
+                            ..
+                        } => crate::retouch::check_masks(tx, &photo, masks, &prefix[..=index])
+                            .and_then(|()| {
+                                let stage = &prefix[index];
+                                let record = mask_in(tx, masks.target)?;
+                                let bounds = record.bounds.ok_or_else(|| {
+                                    Error::new(
+                                        ErrorCode::RetouchNeedsReview,
+                                        "retouch preset region is empty",
+                                    )
+                                })?;
+                                if !crate::retouch::native(stage.geometry) {
+                                    return Err(Error::new(
+                                        ErrorCode::RetouchNeedsReview,
+                                        "move this preset retouch slot before geometry",
+                                    ));
+                                }
+                                let mut settings = parameters.clone();
+                                scale_retouch(
+                                    &mut settings,
+                                    (bounds.width.min(bounds.height) as f32 / 1000.0)
+                                        .clamp(0.25, 4.0),
+                                );
+                                let prior = old_ops.iter().find(|old| old.id == op.id);
+                                let anchor = prior
+                                    .and_then(|old| match &old.adjustment {
+                                        Adjustment::Retouch {
+                                            parameters: old_settings,
+                                            masks: old_masks,
+                                            ..
+                                        } if *old_settings == settings
+                                            && old_masks.as_ref() == Some(masks) =>
+                                        {
+                                            old.anchor.clone().filter(|anchor| {
+                                                anchor.transform_id == stage.transform_id
+                                            })
+                                        }
+                                        _ => None,
+                                    })
+                                    .unwrap_or_else(|| SpatialAnchor {
+                                        stage: index,
+                                        source_revision: Some(revision.id),
+                                        input_stage_key: Some(stage.key.clone()),
+                                        transform_id: stage.transform_id.clone(),
+                                        source_window: stage.geometry.window,
+                                        stage_unit_to_source: None,
+                                        lens: None,
+                                    });
+                                let operation = &mut revision.graph.operations[index];
+                                operation.anchor = Some(anchor);
+                                if let Adjustment::Retouch { parameters, .. } =
+                                    &mut operation.adjustment
+                                {
+                                    *parameters = settings;
+                                }
+                                Ok(())
+                            }),
+                        _ => continue,
+                    };
+                    if let Err(e) = prepared {
                         if requested.missing != MissingRegionPolicy::Skip || !skip_error(&e) {
                             return Err(e);
                         }
                         issues.push(SemanticSyncIssue {
-                            slot_id: binding.slot_id,
+                            slot_id,
                             code: e.code,
                             region_state: e.region_state,
                             message: e.message,

@@ -182,6 +182,20 @@ impl Project {
                     max_edge: *max_edge,
                 }
             }
+            RenderInput::BlemishEvidence { set, roi } => {
+                let snapshot = self.blemishes(*set)?;
+                RenderKind::BlemishEvidence {
+                    set: *set,
+                    version: snapshot.version,
+                    target: RenderTarget {
+                        photo_id: snapshot.photo_id,
+                        revision_id: snapshot.revision_id,
+                        bypass_operation: None,
+                    },
+                    spots: snapshot.candidates,
+                    roi: roi.or(snapshot.parameters.roi),
+                }
+            }
             RenderInput::RetouchEvidence {
                 photo,
                 selection,
@@ -330,6 +344,57 @@ impl Project {
             format: request.format,
             quality: request.quality,
             options: request.options.clone(),
+        })
+    }
+
+    fn retouch_evidence_metadata(
+        &self,
+        kind: &RenderKind,
+    ) -> Result<Option<crate::RetouchEvidence>> {
+        Ok(match kind {
+            RenderKind::RetouchEvidence {
+                target,
+                operation,
+                view,
+                ..
+            } => {
+                let revision = revision_in(&self.db, target.photo_id, target.revision_id)?;
+                let version = revision
+                    .graph
+                    .operations
+                    .iter()
+                    .find_map(|op| {
+                        let Adjustment::Retouch { version, .. } = op.adjustment else {
+                            return None;
+                        };
+                        (op.id == *operation).then_some(version)
+                    })
+                    .ok_or_else(|| {
+                        error(
+                            ErrorCode::InvalidGraph,
+                            "retouch evidence is missing its operation",
+                        )
+                    })?;
+                Some(crate::RetouchEvidence::Operation {
+                    photo_id: target.photo_id,
+                    revision_id: target.revision_id,
+                    operation_id: *operation,
+                    version,
+                    view: *view,
+                })
+            }
+            RenderKind::BlemishEvidence {
+                target,
+                set,
+                version,
+                ..
+            } => Some(crate::RetouchEvidence::Blemishes {
+                photo_id: target.photo_id,
+                revision_id: target.revision_id,
+                set_id: *set,
+                version: *version,
+            }),
+            _ => None,
         })
     }
 
@@ -707,6 +772,7 @@ impl Project {
                 metadata_fields,
                 mappings,
                 selection: self.selection_evidence(&job.plan.kind)?,
+                retouch: self.retouch_evidence_metadata(&job.plan.kind)?,
                 blake3,
             })
         })();

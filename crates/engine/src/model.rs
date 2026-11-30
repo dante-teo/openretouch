@@ -643,6 +643,14 @@ pub enum RenderKind {
         after: RenderTarget,
         max_edge: u32,
     },
+    BlemishEvidence {
+        set: Uuid,
+        #[serde(default = "operation_version")]
+        version: u32,
+        target: RenderTarget,
+        spots: Vec<crate::BlemishCandidate>,
+        roi: Option<PixelRegion>,
+    },
     RetouchEvidence {
         target: RenderTarget,
         operation: Uuid,
@@ -706,6 +714,24 @@ pub struct SelectionEvidence {
 }
 
 #[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum RetouchEvidence {
+    Operation {
+        photo_id: Uuid,
+        revision_id: Uuid,
+        operation_id: Uuid,
+        version: u32,
+        view: crate::RetouchView,
+    },
+    Blemishes {
+        photo_id: Uuid,
+        revision_id: Uuid,
+        set_id: Uuid,
+        version: u32,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
 pub struct Artifact {
     pub path: PathBuf,
     pub width: u32,
@@ -722,6 +748,8 @@ pub struct Artifact {
     pub mappings: Vec<Mapping>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selection: Option<SelectionEvidence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retouch: Option<RetouchEvidence>,
     pub blake3: String,
 }
 
@@ -992,6 +1020,19 @@ fn operation_stage(previous: &Stage, op: &Operation) -> Result<Stage> {
                 }
             }
         }
+        Adjustment::Retouch {
+            parameters: crate::Retouch::Liquify { strokes, .. },
+            ..
+        } if active => {
+            if strokes
+                .iter()
+                .any(|s| s.stroke.enabled && s.stroke.strength > 0.0)
+            {
+                let key =
+                    serde_json::to_vec(&(&previous.transform_id, &op.adjustment, op.strength))?;
+                stage.transform_id = blake3::hash(&key).to_hex().to_string();
+            }
+        }
         Adjustment::Retouch { .. } => {}
         Adjustment::Photographic { parameters, .. } | Adjustment::Localized { parameters, .. } => {
             active &= !parameters.neutral()
@@ -1191,6 +1232,10 @@ pub enum RenderInput {
         before: Selection,
         after: Selection,
         max_edge: u32,
+    },
+    BlemishEvidence {
+        set: Uuid,
+        roi: Option<PixelRegion>,
     },
     RetouchEvidence {
         photo: String,

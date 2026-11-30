@@ -183,6 +183,7 @@ enum SchemaName {
     DetectBlemishes,
     BlemishDecisions,
     BlemishRepairs,
+    UpperArmReshape,
 }
 
 #[derive(Args, Clone, Copy)]
@@ -876,6 +877,7 @@ enum RetouchViewArg {
     Displacement,
     Grid,
     Donors,
+    Landmarks,
     LowFrequency,
     HighFrequency,
 }
@@ -889,6 +891,7 @@ impl From<RetouchViewArg> for RetouchView {
             RetouchViewArg::Displacement => Self::Displacement,
             RetouchViewArg::Grid => Self::Grid,
             RetouchViewArg::Donors => Self::Donors,
+            RetouchViewArg::Landmarks => Self::Landmarks,
             RetouchViewArg::LowFrequency => Self::LowFrequency,
             RetouchViewArg::HighFrequency => Self::HighFrequency,
         }
@@ -915,12 +918,28 @@ enum RetouchCommand {
         #[command(flatten)]
         output: Output,
     },
+    /// Compile a verified upper-arm contour into editable liquify strokes.
+    UpperArm {
+        photo: String,
+        #[arg(value_name = "FILE")]
+        parameters: PathBuf,
+        #[command(flatten)]
+        guard: Guard,
+    },
     /// Save possible spots for review without editing the photograph.
     Detect {
         #[command(flatten)]
         target: Target,
         #[arg(value_name = "FILE")]
         parameters: PathBuf,
+    },
+    /// Overlay reviewed and unreviewed spots on the detector's input revision.
+    CandidateOverlay {
+        set: Uuid,
+        #[command(flatten)]
+        roi: NativeRoi,
+        #[command(flatten)]
+        output: Output,
     },
     /// Read a saved set of blemish candidates.
     Candidates { set: Uuid },
@@ -1164,6 +1183,7 @@ fn capabilities() -> Capabilities {
             "history",
             "jobs",
             "healing",
+            "classical_inpainting",
             "cloning",
             "skin_retouching",
             "frequency_separation",
@@ -1171,6 +1191,8 @@ fn capabilities() -> Capabilities {
             "liquify",
             "retouch_evidence",
             "blemish_review",
+            "semantic_upper_arm_reshape",
+            "semantic_retouch_presets",
         ],
         unsupported: vec![
             "generative_editing",
@@ -1274,6 +1296,7 @@ fn schema(name: SchemaName) -> Result<Response> {
         SchemaName::DetectBlemishes => schema_for!(DetectBlemishes),
         SchemaName::BlemishDecisions => schema_for!(Vec<BlemishDecision>),
         SchemaName::BlemishRepairs => schema_for!(Vec<BlemishRepair>),
+        SchemaName::UpperArmReshape => schema_for!(UpperArmReshape),
     })?))
 }
 
@@ -1364,6 +1387,16 @@ fn run(cli: Cli) -> Result<Response> {
                 },
                 output,
             ),
+            RetouchCommand::UpperArm {
+                photo,
+                parameters,
+                guard,
+            } => Ok(Response::Revision(open()?.reshape_upper_arm(
+                &photo,
+                read_json(&parameters)?,
+                guard.expect_revision,
+                request,
+            )?)),
             RetouchCommand::Detect { target, parameters } => {
                 Ok(Response::Blemishes(open()?.detect_blemishes(
                     &target.photo,
@@ -1371,6 +1404,9 @@ fn run(cli: Cli) -> Result<Response> {
                     read_json(&parameters)?,
                     request,
                 )?))
+            }
+            RetouchCommand::CandidateOverlay { set, roi, output } => {
+                render(RenderInput::BlemishEvidence { set, roi: roi.roi }, output)
             }
             RetouchCommand::Candidates { set } => Ok(Response::Blemishes(open()?.blemishes(set)?)),
             RetouchCommand::Review { set, decisions } => Ok(Response::Blemishes(

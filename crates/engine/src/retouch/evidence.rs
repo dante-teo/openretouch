@@ -24,6 +24,7 @@ pub enum RetouchView {
     Displacement,
     Grid,
     Donors,
+    Landmarks,
     LowFrequency,
     HighFrequency,
 }
@@ -66,6 +67,7 @@ impl Project {
         let size = (input.width, input.height);
         let bounds = Rect::image(size.0, size.1);
         let mut donor_points = vec![];
+        let mut geometry = None;
         let bands = match view {
             RetouchView::LowFrequency | RetouchView::HighFrequency => {
                 let radius = match parameters {
@@ -96,7 +98,14 @@ impl Project {
             ));
         }
         let patch = if bands.is_none() {
-            let (patch, candidates, _) = make_patch(self, &photo, &input, op)?;
+            let (patch, candidates, warp) = make_patch(self, &photo, &input, op)?;
+            geometry = warp.and_then(|result| result.anatomy);
+            if view == RetouchView::Landmarks && geometry.is_none() {
+                return Err(Error::new(
+                    ErrorCode::Unsupported,
+                    "landmark evidence requires a measured upper-arm reshape",
+                ));
+            }
             if matches!(view, RetouchView::Donors) {
                 let strokes = match parameters {
                     Retouch::Clone {
@@ -226,6 +235,24 @@ impl Project {
                         let w = (1.0 - edge(x as f32 + delta[0]).min(edge(y as f32 + delta[1])))
                             .clamp(0.0, 0.8);
                         super::mix(after, [0.05, 0.9, 0.5, 1.0], w)
+                    }
+                    RetouchView::Landmarks => {
+                        let point = area.point(i);
+                        let geometry = geometry.as_ref().unwrap();
+                        let cross = |points: &[crate::Point]| {
+                            points.iter().any(|p| {
+                                let x = (p.x - point.x).abs();
+                                let y = (p.y - point.y).abs();
+                                x.max(y) <= 8.0 && x.min(y) <= 0.9
+                            })
+                        };
+                        if cross(&geometry.after) {
+                            super::mix(after, [0.02, 1.0, 0.25, 1.0], 0.9)
+                        } else if cross(&geometry.before) {
+                            super::mix(after, [1.0, 0.1, 0.05, 1.0], 0.85)
+                        } else {
+                            after
+                        }
                     }
                     RetouchView::Donors => {
                         let p = area.point(i);

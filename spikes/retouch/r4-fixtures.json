@@ -1,0 +1,57 @@
+{
+  "photos": {
+    "marina-7891.jpg": {
+      "source": "https://commons.wikimedia.org/wiki/File:Kindai_Mahjong_Swimsuit_Festival_New_IMG_7891.jpg",
+      "original": "https://upload.wikimedia.org/wikipedia/commons/5/54/Kindai_Mahjong_Swimsuit_Festival_New_IMG_7891.jpg",
+      "author": "Bject",
+      "license": "CC BY-SA 4.0",
+      "license_url": "https://creativecommons.org/licenses/by-sa/4.0/",
+      "sha256": "a7a7d3991ebc4732377e866df00e801a1f0258006efc5f7eef494f3f4b591ffc",
+      "dimensions": [
+        6000,
+        4000
+      ],
+      "used_for": [
+        "close-up",
+        "neck and chest",
+        "flyaways",
+        "preset synchronization",
+        "24 MP workload"
+      ]
+    },
+    "marina-7885.jpg": {
+      "source": "https://commons.wikimedia.org/wiki/File:Kindai_Mahjong_Swimsuit_Festival_New_IMG_7885.jpg",
+      "original": "https://upload.wikimedia.org/wikipedia/commons/c/c4/Kindai_Mahjong_Swimsuit_Festival_New_IMG_7885.jpg",
+      "author": "Bject",
+      "license": "CC BY-SA 4.0",
+      "license_url": "https://creativecommons.org/licenses/by-sa/4.0/",
+      "sha256": "929c7ff260552e7a67996d9d94689f350b8f35a1acc57e0c388fa1916784baed",
+      "dimensions": [
+        6000,
+        4000
+      ],
+      "used_for": [
+        "protected upper arm",
+        "preset synchronization"
+      ]
+    },
+    "apollo-11.jpg": {
+      "source": "https://commons.wikimedia.org/wiki/File:Apollo_11_Prime_Crew_-_GPN-2000-001164_-_Ap11-s69-31740.jpg",
+      "original": "https://upload.wikimedia.org/wikipedia/commons/6/61/Apollo_11_Prime_Crew_-_GPN-2000-001164_-_Ap11-s69-31740.jpg",
+      "author": "NASA",
+      "license": "Public domain (NASA, US)",
+      "sha256": "ce7e3ce76a5db537beeae3aaaf60931ff9cff51a617945b410b502d0dc8cc0b4",
+      "dimensions": [
+        1344,
+        1124
+      ],
+      "used_for": [
+        "overlapping people rejection"
+      ]
+    }
+  },
+  "reused": {
+    "people-24mp.jpg": "multi-person isolation",
+    "daphne-huber-45mp.jpg": "45 MP workload"
+  }
+}

@@ -87,14 +87,18 @@ fn field_sample(field: &[Vector], area: Area, p: Point) -> Vector {
     })
 }
 
-fn protected_transition(coverage: &Coverage, x: u32, y: u32) -> f32 {
+pub(super) fn transition_width(maximum: f32) -> u32 {
+    ((1.5 * maximum).ceil() as u32 + 5).min(96)
+}
+
+fn protected_transition(coverage: &Coverage, x: u32, y: u32, width: u32) -> f32 {
     let start = coverage.at(x, y);
     if start == 0.0 {
         return 0.0;
     }
     let mut w = start;
-    for step in 1..=4 {
-        let feather = super::smooth(step as f32 / 5.0);
+    for step in 1..=width as i32 {
+        let feather = super::smooth((step - 1) as f32 / width as f32);
         for (dx, dy) in [
             (step, 0),
             (-step, 0),
@@ -200,9 +204,18 @@ pub(super) fn apply(
     strokes: &[LiquifyStroke],
     strength: f32,
     maximum: f32,
+    anatomy: Option<&super::ArmGeometry>,
 ) -> Result<WarpDiagnostics> {
     let size = (input.width, input.height);
     let mut field = vec![[0.0; 2]; patch.area.len()];
+    let width = transition_width(maximum);
+    let protection: Vec<_> = (0..patch.area.len())
+        .into_par_iter()
+        .map(|i| {
+            let (x, y) = patch.area.xy(i);
+            protected_transition(coverage, x, y, width)
+        })
+        .collect();
     for item in strokes.iter().filter(|s| s.stroke.active()) {
         let stroke = &item.stroke;
         let Some(area) = stroke.area(size).and_then(|a| a.intersection(patch.area)) else {
@@ -275,7 +288,7 @@ pub(super) fn apply(
             .map(|i| {
                 let (x, y) = area.xy(i);
                 let old = at(&field, patch.area, x, y);
-                let support = protected_transition(coverage, x, y);
+                let support = protection[patch.area.index(x, y).unwrap()];
                 let w = ink[i].powf(item.falloff) * support * strength;
                 if w == 0.0 {
                     return old;
@@ -312,7 +325,11 @@ pub(super) fn apply(
             field[patch.area.index(x, y).unwrap()] = delta;
         }
     }
-    let diagnostics = evaluate(input, &field, patch.area, coverage, maximum)?;
+    let mut diagnostics = evaluate(input, &field, patch.area, coverage, maximum)?;
+    if let Some(anatomy) = anatomy {
+        diagnostics.anatomy =
+            Some(anatomy.measure(|point| field_sample(&field, patch.area, point))?);
+    }
     patch
         .pixels
         .par_iter_mut()
@@ -329,4 +346,125 @@ pub(super) fn apply(
         });
     patch.field = Some(field);
     Ok(diagnostics)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        Point,
+        retouch::{Brush, BrushPoint},
+    };
+    use uuid::Uuid;
+
+    #[test]
+    fn warp_pins_hard_protection_and_restore_recovers_the_input() {
+        let area = Area {
+            x: 0,
+            y: 0,
+            width: 64,
+            height: 48,
+        };
+        let input = Raster {
+            width: 64,
+            height: 48,
+            pixels: (0..area.len())
+                .map(|i| {
+                    let (x, y) = area.xy(i);
+                    [x as f32 / 64.0, y as f32 / 48.0, 0.3, 1.0]
+                })
+                .collect(),
+        };
+        let coverage = Coverage {
+            area,
+            weights: (0..area.len())
+                .map(|i| {
+                    let (x, y) = area.xy(i);
+                    f32::from(x > 2 && x < 61 && y > 2 && y < 45 && x != 40)
+                })
+                .collect(),
+        };
+        let stroke = Stroke {
+            id: Uuid::new_v4(),
+            enabled: true,
+            strength: 1.0,
+            path: vec![BrushPoint {
+                point: Point { x: 31.5, y: 24.5 },
+                pressure: 1.0,
+            }],
+            brush: Brush {
+                radius: 16.0,
+                hardness: 0.2,
+                opacity: 1.0,
+                flow: 1.0,
+                spacing: 0.25,
+            },
+        };
+        let push = LiquifyStroke {
+            stroke,
+            mode: LiquifyMode::Push,
+            vector: Some([1.5, 0.0]),
+            falloff: 1.5,
+        };
+        let mut patch = Patch::new(&input, area);
+        let warp = apply(
+            &input,
+            &mut patch,
+            &coverage,
+            std::slice::from_ref(&push),
+            1.0,
+            2.5,
+            None,
+        )
+        .unwrap();
+        assert_eq!(warp.invalid_samples, 0);
+        assert!(warp.maximum_displacement <= 1.5 && warp.maximum_displacement > 1.2);
+        for (i, &value) in coverage.weights.iter().enumerate() {
+            if value == 0.0 {
+                assert_eq!(input.pixels[i], patch.pixels[i]);
+            }
+        }
+        let mut patch = Patch::new(&input, area);
+        let mut restore = push.clone();
+        restore.mode = LiquifyMode::Restore;
+        restore.vector = None;
+        restore.stroke.brush.radius = 32.0;
+        restore.stroke.brush.hardness = 1.0;
+        let restored = apply(
+            &input,
+            &mut patch,
+            &coverage,
+            &[push, restore],
+            1.0,
+            2.5,
+            None,
+        )
+        .unwrap();
+        assert!(restored.maximum_displacement < warp.maximum_displacement * 0.3);
+    }
+
+    #[test]
+    fn foldover_is_rejected_even_where_input_bounds_contain_the_footprint() {
+        let area = Area {
+            x: 0,
+            y: 0,
+            width: 6,
+            height: 6,
+        };
+        let input = Raster {
+            width: 6,
+            height: 6,
+            pixels: vec![[0.1, 0.2, 0.3, 1.0]; 36],
+        };
+        let coverage = Coverage {
+            area,
+            weights: vec![1.0; 36],
+        };
+        let mut field = vec![[0.0; 2]; 36];
+        field[14] = [1.2, 0.0];
+        field[15] = [-1.2, 0.0];
+        let failure = evaluate(&input, &field, area, &coverage, 2.0).unwrap_err();
+        assert_eq!(failure.code, crate::ErrorCode::RetouchNeedsReview);
+        assert!(failure.message.contains("0 invalid footprints"));
+    }
 }

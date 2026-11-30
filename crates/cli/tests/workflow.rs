@@ -1744,6 +1744,12 @@ fn retouch_clone_is_revisioned_subpixel_local_and_independently_editable() {
         ],
     );
     assert_eq!(
+        evidence["artifact"]["retouch"]["revision_id"],
+        first_revision
+    );
+    assert_eq!(evidence["artifact"]["retouch"]["operation_id"], operation);
+    assert_eq!(evidence["artifact"]["retouch"]["version"], 1);
+    assert_eq!(
         evidence["artifact"]["mappings"].as_array().unwrap().len(),
         2
     );

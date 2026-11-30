@@ -505,3 +505,83 @@ pub(super) fn frequency_edit(
         });
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frequency_residual_recombines_and_keeps_fine_texture_inside_the_mask() {
+        let size = (72, 48);
+        let image = Raster {
+            width: size.0,
+            height: size.1,
+            pixels: (0..size.1)
+                .flat_map(|y| {
+                    (0..size.0).map(move |x| {
+                        let gradient = 0.35 + 0.025 * (x as f32 * 0.09).sin();
+                        let texture = if (x + y) % 2 == 0 { 0.012 } else { -0.012 };
+                        let light = if x >= 54 { 0.22 } else { 0.0 };
+                        with_rgb(
+                            [
+                                gradient + texture + light,
+                                gradient + texture + light,
+                                gradient + texture + light,
+                            ],
+                            1.0,
+                        )
+                    })
+                })
+                .collect(),
+        };
+        let area = Area {
+            x: 0,
+            y: 0,
+            width: size.0,
+            height: size.1,
+        };
+        let coverage = Coverage {
+            area,
+            weights: (0..area.len())
+                .map(|i| f32::from(area.xy(i).0 < 54))
+                .collect(),
+        };
+        let low = low_band(&image, &coverage, area, 8);
+        for (pixel, base) in image.pixels.iter().zip(low) {
+            for c in 0..3 {
+                let recombined = (pixel[c] - base[c]) + base[c];
+                assert!((recombined - pixel[c]).abs() <= f32::EPSILON);
+            }
+        }
+        let mut patch = Patch::new(&image, area);
+        let settings = Frequency {
+            radius: 7,
+            smoothing: 0.75,
+            texture: 1.0,
+            low_oklab: [0.0; 3],
+        };
+        frequency_edit(&image, &mut patch, &coverage, &settings, 1.0, false).unwrap();
+        for i in 0..area.len() {
+            let (x, y) = area.xy(i);
+            if x >= 54 {
+                assert_eq!(image.pixels[i], patch.pixels[i]);
+            }
+            if x == 35 && y > 6 && y < 42 {
+                let delta = |pixels: &[Pixel]| (pixels[i][0] - pixels[i + 1][0]).abs();
+                assert!(delta(&patch.pixels) >= 0.90 * delta(&image.pixels));
+            }
+        }
+    }
+
+    #[test]
+    fn local_exposure_respects_ev_luminance_gate_and_alpha() {
+        let original = with_rgb([0.3, 0.19, 0.11], 0.5);
+        let dodged = exposure(original, 1.0, |_| 1.0);
+        assert_eq!(
+            dodged,
+            [original[0] * 2.0, original[1] * 2.0, original[2] * 2.0, 0.5]
+        );
+        assert_eq!(original, exposure(original, -1.0, |_| 0.0));
+        assert_eq!(exposure(original, -1.0, |_| 1.0)[1], original[1] * 0.5);
+    }
+}

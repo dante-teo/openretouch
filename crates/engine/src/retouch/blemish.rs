@@ -453,3 +453,45 @@ impl Project {
         })
     }
 }
+
+impl Project {
+    pub(crate) fn blemish_evidence(
+        &self,
+        target: &crate::RenderTarget,
+        spots: &[BlemishCandidate],
+        roi: Option<PixelRegion>,
+    ) -> Result<(Raster, Vec<crate::Mapping>)> {
+        let (mut raster, mapping) = self.render_target(target, roi, None)?;
+        let area = Area::from(roi.unwrap_or(PixelRegion {
+            x: 0,
+            y: 0,
+            width: raster.width,
+            height: raster.height,
+        }));
+        for candidate in spots {
+            let region = Area::from(candidate.bounds).grow(3, (u32::MAX, u32::MAX));
+            let Some(visible) = area.intersection(region) else {
+                continue;
+            };
+            let color = match candidate.status {
+                BlemishStatus::Accepted => [0.02, 0.9, 0.15, 1.0],
+                BlemishStatus::Rejected => [0.8, 0.1, 0.05, 1.0],
+                BlemishStatus::Unreviewed => [0.98, 0.68, 0.02, 1.0],
+            };
+            for i in 0..visible.len() {
+                let point = visible.point(i);
+                if (super::brush::distance(point, candidate.point)
+                    - f64::from(candidate.radius)
+                    - 1.0)
+                    .abs()
+                    <= 1.2
+                {
+                    let (x, y) = visible.xy(i);
+                    let index = area.index(x, y).unwrap();
+                    raster.pixels[index] = super::mix(raster.pixels[index], color, 0.9);
+                }
+            }
+        }
+        Ok((raster, vec![mapping]))
+    }
+}
