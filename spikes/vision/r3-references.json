@@ -73,6 +73,7 @@
       "cases": [
         {
           "name": "short-hair",
+          "boundary_roi": [1980, 640, 1100, 900],
           "fixture_floor": {"iou": 0.50, "boundary_f": 0.27},
           "subject": "only",
           "region": "hair",
@@ -82,6 +83,7 @@
         },
         {
           "name": "suit",
+          "boundary_roi": [2100, 2450, 1280, 880],
           "fixture_floor": {"iou": 0.93, "boundary_f": 0.35},
           "subject": "only",
           "region": "clothing",
@@ -100,6 +102,7 @@
       "cases": [
         {
           "name": "rear-garment",
+          "boundary_roi": [330, 0, 740, 540],
           "fixture_floor": {"iou": 0.96, "boundary_f": 0.54},
           "subject": "only",
           "region": "clothing",

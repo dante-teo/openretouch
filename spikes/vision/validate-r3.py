@@ -122,14 +122,12 @@ def main():
             key = case["name"]
             subject = choose_subject(analysis["subjects"], case["subject"])
             if subject is None:
-                cases[key] = {"status": "ambiguous_subject"}
-                continue
+                raise RuntimeError(f"Could not select the annotated subject for {name}/{key}")
             resolved, resolve_s = resolve(photo, f"{key}-definition", {
                 "type": "subject_region", "subject": subject["id"], "region": case["region"], "accept_proposal": True,
             }, ok=False)
             if "mask" not in resolved:
-                cases[key] = {"status": resolved}
-                continue
+                raise RuntimeError(f"Could not resolve {name}/{key}: {resolved}")
             mask = resolved["mask"]["id"]
             mask_ids.append(mask)
             local_masks[key] = (photo, mask)
@@ -141,8 +139,8 @@ def main():
             roi = case.get("roi", [0, 0, analysis["width"], analysis["height"]])
             x, y, width, height = roi
             area = ",".join(map(str, roi))
-            boundary_roi = case.get("roi", [max(0, subject["bounds"]["x"]-256),
-                max(0, subject["bounds"]["y"]-256), 768, 768])
+            boundary_roi = case.get("boundary_roi", case.get("roi", [max(0, subject["bounds"]["x"]-256),
+                max(0, subject["bounds"]["y"]-256), 768, 768]))
             boundary_area = ",".join(map(str, boundary_roi))
             _, inspect_s = run("masks", "overlay", refined, "--roi", boundary_area, "-o", root / f"{key}-native.png")
             _, load_s = run("masks", "export", refined, "--roi", boundary_area, "-o", root / f"{key}-native-gray.png")
@@ -163,7 +161,8 @@ def main():
             assert all(metrics["coarse"][field] >= floor for field, floor in case.get("fixture_floor", {}).items()), (key, metrics)
             cases[key] = {"resolve_s": resolve_s, "guided_s": refine_s, "native_overlay_s": inspect_s,
                           "cached_mask_png_s": load_s, "tolerance_px": case["tolerance_px"], **metrics}
-        if target and name == "darey-45mp.jpg" and target["pose_landmarks"]:
+        if name == "darey-45mp.jpg":
+            assert target and len(target["pose_landmarks"]) == 33
             # The source shows the camera-facing subject's left shoulder on image-right.
             assert target["pose_landmarks"][11]["x"] > target["pose_landmarks"][12]["x"]
             review, _ = run("subjects", "show", photo, target["id"])
