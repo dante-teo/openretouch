@@ -1023,6 +1023,7 @@ struct Capabilities {
     commands: Vec<String>,
     supported: Vec<&'static str>,
     unsupported: Vec<&'static str>,
+    optional_features: Vec<&'static str>,
     optional_vision: VisionCapabilities,
 }
 
@@ -1034,6 +1035,13 @@ fn capabilities() -> Capabilities {
     Capabilities {
         protocol: PROTOCOL,
         commands,
+        optional_features: vec![
+            "semantic_segmentation",
+            "subject_detection",
+            "face_landmarks",
+            "pose_landmarks",
+            "sam2",
+        ],
         optional_vision: VisionCapabilities::discover(),
         supported: vec![
             "jpeg_import",
@@ -1228,8 +1236,13 @@ fn run(cli: Cli) -> Result<Response> {
         Command::Capabilities {
             feature: Some(feature),
         } => {
-            if capabilities().supported.contains(&feature.as_str()) {
+            let capabilities = capabilities();
+            if capabilities.supported.contains(&feature.as_str()) {
                 Ok(Response::Supported(feature))
+            } else if capabilities.optional_features.contains(&feature.as_str())
+                && capabilities.optional_vision.compatible_platform
+            {
+                Ok(Response::VisionModels(capabilities.optional_vision))
             } else {
                 Err(Error::new(
                     ErrorCode::Unsupported,
@@ -1853,9 +1866,10 @@ fn human(response: &Response, output: &mut impl Write) -> io::Result<()> {
         ),
         Response::Capabilities(data) => writeln!(
             output,
-            "Commands: {}\nSupported: {}\nUnavailable: {}",
+            "Commands: {}\nSupported: {}\nOptional vision: {}\nUnavailable: {}",
             data.commands.join(", "),
             data.supported.join(", "),
+            data.optional_features.join(", "),
             data.unsupported.join(", ")
         ),
         Response::Supported(feature) => writeln!(output, "Supported: {feature}"),

@@ -109,7 +109,7 @@ impl VisionCapabilities {
                     source:SAM_SOURCE.into(),license:"Apache-2.0".into(),license_source:"https://github.com/facebookresearch/sam2#license".into(),
                     input_dimensions:"1×3×1024×1024 NCHW f32; 1×N×2 points; 1×N labels".into(),
                     input_normalization:"sRGB / 255, ImageNet per-channel mean and standard deviation".into(),
-                    output:"1×3×256×256 mask logits; select max predicted IoU of 3 candidates".into(),
+                    output:"1×3×256×256 mask logits; select among 3 candidates using predicted IoU and, for weak automatic proposals, semantic overlap".into(),
                     labels:vec!["prompt_foreground".into()],providers:vec![ExecutionProvider::Cpu],
                     limitations:"Class-agnostic; a point can select part of a person or a non-person. Predicted IoU is not measured accuracy.".into() },
                 ModelManifest { id:"mediapipe_face_landmarker".into(),version:"float16/1".into(),
@@ -229,9 +229,18 @@ fn analysis_by(db: &Connection, column: &str, value: &str) -> Result<Option<Visi
         _ => "SELECT record FROM vision_analyses WHERE cache_key=?1",
     };
     let raw: Option<String> = db.query_row(query, [value], |row| row.get(0)).optional()?;
-    Ok(raw
-        .map(|record| serde_json::from_str(&record))
-        .transpose()?)
+    raw.as_deref().map(decode_analysis).transpose()
+}
+
+fn decode_analysis(record: &str) -> Result<VisionAnalysis> {
+    let analysis: VisionAnalysis = serde_json::from_str(record)?;
+    if analysis.version != 1 {
+        return Err(Error::new(
+            ErrorCode::Unsupported,
+            "unsupported vision analysis version",
+        ));
+    }
+    Ok(analysis)
 }
 
 pub(crate) fn analysis_in(db: &Connection, id: Uuid) -> Result<VisionAnalysis> {
@@ -927,15 +936,44 @@ impl Project {
             &marker.0,
             command.timeout_seconds,
         )?;
-        let mut analysis=VisionAnalysis {
-            version:1,
-            id:Uuid::new_v4(),photo_id:photo.id,source_blake3:photo.asset_hash.clone(),width,height,
-            input:MaskStage { revision_id:revision.id,stage:0,stage_key:stage.key,transform_id:stage.transform_id },
-            installation,inference_image:input_size, timing:AnalysisTiming { prepare_ms,worker_ms,peak_worker_rss_bytes,landmark_ms:0,semantic_ms:0,sam_ms:0,sam_encoder_ms:None },
-            models_used:Vec::new(),
-            semantic_margins:EvidenceGrid{blake3:String::new(),width:0,height:0,channels:0},subjects:vec![],
-            unassigned_faces:vec![],unassigned_poses:vec![],
-            warnings:vec!["Inspect mask boundaries and landmark ownership before using them. Model outputs are proposals.".into()],
+        let mut analysis = VisionAnalysis {
+            version: 1,
+            id: Uuid::new_v4(),
+            photo_id: photo.id,
+            source_blake3: photo.asset_hash.clone(),
+            width,
+            height,
+            input: MaskStage {
+                revision_id: revision.id,
+                stage: 0,
+                stage_key: stage.key,
+                transform_id: stage.transform_id,
+            },
+            installation,
+            inference_image: input_size,
+            timing: AnalysisTiming {
+                prepare_ms,
+                worker_ms,
+                peak_worker_rss_bytes,
+                landmark_ms: 0,
+                semantic_ms: 0,
+                sam_ms: 0,
+                sam_encoder_ms: None,
+            },
+            models_used: Vec::new(),
+            semantic_margins: EvidenceGrid {
+                blake3: String::new(),
+                width: 0,
+                height: 0,
+                channels: 0,
+            },
+            subjects: Vec::new(),
+            unassigned_faces: Vec::new(),
+            unassigned_poses: Vec::new(),
+            warnings: vec![
+                "Inspect mask boundaries and landmark ownership before using model proposals."
+                    .into(),
+            ],
         };
         response_from_worker(work.path(), &directory, &mut analysis)?;
         self.mutation(request, &key, |tx| {
@@ -1002,7 +1040,7 @@ pub(crate) fn validate_evidence(project: &Project) -> Result<()> {
     let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
     let mut seen = std::collections::HashSet::new();
     for raw in rows {
-        let analysis: VisionAnalysis = serde_json::from_str(&raw?)?;
+        let analysis = decode_analysis(&raw?)?;
         for reference in std::iter::once(&analysis.semantic_margins)
             .chain(analysis.subjects.iter().map(|s| &s.mask_logits))
         {

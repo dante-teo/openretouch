@@ -351,9 +351,21 @@ fn import_edit_inspect_undo_reopen_export() {
     );
     assert_eq!(fs::read(&photo_path).unwrap(), bytes);
     assert_eq!(
-        invoke(&project, &["capabilities", "semantic_segmentation"], 5)["error"]["code"],
+        invoke(&project, &["capabilities", "liquify"], 5)["error"]["code"],
         "unsupported"
     );
+    let vision = ok(&project, &["vision", "models"]);
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        assert_eq!(
+            ok(&project, &["capabilities", "semantic_segmentation"]),
+            vision
+        );
+    } else {
+        assert_eq!(
+            invoke(&project, &["capabilities", "semantic_segmentation"], 5)["error"]["code"],
+            "unsupported"
+        );
+    }
     fs::remove_file(&full).unwrap();
     let missing = invoke(&project, &full_args, 6);
     assert_eq!(missing["error"]["code"], "source_modified");

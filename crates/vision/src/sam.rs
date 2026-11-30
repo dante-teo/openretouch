@@ -28,6 +28,7 @@ pub fn run(
     encoder: &Path,
     decoder: &Path,
     prompts: &[Prompt],
+    coarse_evidence: Option<&[f32]>,
 ) -> Result<SamInference> {
     ort::init_from(runtime)?.commit();
     let mut encoder = Session::builder()?
@@ -98,13 +99,10 @@ pub fn run(
             )
             .into());
         }
-        let (best, score) = scores
-            .iter()
-            .enumerate()
-            .max_by(|(_, a), (_, b)| a.total_cmp(b))
-            .ok_or("no SAM 2 candidates")?;
+        let best = candidate(scores, logits, prompt, coarse_evidence);
+        let score = scores[best];
         outputs.push(Segmentation {
-            predicted_iou: *score,
+            predicted_iou: score,
             values: logits[best * MASK_EDGE * MASK_EDGE..][..MASK_EDGE * MASK_EDGE].to_vec(),
             decoder_ms: start.elapsed().as_millis() as u64,
         });
@@ -115,7 +113,87 @@ pub fn run(
     })
 }
 
+fn candidate(
+    scores: &[f32],
+    logits: &[f32],
+    prompt: &Prompt,
+    coarse_evidence: Option<&[f32]>,
+) -> usize {
+    let best = scores
+        .iter()
+        .enumerate()
+        .max_by(|(_, a), (_, b)| a.total_cmp(b))
+        .expect("validated candidates")
+        .0;
+    let (Some(values), Some([left, top, right, bottom])) = (coarse_evidence, prompt.bounds) else {
+        return best;
+    };
+    let reference: Vec<_> = values
+        .chunks_exact(6)
+        .enumerate()
+        .map(|(i, cls)| {
+            let (x, y) = (
+                ((i % MASK_EDGE) as f32 + 0.5) / MASK_EDGE as f32,
+                ((i / MASK_EDGE) as f32 + 0.5) / MASK_EDGE as f32,
+            );
+            (left..=right).contains(&x)
+                && (top..=bottom).contains(&y)
+                && cls[1..5].iter().any(|&v| v >= 0.15)
+        })
+        .collect();
+    if reference.iter().filter(|&&v| v).count() < 950 {
+        return best;
+    }
+    let mut ranked = [0.0; 3];
+    for (i, mask) in logits.chunks_exact(MASK_EDGE * MASK_EDGE).enumerate() {
+        let (mut common, mut union) = (0_u32, 0_u32);
+        for (&prediction, &expected) in mask.iter().zip(&reference) {
+            let inside = prediction > 0.0;
+            common += u32::from(inside && expected);
+            union += u32::from(inside || expected);
+        }
+        ranked[i] = common as f32 / union as f32;
+    }
+    if ranked[best] >= 0.45 {
+        return best;
+    }
+    // Only reconsider a weak automatic proposal. Preserve the raw predicted IoU in
+    // metadata; agreement with another model is not a measured confidence score.
+    (0..scores.len())
+        .max_by(|&a, &b| (ranked[a] + 0.2 * scores[a]).total_cmp(&(ranked[b] + 0.2 * scores[b])))
+        .expect("validated candidates")
+}
+
 fn push_padding(points: &mut Vec<f32>, labels: &mut Vec<f32>) {
     points.extend([0.0, 0.0]);
     labels.push(-1.0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn semantic_evidence_recovers_a_low_agreement_automatic_candidate() {
+        let n = MASK_EDGE * MASK_EDGE;
+        let mut coarse = vec![-1.0; n * 6];
+        let mut logits = vec![-1.0; n * 3];
+        for y in 50..100 {
+            for x in 80..145 {
+                let i = y * MASK_EDGE + x;
+                coarse[i * 6 + 4] = 1.0;
+                logits[i + n] = 1.0;
+            }
+        }
+        let prompt = Prompt {
+            bounds: Some([0.0, 0.0, 1.0, 1.0]),
+            positive: vec![],
+            negative: vec![],
+        };
+        assert_eq!(
+            candidate(&[0.99, 0.75, 0.3], &logits, &prompt, Some(&coarse)),
+            1
+        );
+        assert_eq!(candidate(&[0.99, 0.75, 0.3], &logits, &prompt, None), 0);
+    }
 }

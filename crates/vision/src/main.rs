@@ -72,6 +72,46 @@ fn auto_box(points: impl Iterator<Item = [f32; 2]>, padding: f32) -> Option<Prom
     })
 }
 
+fn pose_prompt(body: &[landmarks::Landmark], margins: &[f32]) -> Option<Prompt> {
+    let visible = |landmark: &landmarks::Landmark| {
+        landmark.visibility.unwrap_or(0.0) >= 0.55
+            && landmark.presence.unwrap_or(0.0) >= 0.55
+            && (0.0..1.0).contains(&landmark.x)
+            && (0.0..1.0).contains(&landmark.y)
+    };
+    let mut prompt = auto_box(body.iter().filter(|p| visible(p)).map(|p| [p.x, p.y]), 0.25)?;
+    let [l, t, r, b] = prompt.bounds?;
+    // A nearly full-frame box can make the decoder prefer the surrounding
+    // backdrop. Add independent anchors within the body and clear background.
+    if (r - l) * (b - t) < 0.8 {
+        return Some(prompt);
+    }
+    let point = |i: usize| body.get(i).filter(|p| visible(p)).map(|p| [p.x, p.y]);
+    let blend =
+        |a: [f32; 2], b: [f32; 2], t: f32| [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+    if let Some(nose) = point(0) {
+        prompt.positive.push(nose);
+    }
+    if let (Some(l), Some(r), Some(hl), Some(hr)) = (point(11), point(12), point(23), point(24)) {
+        prompt
+            .positive
+            .push(blend(blend(l, r, 0.5), blend(hl, hr, 0.5), 0.34));
+        prompt
+            .positive
+            .push(blend(blend(r, l, 0.22), blend(hr, hl, 0.22), 0.32));
+    }
+    for [x, y] in [[0.05_f32, 0.05_f32], [0.95, 0.05]] {
+        let i = ((y * 256.0) as usize * 256 + (x * 256.0) as usize) * 6;
+        if margins[i] > 0.45 {
+            prompt.negative.push([x, y]);
+        }
+    }
+    if prompt.positive.is_empty() {
+        prompt.negative.clear();
+    }
+    Some(prompt)
+}
+
 fn semantic_prompts(values: &[f32], existing: &[Prompt]) -> Vec<Prompt> {
     const EDGE: usize = 256;
     let mut foreground: Vec<bool> = values
@@ -181,17 +221,11 @@ fn main() -> Result<()> {
     let semantic_ms = start.elapsed().as_millis() as u64;
     let out = Path::new(out);
     write_plane(&out.join("classes.f32"), &classes)?;
+    let automatic = request.prompts.is_empty();
     let mut prompts: Vec<_> = request.prompts.into_iter().map(|p| (p, None)).collect();
     if prompts.is_empty() {
         for body in &poses {
-            if let Some(prompt) = auto_box(
-                body.iter()
-                    .filter(|p| {
-                        p.visibility.unwrap_or(0.0) >= 0.55 && p.presence.unwrap_or(0.0) >= 0.55
-                    })
-                    .map(|p| [p.x, p.y]),
-                0.25,
-            ) {
+            if let Some(prompt) = pose_prompt(body, &classes) {
                 prompts.push((prompt, Some("pose")));
             }
         }
@@ -226,6 +260,7 @@ fn main() -> Result<()> {
             &request.models.join("vision_encoder.onnx"),
             &request.models.join("prompt_encoder_mask_decoder.onnx"),
             &prompts,
+            automatic.then_some(classes.as_slice()),
         )?)
     };
     let sam_ms = start.elapsed().as_millis() as u64;
