@@ -2,22 +2,29 @@
 
 ## Project Structure
 
-- `docs/PRODUCT.md` is for the product goals, user workflows, and feature scope.
-- `docs/ARCHITECTURE.md` is for technical decisions, module boundaries, and how the pieces fit together.
-- `LICENSE` contains the project's MIT license.
-
-OpenRetouch is at the documentation stage. The two project documents are placeholders. When you add the first source files, tests, or assets, document where they live and how contributors should work with them.
+- `docs/PRODUCT.md` covers the product, supported workflows and CLI protocol.
+- `docs/ARCHITECTURE.md` covers the on-disk format, rendering and implementation decisions.
+- `crates/engine/src` holds the Rust domain, SQLite store, coordinate and rendering code.
+- `crates/cli/src` holds the command definitions and JSON envelopes. Add CLI integration tests in `crates/cli/tests` using descriptive test names. Engine unit tests belong with their modules.
+- `examples/` contains executable workflows. `spikes/` contains isolated validation harnesses. Keep optional runtime and model downloads in `target/`.
+- `skills/photo-retoucher/SKILL.md` is the agent guide. Update it and the CLI guide when changing public behavior.
+- `LICENSE` contains the first-party MIT license.
 
 ## Development and Testing
 
-Run `git status --short` to see which files changed and `git diff --check` to catch whitespace errors in tracked edits. For documentation changes, preview the Markdown and verify any links, file paths, and command examples.
+Use stable Rust and Cargo. Install the Apple Command Line Tools on macOS. Run these checks before submitting a change.
 
-Build, launch, and test commands will depend on the initial project setup. Document the exact commands in the same pull request that introduces them. When adding a test framework, describe where tests belong, how to name them, and how to run them. Include tests for behavior changes once the project has a test runner.
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo build --workspace --locked
+cargo test --workspace --locked
+git status --short
+git diff --check
+```
 
-## Style and Tooling
-
-Use descriptive Markdown headings, short paragraphs, and backticks for paths and commands. Follow the formatting and naming conventions of the code as they are established. For JavaScript or TypeScript tooling, use `pnpm`. For macOS work, prefer XcodeGen for Xcode projects, Swift Package Manager for dependencies, and SwiftUI for new UI where it fits.
+Use `cargo run --locked -- --help` to exercise the CLI during development. Add tests for behavior changes. For documentation changes, preview Markdown, verify links and run the relevant command examples.
 
 ## Commits and Pull Requests
 
-Keep commit subjects short and specific. Follow the existing `doc:` prefix for documentation commits, for example `doc: describe the import workflow`. In pull requests, summarize the change, include the checks you ran, and link a related issue when one exists. Include screenshots for visible UI changes.
+Keep commit subjects short and specific. Use `doc:` for documentation-only commits. In a pull request, summarize the change, give the checks run and link the related issue when one exists.

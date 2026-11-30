@@ -1,0 +1,27 @@
+[package]
+name = "openretouch-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+schemars.workspace = true
+uuid.workspace = true
+blake3 = "1"
+bytemuck = { version = "1", features = ["extern_crate_alloc"] }
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "tiff", "rayon"] }
+tiff = "0.11"
+font8x8 = "0.3"
+
+kamadak-exif = "0.6"
+lcms2 = { version = "6.1", features = ["static"] }
+rayon = "1"
+rusqlite = { version = "0.38", features = ["bundled"] }
+tempfile = "3"
+thiserror = "2"
+
+[target.'cfg(any(target_vendor = "apple", target_os = "linux"))'.dependencies]
+rustix = { version = "1", features = ["fs"] }

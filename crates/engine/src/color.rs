@@ -1,0 +1,395 @@
+use std::{
+    collections::BTreeMap,
+    fs::File,
+    io::{BufReader, Read, Seek, SeekFrom},
+};
+
+use image::{ColorType, DynamicImage, ExtendedColorType, ImageDecoder, ImageFormat, ImageReader};
+use lcms2::{
+    CIExyY, CIExyYTRIPLE, ColorSpaceSignature, InfoType, Intent, Locale, PixelFormat, Profile,
+    ToneCurve, Transform,
+};
+use rayon::prelude::*;
+
+use crate::{Error, ErrorCode, MAX_DIMENSION, MAX_PIXELS, Result, SourceInfo};
+
+pub(crate) type Pixel = [f32; 4];
+
+pub(crate) struct Raster {
+    pub width: u32,
+    pub height: u32,
+    // Linear-light sRGB primaries, D65. Associated alpha; RGB retains finite out-of-range values.
+    pub pixels: Vec<Pixel>,
+}
+
+fn cms_error(error: impl std::fmt::Display) -> Error {
+    Error::new(ErrorCode::InvalidImage, format!("Little CMS: {error}"))
+}
+
+pub(crate) fn srgb_profile() -> Result<Vec<u8>> {
+    let mut profile = Profile::new_srgb().icc().map_err(cms_error)?;
+    // The generated profile has no profile ID. Fix its creation timestamp for reproducible output bytes.
+    profile[24..36].copy_from_slice(&[0x07, 0xe8, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0]);
+    Ok(profile)
+}
+
+fn linear_srgb() -> Result<Profile> {
+    let point = |x, y| CIExyY { x, y, Y: 1.0 };
+    let primaries = CIExyYTRIPLE {
+        Red: point(0.64, 0.33),
+        Green: point(0.30, 0.60),
+        Blue: point(0.15, 0.06),
+    };
+    let linear = ToneCurve::new(1.0);
+    Profile::new_rgb(
+        &point(0.3127, 0.3290),
+        &primaries,
+        &[&linear, &linear, &linear],
+    )
+    .map_err(cms_error)
+}
+
+fn exif_fields(
+    bytes: Option<&[u8]>,
+    file: &mut File,
+    format: ImageFormat,
+) -> BTreeMap<String, String> {
+    let reader = exif::Reader::new();
+    let data = match bytes {
+        Some(bytes) => reader.read_raw(bytes.to_vec()),
+        None if format == ImageFormat::Tiff => {
+            reader.read_from_container(&mut BufReader::new(file))
+        }
+        None => return BTreeMap::new(),
+    };
+    data.map(|data| {
+        data.fields()
+            .filter(|f| f.ifd_num == exif::In::PRIMARY)
+            .filter(|f| f.tag.description().is_some())
+            .filter(|f| {
+                !matches!(
+                    f.tag,
+                    exif::Tag::StripOffsets
+                        | exif::Tag::StripByteCounts
+                        | exif::Tag::TileOffsets
+                        | exif::Tag::TileByteCounts
+                        | exif::Tag::MakerNote
+                )
+            })
+            .filter_map(|f| {
+                let value = f.display_value().with_unit(&data).to_string();
+                (value.len() <= 1024).then(|| (f.tag.to_string(), value))
+            })
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+fn tiff_metadata(file: &mut File, has_alpha: bool) -> Result<(bool, Option<Vec<u8>>)> {
+    use tiff::tags::Tag;
+    file.rewind()?;
+    let mut decoder = tiff::decoder::Decoder::new(BufReader::new(file)).map_err(cms_error)?;
+    let icc = decoder
+        .find_tag(Tag::IccProfile)
+        .map_err(cms_error)?
+        .map(|value| value.into_u8_vec().map_err(cms_error))
+        .transpose()?;
+    let associated = has_alpha
+        && decoder
+            .find_tag_unsigned_vec::<u16>(Tag::ExtraSamples)
+            .map_err(cms_error)?
+            .and_then(|values| values.first().copied())
+            == Some(1);
+    Ok((associated, icc))
+}
+
+pub(crate) fn decode(file: &mut File) -> Result<(SourceInfo, Raster)> {
+    file.rewind()?;
+    let mut reader = ImageReader::new(BufReader::new(file.try_clone()?)).with_guessed_format()?;
+    let format = reader
+        .format()
+        .filter(|format| {
+            matches!(
+                format,
+                ImageFormat::Jpeg | ImageFormat::Png | ImageFormat::Tiff
+            )
+        })
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::Unsupported,
+                "supported source formats are JPEG, PNG and TIFF",
+            )
+        })?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_DIMENSION);
+    limits.max_image_height = Some(MAX_DIMENSION);
+    limits.max_alloc = Some(MAX_PIXELS * 32);
+    reader.limits(limits);
+    let mut decoder = reader.into_decoder()?;
+    let (encoded_width, encoded_height) = decoder.dimensions();
+    if encoded_width == 0
+        || encoded_height == 0
+        || u64::from(encoded_width) * u64::from(encoded_height) > MAX_PIXELS
+    {
+        return Err(Error::new(
+            ErrorCode::Unsupported,
+            format!("image must contain between 1 and {MAX_PIXELS} pixels"),
+        ));
+    }
+    let orientation = decoder.orientation()?;
+    let exif_bytes = decoder.exif_metadata()?;
+    let icc = if format == ImageFormat::Tiff {
+        None
+    } else {
+        decoder.icc_profile()?
+    };
+    let color = decoder.color_type();
+    let original_color = decoder.original_color_type();
+    if matches!(
+        original_color,
+        ExtendedColorType::Cmyk8 | ExtendedColorType::Cmyk16
+    ) {
+        return Err(Error::new(
+            ErrorCode::Unsupported,
+            "CMYK TIFF is unsupported",
+        ));
+    }
+    let mut image = DynamicImage::from_decoder(decoder)?;
+    image.apply_orientation(orientation);
+    let (width, height) = (image.width(), image.height());
+    let (associated, icc) = if format == ImageFormat::Tiff {
+        tiff_metadata(file, color.has_alpha())?
+    } else {
+        (false, icc)
+    };
+    let float = matches!(color, ColorType::Rgb32F | ColorType::Rgba32F);
+    let bits_per_sample = match format {
+        ImageFormat::Png => {
+            file.seek(SeekFrom::Start(24))?;
+            let mut depth = [0_u8];
+            file.read_exact(&mut depth)?;
+            depth[0]
+        }
+        _ => match original_color {
+            ExtendedColorType::L1 => 1,
+            _ => (color.bits_per_pixel() / u16::from(color.channel_count())) as u8,
+        },
+    };
+    file.rewind()?;
+    let exif = exif_fields(exif_bytes.as_deref(), file, format);
+    let profile = icc
+        .as_ref()
+        .map(|bytes| Profile::new_icc(bytes).map_err(cms_error))
+        .transpose()?;
+    let mut pixels: Vec<Pixel> = bytemuck::allocation::cast_vec(image.into_rgba32f().into_raw());
+    // TIFF may store associated samples in its own transfer function. Untie alpha before interpreting color.
+    let invalid = pixels.par_iter_mut().any(|pixel| {
+        let [r, g, b, alpha] = *pixel;
+        if ![r, g, b, alpha].into_iter().all(f32::is_finite) || !(0.0..=1.0).contains(&alpha) {
+            return true;
+        }
+        if associated {
+            *pixel = if alpha == 0.0 {
+                [0.0; 4]
+            } else {
+                [r / alpha, g / alpha, b / alpha, alpha]
+            };
+        }
+        false
+    });
+    if invalid {
+        return Err(Error::new(
+            ErrorCode::InvalidImage,
+            "non-finite color or invalid alpha in source",
+        ));
+    }
+    if let Some(profile) = &profile {
+        transform_input(profile, !color.has_color(), &mut pixels)?;
+    } else {
+        pixels.par_iter_mut().for_each(|[r, g, b, a]| {
+            *r = srgb_to_linear(*r);
+            *g = srgb_to_linear(*g);
+            *b = srgb_to_linear(*b);
+            for value in [r, g, b] {
+                *value *= *a;
+            }
+        });
+    }
+    if pixels
+        .par_iter()
+        .any(|p| p.iter().any(|channel| !channel.is_finite()))
+    {
+        return Err(Error::new(
+            ErrorCode::InvalidImage,
+            "color conversion produced a non-finite sample",
+        ));
+    }
+    let description = profile
+        .as_ref()
+        .and_then(|profile| profile.info(InfoType::Description, Locale::none()));
+    Ok((
+        SourceInfo {
+            format: match format {
+                ImageFormat::Jpeg => "jpeg",
+                ImageFormat::Png => "png",
+                _ => "tiff",
+            }
+            .into(),
+            encoded_width,
+            encoded_height,
+            width,
+            height,
+            exif_orientation: orientation.to_exif(),
+            bits_per_sample,
+            sample_type: if float { "float" } else { "unsigned_integer" }.into(),
+            alpha: if !color.has_alpha() {
+                "opaque"
+            } else if associated {
+                "associated"
+            } else {
+                "unassociated"
+            }
+            .into(),
+            icc_blake3: icc
+                .as_ref()
+                .map(|bytes| blake3::hash(bytes).to_hex().to_string()),
+            icc_description: description,
+            interpretation: if profile.is_some() {
+                "embedded ICC, relative colorimetric"
+            } else {
+                "assumed sRGB transfer and primaries"
+            }
+            .into(),
+            exif,
+        },
+        Raster {
+            width,
+            height,
+            pixels,
+        },
+    ))
+}
+
+fn transform_input(profile: &Profile, grayscale: bool, pixels: &mut [Pixel]) -> Result<()> {
+    let output = linear_srgb()?;
+    match profile.color_space() {
+        ColorSpaceSignature::RgbData => {
+            let transform: Transform<[f32; 3], [f32; 3]> = Transform::new(
+                profile,
+                PixelFormat::RGB_FLT,
+                &output,
+                PixelFormat::RGB_FLT,
+                Intent::RelativeColorimetric,
+            )
+            .map_err(cms_error)?;
+            convert(pixels, |p| [p[0], p[1], p[2]], &transform);
+        }
+        ColorSpaceSignature::GrayData if grayscale => {
+            let transform: Transform<[f32; 1], [f32; 3]> = Transform::new(
+                profile,
+                PixelFormat::GRAY_FLT,
+                &output,
+                PixelFormat::RGB_FLT,
+                Intent::RelativeColorimetric,
+            )
+            .map_err(cms_error)?;
+            convert(pixels, |p| [p[0]], &transform);
+        }
+        _ => {
+            return Err(Error::new(
+                ErrorCode::Unsupported,
+                "embedded ICC profile does not describe compatible RGB or grayscale samples",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn convert<const N: usize>(
+    pixels: &mut [Pixel],
+    input: impl Fn(&Pixel) -> [f32; N],
+    transform: &Transform<[f32; N], [f32; 3]>,
+) where
+    [f32; N]: bytemuck::Pod,
+{
+    let mut src = Vec::with_capacity(8192);
+    let mut dst = vec![[0.0; 3]; 8192];
+    for chunk in pixels.chunks_mut(8192) {
+        src.clear();
+        src.extend(chunk.iter().map(&input));
+        transform.transform_pixels(&src, &mut dst[..src.len()]);
+        for (p, rgb) in chunk.iter_mut().zip(&dst) {
+            for channel in 0..3 {
+                p[channel] = rgb[channel] * p[3];
+            }
+        }
+    }
+}
+
+fn srgb_to_linear(value: f32) -> f32 {
+    if value < 0.0 {
+        return -srgb_to_linear(-value);
+    }
+    if value <= 0.04045 {
+        value / 12.92
+    } else {
+        ((value + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+pub(crate) fn linear_to_srgb(value: f32) -> f32 {
+    let value = value.clamp(0.0, 1.0);
+    if value <= 0.0031308 {
+        value * 12.92
+    } else {
+        1.055 * value.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transfer_round_trip_preserves_16_bit_steps() {
+        for sample in 0..=65535 {
+            let linear = srgb_to_linear(sample as f32 / 65535.0);
+            assert_eq!((linear_to_srgb(linear) * 65535.0).round() as u32, sample);
+        }
+    }
+    #[test]
+    fn tagged_float_tiff_keeps_linear_samples_above_one() {
+        use image::{ExtendedColorType, ImageEncoder, codecs::tiff::TiffEncoder};
+        let mut file = tempfile::tempfile().unwrap();
+        let mut encoder = TiffEncoder::new(&mut file);
+        encoder
+            .set_icc_profile(linear_srgb().unwrap().icc().unwrap())
+            .unwrap();
+        let samples = [0.25_f32, 0.4, 1.2, -0.08, 0.7, 0.9];
+        encoder
+            .write_image(
+                bytemuck::cast_slice(&samples),
+                2,
+                1,
+                ExtendedColorType::Rgb32F,
+            )
+            .unwrap();
+        let (info, raster) = decode(&mut file).unwrap();
+        assert_eq!(
+            (info.bits_per_sample, info.sample_type.as_str()),
+            (32, "float")
+        );
+        assert!(info.icc_blake3.is_some());
+        for (actual, expected) in raster
+            .pixels
+            .iter()
+            .flat_map(|pixel| &pixel[..3])
+            .zip(samples)
+        {
+            assert!(
+                (actual - expected).abs() < 0.001,
+                "got {actual}, expected {expected}"
+            );
+        }
+    }
+}

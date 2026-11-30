@@ -1,0 +1,19 @@
+[package]
+name = "openretouch"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+openretouch-engine = { path = "../engine" }
+clap = { version = "4.5", features = ["derive", "wrap_help"] }
+serde.workspace = true
+serde_json.workspace = true
+schemars.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+jsonschema = { version = "0.38", default-features = false }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "tiff"] }
+tempfile = "3"

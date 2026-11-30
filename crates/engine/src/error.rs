@@ -1,0 +1,91 @@
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    InvalidArgument,
+    NotFound,
+    AlreadyExists,
+    Unsupported,
+    InvalidProject,
+    InvalidImage,
+    InvalidGraph,
+    RevisionConflict,
+    RequestConflict,
+    SourceModified,
+    OutputCollision,
+    JobConflict,
+    Canceled,
+    Io,
+    Database,
+    Internal,
+}
+
+impl ErrorCode {
+    pub fn exit_status(self) -> i32 {
+        match self {
+            Self::InvalidArgument | Self::InvalidGraph => 2,
+            Self::NotFound => 3,
+            Self::AlreadyExists
+            | Self::RevisionConflict
+            | Self::RequestConflict
+            | Self::OutputCollision
+            | Self::JobConflict => 4,
+            Self::Unsupported => 5,
+            Self::InvalidProject | Self::InvalidImage | Self::SourceModified => 6,
+            Self::Canceled => 7,
+            Self::Io | Self::Database | Self::Internal => 1,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, Serialize, thiserror::Error)]
+#[error("{message}")]
+pub struct Error {
+    pub code: ErrorCode,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<uuid::Uuid>,
+}
+
+impl Error {
+    pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            job_id: None,
+        }
+    }
+}
+
+impl From<std::io::Error> for Error {
+    fn from(error: std::io::Error) -> Self {
+        Self::new(ErrorCode::Io, error.to_string())
+    }
+}
+
+impl From<rusqlite::Error> for Error {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::new(ErrorCode::Database, error.to_string())
+    }
+}
+
+impl From<serde_json::Error> for Error {
+    fn from(error: serde_json::Error) -> Self {
+        Self::new(ErrorCode::Internal, error.to_string())
+    }
+}
+
+impl From<image::ImageError> for Error {
+    fn from(error: image::ImageError) -> Self {
+        let code = match error {
+            image::ImageError::Unsupported(_) => ErrorCode::Unsupported,
+            image::ImageError::IoError(_) => ErrorCode::Io,
+            _ => ErrorCode::InvalidImage,
+        };
+        Self::new(code, error.to_string())
+    }
+}
