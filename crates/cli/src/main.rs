@@ -120,6 +120,11 @@ enum Command {
         #[command(subcommand)]
         command: RetouchCommand,
     },
+    /// Prepare inputs, import alternatives and apply editable external patches.
+    External {
+        #[command(subcommand)]
+        command: ExternalCommand,
+    },
     /// List or change the operations in a photo revision.
     Op {
         #[command(subcommand)]
@@ -185,6 +190,10 @@ enum SchemaName {
     BlemishRepairs,
     UpperArmReshape,
     ContourReshape,
+    ExternalRequest,
+    ExternalManifest,
+    ImportExternal,
+    PatchApplication,
 }
 
 #[derive(Args, Clone, Copy)]
@@ -969,6 +978,85 @@ enum RetouchCommand {
 }
 
 #[derive(Subcommand)]
+enum ExternalCommand {
+    /// Export a pinned image or crop, masks, references, and a coordinate manifest.
+    Prepare { definition: PathBuf },
+    /// Import an external image as an alternative without changing the active revision.
+    Import { definition: PathBuf },
+    /// Show an input manifest and its imported alternatives.
+    Show { preparation: Uuid },
+    /// List saved preparations and alternatives.
+    List,
+    /// Render native, contextual, protection or difference evidence.
+    Compare {
+        preparation: Uuid,
+        #[arg(long = "candidate")]
+        candidates: Vec<Uuid>,
+        #[arg(long, value_enum, default_value_t = ExternalViewArg::Native)]
+        view: ExternalViewArg,
+    },
+    /// Save a review decision without changing the active revision.
+    Decide {
+        preparation: Uuid,
+        candidate: Uuid,
+        #[arg(value_enum)]
+        decision: ExternalDecisionArg,
+    },
+    /// Apply or replace an external patch using a JSON definition and expected revision.
+    Apply { definition: PathBuf },
+    /// Render an accepted patch's actual blend and restoration evidence.
+    Evidence {
+        #[command(flatten)]
+        target: Target,
+        operation: Uuid,
+        #[arg(long, value_enum, default_value_t = ExternalViewArg::Native)]
+        view: ExternalViewArg,
+    },
+    /// Inspect an external patch's dependency state.
+    Inspect {
+        #[command(flatten)]
+        target: Target,
+        operation: Uuid,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum ExternalViewArg {
+    Native,
+    Context,
+    Masks,
+    Difference,
+}
+
+impl From<ExternalViewArg> for ExternalView {
+    fn from(value: ExternalViewArg) -> Self {
+        match value {
+            ExternalViewArg::Native => Self::Native,
+            ExternalViewArg::Context => Self::Context,
+            ExternalViewArg::Masks => Self::Masks,
+            ExternalViewArg::Difference => Self::Difference,
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum ExternalDecisionArg {
+    Pending,
+    Accepted,
+    Rejected,
+}
+
+impl From<ExternalDecisionArg> for CandidateDecision {
+    fn from(value: ExternalDecisionArg) -> Self {
+        match value {
+            ExternalDecisionArg::Pending => Self::Pending,
+            ExternalDecisionArg::Accepted => Self::Accepted,
+            ExternalDecisionArg::Rejected => Self::Rejected,
+        }
+    }
+}
+
+#[derive(Subcommand)]
 enum OpCommand {
     /// Show stable operation IDs and absolute parameters in a revision.
     List {
@@ -1205,6 +1293,7 @@ fn capabilities() -> Capabilities {
             "semantic_waist_reshape",
             "semantic_leg_reshape",
             "semantic_retouch_presets",
+            "external_patch_integration",
         ],
         unsupported: vec![
             "generative_editing",
@@ -1260,6 +1349,11 @@ enum Response {
     Subject(SubjectInspection),
     RetouchReport(RetouchReport),
     Blemishes(BlemishSet),
+    ExternalPreparation(ExternalPreparation),
+    ExternalPreparations(Vec<ExternalPreparation>),
+    ExternalCandidate(ExternalCandidate),
+    ExternalComparison(ExternalComparison),
+    PatchDependency(PatchDependency),
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -1310,6 +1404,10 @@ fn schema(name: SchemaName) -> Result<Response> {
         SchemaName::BlemishRepairs => schema_for!(Vec<BlemishRepair>),
         SchemaName::UpperArmReshape => schema_for!(UpperArmReshape),
         SchemaName::ContourReshape => schema_for!(ContourReshape),
+        SchemaName::ExternalRequest => schema_for!(ExternalRequest),
+        SchemaName::ExternalManifest => schema_for!(ExternalManifest),
+        SchemaName::ImportExternal => schema_for!(ImportExternal),
+        SchemaName::PatchApplication => schema_for!(PatchApplication),
     })?))
 }
 
@@ -1873,6 +1971,57 @@ fn run(cli: Cli) -> Result<Response> {
             guard.expect_revision,
             request,
         )?)),
+        Command::External { command } => match command {
+            ExternalCommand::Prepare { definition } => Ok(Response::ExternalPreparation(
+                open()?.prepare_external(read_json(&definition)?, request)?,
+            )),
+            ExternalCommand::Import { definition } => Ok(Response::ExternalCandidate(
+                open()?.import_external(read_json(&definition)?, request)?,
+            )),
+            ExternalCommand::Show { preparation } => Ok(Response::ExternalPreparation(
+                open()?.external_preparation(preparation)?,
+            )),
+            ExternalCommand::List => Ok(Response::ExternalPreparations(
+                open()?.external_preparations()?,
+            )),
+            ExternalCommand::Compare {
+                preparation,
+                candidates,
+                view,
+            } => Ok(Response::ExternalComparison(open()?.compare_external(
+                preparation,
+                &candidates,
+                view.into(),
+            )?)),
+            ExternalCommand::Evidence {
+                target,
+                operation,
+                view,
+            } => Ok(Response::ExternalComparison(
+                open()?.external_patch_evidence(
+                    &target.photo,
+                    &target.revision,
+                    operation,
+                    view.into(),
+                )?,
+            )),
+            ExternalCommand::Decide {
+                preparation,
+                candidate,
+                decision,
+            } => Ok(Response::ExternalCandidate(open()?.decide_external(
+                preparation,
+                candidate,
+                decision.into(),
+                request,
+            )?)),
+            ExternalCommand::Apply { definition } => Ok(Response::Revision(
+                open()?.apply_external(read_json(&definition)?, request)?,
+            )),
+            ExternalCommand::Inspect { target, operation } => Ok(Response::PatchDependency(
+                open()?.inspect_external_patch(&target.photo, &target.revision, operation)?,
+            )),
+        },
         Command::Op { command } => {
             let mut project = open()?;
             match command {

@@ -35,6 +35,7 @@ Run `openretouch --help`, then `openretouch <command> --help` or `openretouch <c
 | `vision models`, `install`, `check`, `analyze`, `overlay` | Inspect and run explicitly installed local CPU vision models |
 | `subjects show`, `bind-role`, `bind-region`, `correct-laterality` | Review subject evidence and record per-photo confirmations |
 | `masks resolve`, `show`, `list`, `export`, `overlay`, `effective`, `contact` | Resolve, inspect and export persistent soft masks |
+| `external prepare/import/show/list/compare/decide/apply/inspect/evidence` | Exchange image files with external tools and review or apply editable patches |
 | `op list`, `op add`, `op lens-profile`, `op exposure`, `op crop`, `op update`, `op move`, `op remove` | Read or edit a photo’s ordered graph |
 | `references import/list/show/remove`, `samples measure/save/list/show/match` | Manage reference photos, measure colors and apply explicit tone and chroma matching |
 | `presets create/import/export/validate/show/list/apply` | Capture and synchronize reusable global adjustments |
@@ -301,4 +302,33 @@ A native ROI can use a much smaller budget when a previous render has cached the
 OPENRETOUCH_MEMORY_MIB=64 openretouch --project session.orp inspect roi PHOTO \
   --revision original --x 130 --y 125 --width 512 --height 512 \
   --profile display-p3 --metadata camera -o crop.tiff
+```
+
+## Integrate an external image edit
+
+Use a native edit when it solves the problem. For a difficult detail or a different processing technique, prepare inputs in OpenRetouch, run the chosen tool independently and import its result. The [executable example](../examples/external-workflow.sh) exchanges PNGs with ImageMagick. The same commands accept output from a script, editor or image model.
+
+1. Run `schema external-request`. A preparation can identify the original, current or saved revision. Omit `stage` for the final rendered result, use 0 for the developed source, or specify the number of operations to include. Omit both `crop` and `masks` for the full native stage. Provide a stage-pixel `crop` to specify a region or provide `masks` to use the effective target bounds. Optional `padding` expands the crop and clips it at the image edges.
+2. Run `external prepare REQUEST.json --request-id KEY`. Inspect `external show PREPARATION` and open the prepared image, grayscale masks and references from their checksummed paths relative to the project. Default output is tagged 16-bit sRGB PNG with metadata stripped. Use `format: "tiff"` and standard output options for TIFF, a different color profile, or a different bit depth. The exported mask PNGs are 16-bit grayscale with white as coverage. The effective mask combines target, exclusions and protection according to the stored R3 rules. The manifest also lists the individual masks by role. The prepared image includes context. Its effective mask shows where editing is permitted.
+3. Pass those files to the tool you choose. Keep their original coordinate relationship or record the conversion. The preparation manifest records the stage size, crop, source-oriented mapping, color information, source checksum and revision. The mapping uses the same projective and lens conventions as other OpenRetouch artifacts. Liquify has its own stage transform identity, so use its rendered grid for edits made after reshaping.
+4. Run `schema import-external` and `external import IMPORT.json --request-id KEY` for each candidate. The JSON requires `preparation` and `path`. JPEG, PNG, TIFF and supported HEIC images are accepted. OpenRetouch uses the embedded profile and orientation, preserves alpha and stores the normalized pixels in the project. By default the whole candidate maps to the prepared crop. Use `content` to select a rectangle of its oriented pixels and `placement` to select the destination rectangle in the prepared stage grid. The destination must fit the prepared crop. Prepare the whole image when the result can cover the full frame. An optional `label` helps identify results.
+5. Compare with `external compare PREPARATION` at 100% zoom. Use `--candidate UUID` for selected alternatives, `--view context` for the full photograph, `--view masks` for target and protection, and `--view difference` for changed pixels. The returned panel mappings locate each panel on the source. Changed bounds and placement are reported in native stage pixels. Outside-mask and hard-protection counts are deterministic. Boundary brightness and detail differences are visual-quality indicators. Check seams, texture and alignment in the native images.
+6. Use `external decide PREPARATION CANDIDATE accepted|rejected|pending` to record review. The photo changes only after `external apply APPLICATION.json --request-id KEY`, which requires the current `expected_revision`. Use `schema patch-application` to see the fields. `index` selects where to insert the patch. `replace` switches the candidate or settings on an existing operation. Supply `placement` to reposition or rescale the stored candidate. Any new placement must fit the stage. A changed input stage requires explicit `allow_stale` when applying an older candidate.
+7. Use `op update` for strength and enable or disable, and use a revised `external_patch` adjustment or `external apply` with `replace` for masks and blend settings. Imported alpha and independent masks both control coverage. `blend` adds opacity, stage-pixel translation, inward feathering, luminance, color and contrast matching, detail retention and optional screened gradient blending. `blend.restoration` accepts a separate local mask, feather and strength to recover pixels from the prepared input. Keep its target within the prepared crop.
+8. Run `external inspect PHOTO OPERATION` to check dependencies. A changed color or content prefix is `stale`. Integer crops with compatible deformation are `safely_remappable` when the placed patch still fits. Other geometry changes need review and explicit realignment. Use `external evidence PHOTO OPERATION --view masks` to see the active target, protection and restoration in green, red and blue. Historical rendering, undo, redo and offline export all use the saved project assets.
+
+A minimal region request and default import look like this:
+
+```json
+{"photo":"PHOTO","crop":{"x":320,"y":180,"width":180,"height":240},"padding":24}
+```
+
+```json
+{"preparation":"PREPARATION_UUID","path":"/path/to/external-result.png"}
+```
+
+To apply the preferred candidate, provide its ID and the current revision:
+
+```json
+{"preparation":"PREPARATION_UUID","candidate":"CANDIDATE_UUID","expected_revision":"REVISION_UUID","blend":{"feather_pixels":6}}
 ```

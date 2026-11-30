@@ -1,0 +1,1255 @@
+use rayon::prelude::*;
+use rusqlite::Connection;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::{
+    Adjustment, Error, ErrorCode, LocalMask, Operation, Photo, PixelRegion, Project, Rect, Result,
+    color::{Pixel, Raster},
+    model::{Stage, stages},
+    pipeline,
+    project::revision_in,
+    resource, selection,
+};
+
+use super::{ExternalComparison, ExternalPreparation, PatchMeasurements, invalid, store};
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalPatch {
+    pub preparation: Uuid,
+    pub candidate: Uuid,
+    pub placement: Option<PixelRegion>,
+    pub masks: Option<LocalMask>,
+    pub blend: PatchBlend,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PatchBlend {
+    pub opacity: f32,
+    pub luminance_match: f32,
+    pub feather_pixels: f32,
+    pub color_match: f32,
+    pub contrast_match: f32,
+    pub preserve_detail: f32,
+    pub gradient_iterations: u8,
+    pub offset: (i32, i32),
+    pub acknowledge_changed_geometry: bool,
+    pub restoration: Option<PatchRestoration>,
+}
+
+impl Default for PatchBlend {
+    fn default() -> Self {
+        Self {
+            opacity: 1.0,
+            luminance_match: 0.0,
+            feather_pixels: 0.0,
+            color_match: 0.0,
+            contrast_match: 0.0,
+            preserve_detail: 0.0,
+            gradient_iterations: 0,
+            offset: (0, 0),
+            acknowledge_changed_geometry: false,
+            restoration: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PatchRestoration {
+    pub masks: LocalMask,
+    pub strength: f32,
+    #[serde(default)]
+    pub feather_pixels: f32,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PatchApplication {
+    pub preparation: Uuid,
+    pub candidate: Uuid,
+    pub placement: Option<PixelRegion>,
+    pub expected_revision: Uuid,
+    pub index: Option<usize>,
+    pub replace: Option<Uuid>,
+    #[serde(default)]
+    pub allow_stale: bool,
+    pub masks: Option<LocalMask>,
+    #[serde(default)]
+    pub blend: PatchBlend,
+    #[serde(default = "full")]
+    pub strength: f64,
+}
+
+fn full() -> f64 {
+    1.0
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PatchDependency {
+    Valid,
+    Stale,
+    NeedsReview,
+    SafelyRemappable,
+    Realigned,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, JsonSchema, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExternalView {
+    #[default]
+    Native,
+    Context,
+    Masks,
+    Difference,
+}
+
+impl ExternalPatch {
+    pub(crate) fn validate(&self) -> Result<()> {
+        if let Some(masks) = &self.masks {
+            masks.validate()?;
+        }
+        let blend = &self.blend;
+        let fraction = |v| (0.0..=1.0).contains(&v);
+        let feather = |v| (0.0..=512.0).contains(&v);
+        if !feather(blend.feather_pixels)
+            || blend.gradient_iterations > 120
+            || ![
+                blend.color_match,
+                blend.contrast_match,
+                blend.preserve_detail,
+            ]
+            .into_iter()
+            .all(fraction)
+        {
+            return Err(invalid(
+                "invalid patch feather, color, contrast or detail strength",
+            ));
+        }
+        if let Some(restoration) = &blend.restoration {
+            restoration.masks.validate()?;
+            if !fraction(restoration.strength) || !feather(restoration.feather_pixels) {
+                return Err(invalid("invalid restoration strength or feather"));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_refs(&self, db: &Connection, photo: &Photo) -> Result<()> {
+        let job = store::preparation_in(db, self.preparation)?;
+        if job.manifest.photo_id != photo.id {
+            return Err(invalid(
+                "external patch belongs to a different source photo",
+            ));
+        }
+        store::candidate(&job, self.candidate)?;
+        for masks in self
+            .masks
+            .iter()
+            .chain(self.blend.restoration.iter().map(|r| &r.masks))
+        {
+            for id in masks.ids() {
+                selection::check_photo(&selection::mask_in(db, id)?, photo)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn integer_grid_origin(stage: &Stage) -> Option<(i64, i64)> {
+    let grid = stage.geometry;
+    let window = grid.window;
+    (grid.source_transform.is_none()
+        && grid.lens.is_none()
+        && window.width == f64::from(grid.width)
+        && window.height == f64::from(grid.height)
+        && window.x.fract() == 0.0
+        && window.y.fract() == 0.0)
+        .then_some((window.x as i64, window.y as i64))
+}
+
+fn crop_shift(job: &ExternalPreparation, stage: &Stage) -> Option<(i64, i64)> {
+    if job.manifest.deformation_key != stage.deformation_key {
+        return None;
+    }
+    let (from_x, from_y) = job.manifest.integer_grid_origin?;
+    let (to_x, to_y) = integer_grid_origin(stage)?;
+    Some((from_x - to_x, from_y - to_y))
+}
+
+fn positioned(
+    crop: PixelRegion,
+    patch: &ExternalPatch,
+    stage: &Stage,
+    shift: (i64, i64),
+) -> Option<PixelRegion> {
+    let x = i64::from(crop.x) + shift.0 + i64::from(patch.blend.offset.0);
+    let y = i64::from(crop.y) + shift.1 + i64::from(patch.blend.offset.1);
+    (x >= 0
+        && y >= 0
+        && x + i64::from(crop.width) <= i64::from(stage.geometry.width)
+        && y + i64::from(crop.height) <= i64::from(stage.geometry.height))
+    .then_some(PixelRegion {
+        x: x as u32,
+        y: y as u32,
+        ..crop
+    })
+}
+
+fn dependency(
+    job: &ExternalPreparation,
+    placement: PixelRegion,
+    patch: &ExternalPatch,
+    stage: &Stage,
+) -> PatchDependency {
+    let placement = patch.placement.unwrap_or(placement);
+    if job.manifest.mapping.transform_id != stage.transform_id
+        || job.manifest.deformation_key != stage.deformation_key
+    {
+        if crop_shift(job, stage)
+            .and_then(|shift| positioned(placement, patch, stage, shift))
+            .is_some()
+        {
+            PatchDependency::SafelyRemappable
+        } else if patch.blend.acknowledge_changed_geometry {
+            PatchDependency::Realigned
+        } else {
+            PatchDependency::NeedsReview
+        }
+    } else if job.manifest.stage_key != stage.key {
+        PatchDependency::Stale
+    } else {
+        PatchDependency::Valid
+    }
+}
+
+pub(super) fn check_placement(
+    prepared: &ExternalPreparation,
+    placement: PixelRegion,
+    patch: &ExternalPatch,
+    stage: &Stage,
+) -> Result<PixelRegion> {
+    let placement = patch.placement.unwrap_or(placement);
+    if !Rect::from(placement).fits(Rect::from(prepared.manifest.crop)) {
+        return Err(invalid("patch placement must fit the prepared crop"));
+    }
+    let shift = match dependency(prepared, placement, patch, stage) {
+        PatchDependency::SafelyRemappable => crop_shift(prepared, stage).unwrap(),
+        PatchDependency::NeedsReview => {
+            return Err(Error::new(
+                ErrorCode::RetouchNeedsReview,
+                "patch geometry changed; review placement or restore the original stage",
+            ));
+        }
+        _ => (0, 0),
+    };
+    positioned(placement, patch, stage, shift)
+        .ok_or_else(|| invalid("patch placement exceeds the operation input grid"))
+}
+
+pub(crate) fn validate_placement(
+    db: &Connection,
+    photo: &Photo,
+    revision: &crate::Revision,
+    id: Uuid,
+) -> Result<()> {
+    let Some((index, op)) = revision
+        .graph
+        .operations
+        .iter()
+        .enumerate()
+        .find(|(_, op)| op.id == id)
+    else {
+        return Ok(());
+    };
+    if op.enabled
+        && op.strength > 0.0
+        && let Adjustment::ExternalPatch { parameters, .. } = &op.adjustment
+    {
+        let prepared = store::preparation_in(db, parameters.preparation)?;
+        let candidate = store::candidate(&prepared, parameters.candidate)?;
+        let prefix = stages(photo, &revision.graph)?;
+        check_placement(&prepared, candidate.placement, parameters, &prefix[index])?;
+    }
+    Ok(())
+}
+
+pub(crate) fn check_dependencies(
+    project: &Project,
+    photo: &Photo,
+    op: &Operation,
+    prefix: &[Stage],
+) -> Result<()> {
+    let Adjustment::ExternalPatch {
+        parameters: patch, ..
+    } = &op.adjustment
+    else {
+        return Ok(());
+    };
+    patch.validate_refs(&project.db, photo)?;
+    let prepared = store::preparation_in(&project.db, patch.preparation)?;
+    let candidate = store::candidate(&prepared, patch.candidate)?;
+    check_placement(
+        &prepared,
+        candidate.placement,
+        patch,
+        prefix.last().unwrap(),
+    )?;
+    if let Some(masks) = &patch.masks {
+        selection::check_local(&project.db, photo, masks, prefix)?;
+    }
+    if let Some(restoration) = &patch.blend.restoration {
+        selection::check_local(&project.db, photo, &restoration.masks, prefix)?;
+        store::verify(project, prepared.id, &prepared.pinned_input)?;
+    }
+    store::verify(project, prepared.id, &candidate.asset)?;
+    Ok(())
+}
+
+pub(super) fn mask_weights(
+    project: &Project,
+    full: &Raster,
+    stage: &Stage,
+    mask: Option<&LocalMask>,
+) -> Result<Vec<f32>> {
+    if let Some(mask) = mask {
+        selection::sample_local(project, full, stage.geometry, mask)
+    } else {
+        resource::check_pixels(full.width, full.height, 20)?;
+        Ok(vec![1.0; full.pixels.len()])
+    }
+}
+
+pub(super) fn single_mask(
+    project: &Project,
+    full: &Raster,
+    stage: &Stage,
+    target: Uuid,
+) -> Result<Vec<f32>> {
+    mask_weights(
+        project,
+        full,
+        stage,
+        Some(&LocalMask {
+            target,
+            exclusions: vec![],
+            protections: vec![],
+            use_frozen: true,
+            accept_review: true,
+        }),
+    )
+}
+
+pub(super) fn portion(values: &[f32], width: u32, crop: PixelRegion) -> Vec<f32> {
+    (crop.y..crop.y + crop.height)
+        .flat_map(|y| {
+            let start = (y * width + crop.x) as usize;
+            values[start..start + crop.width as usize].iter().copied()
+        })
+        .collect()
+}
+
+fn feather(weights: &mut [f32], width: usize, radius: f32) {
+    if radius == 0.0 {
+        return;
+    }
+    let height = weights.len() / width;
+    let mut distance: Vec<_> = weights
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| {
+            if v == 0.0 {
+                0.0
+            } else {
+                let (x, y) = (i % width, i / width);
+                (x + 1).min(y + 1).min(width - x).min(height - y) as f32
+            }
+        })
+        .collect();
+    for y in 0..height {
+        for x in 0..width {
+            let i = y * width + x;
+            if x > 0 {
+                distance[i] = distance[i].min(distance[i - 1] + 1.0);
+            }
+            if y > 0 {
+                distance[i] = distance[i].min(distance[i - width] + 1.0);
+            }
+        }
+    }
+    for y in (0..height).rev() {
+        for x in (0..width).rev() {
+            let i = y * width + x;
+            if x + 1 < width {
+                distance[i] = distance[i].min(distance[i + 1] + 1.0);
+            }
+            if y + 1 < height {
+                distance[i] = distance[i].min(distance[i + width] + 1.0);
+            }
+        }
+    }
+    weights
+        .iter_mut()
+        .zip(distance)
+        .for_each(|(weight, distance)| {
+            let t = (distance / (radius + 1.0)).min(1.0);
+            *weight *= t * t * (3.0 - 2.0 * t);
+        });
+}
+
+fn candidate_pixels(
+    project: &Project,
+    prepared: &ExternalPreparation,
+    candidate: &super::ExternalCandidate,
+    size: PixelRegion,
+) -> Result<Raster> {
+    let raster = store::pixels(project, prepared.id, &candidate.asset)?;
+    let whole = PixelRegion {
+        x: 0,
+        y: 0,
+        width: raster.width,
+        height: raster.height,
+    };
+    let input = if candidate.content == whole {
+        raster
+    } else {
+        if !Rect::from(candidate.content).fits(Rect::from(whole)) {
+            return Err(Error::new(
+                ErrorCode::InvalidProject,
+                "candidate content does not fit the imported raster",
+            ));
+        }
+        pipeline::region(&raster, candidate.content)
+    };
+    if (input.width, input.height) == (size.width, size.height) {
+        return Ok(input);
+    }
+    // Normalize each RGB channel before the library filter, which bounds float samples to 0–1.
+    let mut ranges = [(0.0_f32, 1.0_f32); 3];
+    for pixel in &input.pixels {
+        for (c, (minimum, maximum)) in ranges.iter_mut().enumerate() {
+            *minimum = minimum.min(pixel[c]);
+            *maximum = maximum.max(pixel[c]);
+        }
+    }
+    let mut pixels = input.pixels;
+    pixels.par_iter_mut().for_each(|pixel| {
+        for (c, &(minimum, maximum)) in ranges.iter().enumerate() {
+            pixel[c] = ((f64::from(pixel[c]) - f64::from(minimum))
+                / (f64::from(maximum) - f64::from(minimum))) as f32;
+        }
+    });
+    let buffer = image::Rgba32FImage::from_raw(
+        input.width,
+        input.height,
+        bytemuck::allocation::cast_vec(pixels),
+    )
+    .ok_or_else(|| invalid("invalid external image grid"))?;
+    let resized = image::imageops::resize(
+        &buffer,
+        size.width,
+        size.height,
+        image::imageops::FilterType::Lanczos3,
+    );
+    let mut pixels: Vec<Pixel> = bytemuck::allocation::cast_vec(resized.into_raw());
+    pixels.par_iter_mut().for_each(|pixel| {
+        for (c, &(minimum, maximum)) in ranges.iter().enumerate() {
+            pixel[c] = (f64::from(minimum)
+                + f64::from(pixel[c]) * (f64::from(maximum) - f64::from(minimum)))
+                as f32;
+        }
+        if pixel[3] == 0.0 {
+            *pixel = [0.0; 4];
+        }
+    });
+    Ok(Raster {
+        width: size.width,
+        height: size.height,
+        pixels,
+    })
+}
+
+fn luminance(pixel: Pixel) -> f32 {
+    0.2627 * pixel[0] + 0.6780 * pixel[1] + 0.0593 * pixel[2]
+}
+
+fn matching(
+    source: &Raster,
+    generated: &Raster,
+    weights: &[f32],
+    blend: &PatchBlend,
+) -> ([f32; 3], f32) {
+    let mut n = 0.0;
+    let (mut source_mean, mut patch_mean) = ([0.0_f64; 3], [0.0_f64; 3]);
+    let (mut sums, mut squares) = ([0.0; 2], [0.0; 2]);
+    for ((&before, &after), &weight) in source.pixels.iter().zip(&generated.pixels).zip(weights) {
+        if weight == 0.0 || before[3] < 0.99 || after[3] < 0.99 {
+            continue;
+        }
+        let w = f64::from(weight);
+        n += w;
+        for c in 0..3 {
+            source_mean[c] += w * f64::from(before[c]);
+            patch_mean[c] += w * f64::from(after[c]);
+        }
+        for (i, luma) in [luminance(before), luminance(after)]
+            .into_iter()
+            .enumerate()
+        {
+            let luma = f64::from(luma);
+            sums[i] += w * luma;
+            squares[i] += w * luma * luma;
+        }
+    }
+    if n < 1.0 {
+        return ([0.0; 3], 1.0);
+    }
+    let sd = |i: usize| (squares[i] / n - (sums[i] / n).powi(2)).max(1e-8).sqrt();
+    let scale = 1.0 + ((sd(0) / sd(1)).clamp(0.5, 2.0) as f32 - 1.0) * blend.contrast_match;
+    let luma_bias =
+        ((sums[0] - sums[1]) / n) * f64::from(blend.luminance_match * (1.0 - blend.color_match));
+    let bias = std::array::from_fn(|c| {
+        (source_mean[c] / n * f64::from(blend.color_match)
+            + patch_mean[c] / n * f64::from(1.0 - blend.color_match - scale)
+            + luma_bias) as f32
+    });
+    (bias, scale)
+}
+
+fn low_pass(raster: &Raster, i: usize, c: usize) -> f32 {
+    let stride = raster.width as usize;
+    let x = i % stride;
+    let y = i / stride;
+    let left = if x > 0 { i - 1 } else { i };
+    let right = if x + 1 < stride { i + 1 } else { i };
+    let above = if y > 0 { i - stride } else { i };
+    let below = if y + 1 < raster.height as usize {
+        i + stride
+    } else {
+        i
+    };
+    (4.0 * raster.pixels[i][c]
+        + raster.pixels[left][c]
+        + raster.pixels[right][c]
+        + raster.pixels[above][c]
+        + raster.pixels[below][c])
+        * 0.125
+}
+
+fn gradient_match(
+    source: &Raster,
+    generated: &mut Raster,
+    weights: &[f32],
+    iterations: u8,
+) -> Result<()> {
+    if iterations == 0 {
+        return Ok(());
+    }
+    let count = weights.len() as u64;
+    if count * u64::from(iterations) > 120_000_000 {
+        return Err(invalid(
+            "gradient blending exceeds its iteration-pixel budget",
+        ));
+    }
+    let w = source.width as usize;
+    let h = source.height as usize;
+    let eligible: Vec<_> = weights
+        .iter()
+        .enumerate()
+        .map(|(i, &weight)| {
+            weight > 0.0
+                && source.pixels[i][3] == 1.0
+                && generated.pixels[i][3] == 1.0
+                && i % w > 0
+                && i % w + 1 < w
+                && i / w > 0
+                && i / w + 1 < h
+        })
+        .collect();
+    let mut solution = source.pixels.clone();
+    let mut next = solution.clone();
+    let screen = 0.35;
+    for _ in 0..iterations {
+        next.par_iter_mut().enumerate().for_each(|(i, out)| {
+            if !eligible[i] {
+                return;
+            }
+            let neighbors = [i - 1, i + 1, i - w, i + w];
+            for (c, channel) in out[..3].iter_mut().enumerate() {
+                let model = generated.pixels[i][c];
+                let guidance: f32 = neighbors
+                    .iter()
+                    .map(|&j| {
+                        let gradient = if generated.pixels[j][3] == 1.0 {
+                            model - generated.pixels[j][c]
+                        } else {
+                            source.pixels[i][c] - source.pixels[j][c]
+                        };
+                        solution[j][c] + gradient
+                    })
+                    .sum();
+                *channel = (screen * model + guidance) / (4.0 + screen);
+            }
+        });
+        std::mem::swap(&mut solution, &mut next);
+    }
+    for (i, &editable) in eligible.iter().enumerate() {
+        if editable {
+            generated.pixels[i] = solution[i];
+        }
+    }
+    Ok(())
+}
+
+fn compose(
+    source: &Raster,
+    generated: &Raster,
+    weights: &[f32],
+    blend: &PatchBlend,
+    restore: Option<(&Raster, &[f32], f32)>,
+    strength: f32,
+) -> Raster {
+    let (bias, scale) = matching(source, generated, weights, blend);
+    let pixels = source
+        .pixels
+        .par_iter()
+        .enumerate()
+        .map(|(i, &base)| {
+            let generated_pixel = generated.pixels[i];
+            let coverage = weights[i] * strength;
+            if coverage == 0.0 {
+                return base;
+            }
+            let alpha = generated_pixel[3].clamp(0.0, 1.0);
+            let (pinned, restore_weight) = restore
+                .map_or(([0.0; 4], 0.0), |(pinned, mask, strength)| {
+                    (pinned.pixels[i], coverage * mask[i] * strength)
+                });
+            if restore_weight == 1.0 {
+                return pinned;
+            }
+            let external_weight = (coverage - restore_weight) * alpha;
+            if external_weight == 0.0 && restore_weight == 0.0 {
+                return base;
+            }
+            let remaining = 1.0 - external_weight - restore_weight;
+            let mut out = [0.0; 4];
+            for c in 0..3 {
+                let external = if external_weight > 0.0 {
+                    let mut channel = generated_pixel[c] / alpha * scale + bias[c];
+                    if blend.preserve_detail > 0.0 && base[3] > 0.0 {
+                        let candidate_detail =
+                            (generated_pixel[c] - low_pass(generated, i, c)) / alpha;
+                        let source_detail = (base[c] - low_pass(source, i, c)) / base[3];
+                        channel +=
+                            (source_detail - candidate_detail * scale) * blend.preserve_detail;
+                    }
+                    channel * external_weight
+                } else {
+                    0.0
+                };
+                out[c] = base[c] * remaining + external + pinned[c] * restore_weight;
+            }
+            out[3] = if base[3] == 1.0 && (restore_weight == 0.0 || pinned[3] == 1.0) {
+                1.0
+            } else {
+                (base[3] * remaining + external_weight + pinned[3] * restore_weight).clamp(0.0, 1.0)
+            };
+            out
+        })
+        .collect();
+    Raster {
+        width: source.width,
+        height: source.height,
+        pixels,
+    }
+}
+
+fn restoration_pixels(
+    project: &Project,
+    prepared: &ExternalPreparation,
+    stage: &Stage,
+    patch: &ExternalPatch,
+    candidate_placement: PixelRegion,
+    area: PixelRegion,
+    mask: &mut [f32],
+) -> Result<Raster> {
+    let saved = store::pixels(project, prepared.id, &prepared.pinned_input)?;
+    let crop = prepared.manifest.crop;
+    let shift = if dependency(prepared, candidate_placement, patch, stage)
+        == PatchDependency::SafelyRemappable
+    {
+        crop_shift(prepared, stage).unwrap()
+    } else {
+        (0, 0)
+    };
+    let x = i64::from(area.x) - shift.0 - i64::from(crop.x);
+    let y = i64::from(area.y) - shift.1 - i64::from(crop.y);
+    let mut out = pipeline::canvas(area.width, area.height)?;
+    for row in 0..area.height {
+        for col in 0..area.width {
+            let (u, v) = (x + i64::from(col), y + i64::from(row));
+            let index = (row * area.width + col) as usize;
+            out.pixels[index] = if (0..i64::from(saved.width)).contains(&u)
+                && (0..i64::from(saved.height)).contains(&v)
+            {
+                saved.pixels[v as usize * saved.width as usize + u as usize]
+            } else {
+                mask[index] = 0.0;
+                [0.0; 4]
+            };
+        }
+    }
+    Ok(out)
+}
+
+fn render_patch(
+    project: &Project,
+    raster: &Raster,
+    stage: &Stage,
+    prepared: &ExternalPreparation,
+    patch: &ExternalPatch,
+    strength: f32,
+) -> Result<(Raster, PixelRegion, Vec<f32>)> {
+    let candidate = store::candidate(prepared, patch.candidate)?;
+    let area = check_placement(prepared, candidate.placement, patch, stage)?;
+    let patch_pixels = u64::from(area.width) * u64::from(area.height);
+    let imported_pixels = u64::from(candidate.asset.width) * u64::from(candidate.asset.height);
+    let scaled = (area.width, area.height) != (candidate.content.width, candidate.content.height);
+    let mut patch_bytes = 64 * patch_pixels + 16 * imported_pixels;
+    if scaled {
+        patch_bytes += 32 * patch_pixels.max(imported_pixels);
+    }
+    if patch.blend.restoration.is_some() {
+        patch_bytes += 24 * patch_pixels + prepared.pinned_input.bytes;
+    }
+    if patch.blend.gradient_iterations > 0 {
+        patch_bytes += 36 * patch_pixels;
+    }
+    resource::check_bytes(20 * raster.pixels.len() as u64 + patch_bytes)?;
+    let mut weights = portion(
+        &mask_weights(project, raster, stage, patch.masks.as_ref())?,
+        raster.width,
+        area,
+    );
+    feather(
+        &mut weights,
+        area.width as usize,
+        patch.blend.feather_pixels,
+    );
+    let mut restoration = None;
+    if let Some(rule) = &patch.blend.restoration {
+        let mut mask = portion(
+            &mask_weights(project, raster, stage, Some(&rule.masks))?,
+            raster.width,
+            area,
+        );
+        feather(&mut mask, area.width as usize, rule.feather_pixels);
+        restoration = Some((
+            restoration_pixels(
+                project,
+                prepared,
+                stage,
+                patch,
+                candidate.placement,
+                area,
+                &mut mask,
+            )?,
+            mask,
+            rule.strength,
+        ));
+    }
+    let source = pipeline::region(raster, area);
+    let mut external = candidate_pixels(project, prepared, candidate, area)?;
+    gradient_match(
+        &source,
+        &mut external,
+        &weights,
+        patch.blend.gradient_iterations,
+    )?;
+    let restore = restoration
+        .as_ref()
+        .map(|(raster, mask, strength)| (raster, mask.as_slice(), *strength));
+    let composite = compose(
+        &source,
+        &external,
+        &weights,
+        &patch.blend,
+        restore,
+        strength * patch.blend.opacity,
+    );
+    Ok((composite, area, weights))
+}
+
+pub(crate) fn apply(
+    project: &Project,
+    raster: &mut Raster,
+    stage: &Stage,
+    op: &Operation,
+) -> Result<()> {
+    let Adjustment::ExternalPatch { parameters, .. } = &op.adjustment else {
+        unreachable!()
+    };
+    let job = store::preparation_in(&project.db, parameters.preparation)?;
+    let (generated, area, _) =
+        render_patch(project, raster, stage, &job, parameters, op.strength as f32)?;
+    pipeline::blit(raster, &generated, area.x, area.y);
+    Ok(())
+}
+
+fn measurements(
+    before: &Raster,
+    after: &Raster,
+    weights: &[f32],
+    hard: &[f32],
+) -> PatchMeasurements {
+    let changes: Vec<_> = before
+        .pixels
+        .iter()
+        .zip(&after.pixels)
+        .map(|(a, b)| if a == b { 0.0 } else { 1.0 })
+        .collect();
+    let mut result = PatchMeasurements {
+        changed_bounds: selection::statistics(&changes, before.width).0,
+        ..Default::default()
+    };
+    let mut boundary = 0_u64;
+    let mut detail = 0.0;
+    for (i, &change) in changes.iter().enumerate() {
+        if change == 0.0 {
+            continue;
+        }
+        result.changed_pixels += 1;
+        result.outside_mask_changes += u64::from(weights[i] == 0.0);
+        result.hard_protection_violations += u64::from(hard[i] > 0.0);
+        let x = i % before.width as usize;
+        let row = before.width as usize;
+        if weights[i] < 0.99
+            || x == 0
+            || x + 1 == row
+            || i < row
+            || i + row >= weights.len()
+            || [i - 1, i + 1, i - row, i + row]
+                .into_iter()
+                .any(|j| weights[j] == 0.0)
+        {
+            result.mean_boundary_delta +=
+                f64::from((luminance(before.pixels[i]) - luminance(after.pixels[i])).abs());
+            boundary += 1;
+        }
+        let old = before.pixels[i][1] - low_pass(before, i, 1);
+        let new = after.pixels[i][1] - low_pass(after, i, 1);
+        detail += f64::from((new - old).abs());
+    }
+    result.mean_boundary_delta /= boundary.max(1) as f64;
+    result.mean_detail_delta = detail / result.changed_pixels.max(1) as f64;
+    result
+}
+
+fn hard_weights(
+    project: &Project,
+    full: &Raster,
+    stage: &Stage,
+    mask: Option<&LocalMask>,
+    area: PixelRegion,
+) -> Result<Vec<f32>> {
+    let mut hard = vec![0.0_f32; area.width as usize * area.height as usize];
+    for rule in mask
+        .into_iter()
+        .flat_map(|mask| &mask.protections)
+        .filter(|rule| rule.mode == crate::ProtectionMode::Hard)
+    {
+        let coverage = portion(
+            &single_mask(project, full, stage, rule.mask)?,
+            full.width,
+            area,
+        );
+        hard.iter_mut()
+            .zip(coverage)
+            .for_each(|(out, v)| *out = out.max(f32::from(v >= 0.5)));
+    }
+    Ok(hard)
+}
+
+impl Project {
+    pub fn apply_external(
+        &mut self,
+        application: PatchApplication,
+        request_id: Option<&str>,
+    ) -> Result<crate::Revision> {
+        self.add_external_patch(application, request_id)
+    }
+
+    pub fn inspect_external_patch(
+        &self,
+        photo: &str,
+        selection: &crate::Selection,
+        operation: Uuid,
+    ) -> Result<PatchDependency> {
+        let photo_info = self.photo(photo)?;
+        let revision = self.revision(photo, selection)?;
+        let (stage, _, patch) = patch_operation(&revision, operation)?;
+        let prepared = store::preparation_in(&self.db, patch.preparation)?;
+        let candidate = store::candidate(&prepared, patch.candidate)?;
+        let prefix = stages(&photo_info, &revision.graph)?;
+        Ok(dependency(
+            &prepared,
+            candidate.placement,
+            patch,
+            &prefix[stage],
+        ))
+    }
+
+    pub fn compare_external(
+        &self,
+        id: Uuid,
+        candidates: &[Uuid],
+        view: ExternalView,
+    ) -> Result<ExternalComparison> {
+        let prepared = self.external_preparation(id)?;
+        let photo = self.photo(&prepared.manifest.photo_id.to_string())?;
+        let revision = revision_in(&self.db, photo.id, prepared.manifest.source_revision)?;
+        let ids = if candidates.is_empty() {
+            prepared.candidates.iter().map(|c| c.id).collect::<Vec<_>>()
+        } else {
+            candidates.to_vec()
+        };
+        if ids.is_empty() && !matches!(view, ExternalView::Masks) {
+            return Err(invalid(
+                "candidate comparison requires at least one imported result",
+            ));
+        }
+        if ids.len() > 10 {
+            return Err(invalid(
+                "comparison supports up to ten candidates at a time",
+            ));
+        }
+        let patch = ExternalPatch {
+            preparation: prepared.id,
+            candidate: ids.first().copied().unwrap_or(Uuid::nil()),
+            placement: None,
+            masks: prepared.masks.clone(),
+            blend: PatchBlend::default(),
+        };
+        self.compare_patch_views(
+            &prepared,
+            &photo,
+            revision,
+            (&patch, &ids, 1.0, prepared.manifest.stage),
+            view,
+            prepared.manifest.crop,
+        )
+    }
+
+    pub fn external_patch_evidence(
+        &self,
+        photo: &str,
+        selection: &crate::Selection,
+        operation: Uuid,
+        view: ExternalView,
+    ) -> Result<ExternalComparison> {
+        let photo_info = self.photo(photo)?;
+        let revision = self.revision(photo, selection)?;
+        let (index, operation, patch) = patch_operation(&revision, operation)?;
+        let strength = if operation.enabled {
+            operation.strength as f32
+        } else {
+            0.0
+        };
+        let patch = patch.clone();
+        let prepared = store::preparation_in(&self.db, patch.preparation)?;
+        let candidate = store::candidate(&prepared, patch.candidate)?;
+        let prefix = stages(&photo_info, &revision.graph)?;
+        check_dependencies(self, &photo_info, operation, &prefix[..=index])?;
+        let area = check_placement(&prepared, candidate.placement, &patch, &prefix[index])?;
+        let ids = [patch.candidate];
+        self.compare_patch_views(
+            &prepared,
+            &photo_info,
+            revision,
+            (&patch, &ids, strength, index),
+            view,
+            area,
+        )
+    }
+
+    fn compare_patch_views(
+        &self,
+        prepared: &ExternalPreparation,
+        photo: &Photo,
+        revision: crate::Revision,
+        (patch, ids, strength, stage_index): (&ExternalPatch, &[Uuid], f32, usize),
+        view: ExternalView,
+        view_area: PixelRegion,
+    ) -> Result<ExternalComparison> {
+        let prefix = stages(photo, &revision.graph)?;
+        let stage = &prefix[stage_index];
+        let (full, mut mapping) = self.render_prefix_scaled(photo, revision, stage_index, None)?;
+        let native = pipeline::region(&full, view_area);
+        let context = matches!(view, ExternalView::Context);
+        let is_masks = matches!(view, ExternalView::Masks);
+        let size = if context {
+            (full.width, full.height)
+        } else {
+            (native.width, native.height)
+        };
+        let count = if is_masks { 2 } else { 1 + ids.len() as u32 };
+        let columns = count.min(2);
+        let rows = count.div_ceil(columns);
+        let mut sheet = pipeline::canvas(size.0 * columns, size.1 * rows)?;
+        pipeline::blit(&mut sheet, if context { &full } else { &native }, 0, 0);
+        let mut panels = vec!["input".into()];
+        let mut statistics = Vec::new();
+        if is_masks {
+            let weights = portion(
+                &mask_weights(self, &full, stage, patch.masks.as_ref())?,
+                full.width,
+                view_area,
+            );
+            let hard = hard_weights(self, &full, stage, patch.masks.as_ref(), view_area)?;
+            let mut restoration = vec![0.0; weights.len()];
+            if let Some(rule) = &patch.blend.restoration {
+                restoration = portion(
+                    &mask_weights(self, &full, stage, Some(&rule.masks))?,
+                    full.width,
+                    view_area,
+                );
+                feather(
+                    &mut restoration,
+                    view_area.width as usize,
+                    rule.feather_pixels,
+                );
+                restoration
+                    .iter_mut()
+                    .zip(&weights)
+                    .for_each(|(r, w)| *r *= rule.strength * w);
+            }
+            let overlay = Raster {
+                width: native.width,
+                height: native.height,
+                pixels: native
+                    .pixels
+                    .iter()
+                    .zip(&weights)
+                    .zip(&hard)
+                    .zip(&restoration)
+                    .map(|(((&p, &w), &h), &r)| {
+                        [
+                            p[0] * 0.5 + h * 0.5,
+                            p[1] * 0.5 + w * 0.5,
+                            p[2] * 0.5 + r * 0.5,
+                            1.0,
+                        ]
+                    })
+                    .collect(),
+            };
+            pipeline::blit(&mut sheet, &overlay, size.0, 0);
+            panels.push("green: effective target; red: hard protection; blue: restoration".into());
+        } else {
+            for (index, id) in ids.iter().enumerate() {
+                let candidate = store::candidate(prepared, *id)?;
+                let patch = ExternalPatch {
+                    candidate: *id,
+                    ..patch.clone()
+                };
+                let (image, area, effective) =
+                    render_patch(self, &full, stage, prepared, &patch, strength)?;
+                let hard = hard_weights(self, &full, stage, patch.masks.as_ref(), area)?;
+                let before = pipeline::region(&full, area);
+                let mut report = measurements(&before, &image, &effective, &hard);
+                if let Some(bounds) = &mut report.changed_bounds {
+                    bounds.x += area.x;
+                    bounds.y += area.y;
+                }
+                report.placement = Some(area);
+                report.candidate_grid = (candidate.content.width, candidate.content.height);
+                report.native_grid = (area.width, area.height);
+                statistics.push(report);
+                let base = if context { &full } else { &native };
+                let mut panel = Raster {
+                    width: base.width,
+                    height: base.height,
+                    pixels: base.pixels.clone(),
+                };
+                let at = if context {
+                    (area.x, area.y)
+                } else {
+                    (area.x - view_area.x, area.y - view_area.y)
+                };
+                if matches!(view, ExternalView::Difference) {
+                    panel.pixels.fill([0.0, 0.0, 0.0, 1.0]);
+                    let diff = Raster {
+                        width: area.width,
+                        height: area.height,
+                        pixels: before
+                            .pixels
+                            .iter()
+                            .zip(&image.pixels)
+                            .map(|(&a, &b)| {
+                                let delta = (luminance(a) - luminance(b)).abs();
+                                [
+                                    (8.0 * delta).min(1.0),
+                                    (2.0 * delta).min(1.0),
+                                    f32::from(a != b) * 0.12,
+                                    1.0,
+                                ]
+                            })
+                            .collect(),
+                    };
+                    pipeline::blit(&mut panel, &diff, at.0, at.1);
+                } else {
+                    pipeline::blit(&mut panel, &image, at.0, at.1);
+                }
+                let i = index as u32 + 1;
+                pipeline::blit(
+                    &mut sheet,
+                    &panel,
+                    size.0 * (i % columns),
+                    size.1 * (i / columns),
+                );
+                panels.push(
+                    candidate
+                        .label
+                        .clone()
+                        .unwrap_or_else(|| candidate.id.to_string()),
+                );
+            }
+        }
+        let artifact = store::png(
+            self,
+            prepared.id,
+            &format!("comparison-{}.png", Uuid::new_v4()),
+            &sheet,
+        )?;
+        if !context {
+            pipeline::crop_mapping(&mut mapping, stage.geometry, view_area)?;
+        }
+        let panel_mappings = (0..count)
+            .map(|i| {
+                let mut panel = mapping.clone();
+                panel.artifact.x = f64::from(size.0 * (i % columns));
+                panel.artifact.y = f64::from(size.1 * (i / columns));
+                panel
+            })
+            .collect();
+        Ok(ExternalComparison {
+            artifact,
+            panels,
+            measurements: statistics,
+            panel_mappings,
+        })
+    }
+}
+
+fn patch_operation(
+    revision: &crate::Revision,
+    operation: Uuid,
+) -> Result<(usize, &Operation, &ExternalPatch)> {
+    let (stage, op) = revision
+        .graph
+        .operations
+        .iter()
+        .enumerate()
+        .find(|(_, op)| op.id == operation)
+        .ok_or_else(|| Error::new(ErrorCode::NotFound, "patch operation was not found"))?;
+    let Adjustment::ExternalPatch { parameters, .. } = &op.adjustment else {
+        return Err(invalid("operation is not an external patch"));
+    };
+    Ok((stage, op, parameters))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fractional_patch_and_pinned_restoration_respect_zero_coverage() {
+        let raster = |v| Raster {
+            width: 3,
+            height: 1,
+            pixels: vec![[v, v, v, 1.0]; 3],
+        };
+        let base = raster(0.25);
+        let generated = raster(0.75);
+        let pinned = raster(0.125);
+        let weights = [0.0, 0.5, 1.0];
+        let out = compose(
+            &base,
+            &generated,
+            &weights,
+            &PatchBlend::default(),
+            Some((&pinned, &[1.0, 0.0, 1.0], 1.0)),
+            0.5,
+        );
+        assert_eq!(out.pixels[0], base.pixels[0]);
+        assert_eq!(out.pixels[1][0], 0.375);
+        assert_eq!(out.pixels[2][0], 0.1875);
+        let report = measurements(&base, &out, &weights, &[1.0, 0.0, 0.0]);
+        assert_eq!(
+            (
+                report.changed_pixels,
+                report.outside_mask_changes,
+                report.hard_protection_violations
+            ),
+            (2, 0, 0)
+        );
+    }
+
+    #[test]
+    fn external_alpha_composites_over_a_transparent_input() {
+        let source = Raster {
+            width: 2,
+            height: 1,
+            pixels: vec![[0.0; 4]; 2],
+        };
+        let external = Raster {
+            width: 2,
+            height: 1,
+            pixels: vec![[0.25, 0.125, 0.0, 0.5]; 2],
+        };
+        let composed = compose(
+            &source,
+            &external,
+            &[0.0, 1.0],
+            &PatchBlend::default(),
+            None,
+            0.5,
+        );
+        assert_eq!(composed.pixels, [[0.0; 4], [0.125, 0.0625, 0.0, 0.25]]);
+    }
+
+    #[test]
+    fn screened_gradient_anchors_protected_samples_and_retains_texture() {
+        let source = Raster {
+            width: 5,
+            height: 5,
+            pixels: vec![[0.25, 0.25, 0.25, 1.0]; 25],
+        };
+        let mut model = Raster {
+            width: 5,
+            height: 5,
+            pixels: vec![[0.5, 0.5, 0.5, 1.0]; 25],
+        };
+        model.pixels[12] = [0.8, 0.8, 0.8, 1.0];
+        let mut weights = vec![0.0; 25];
+        weights[12] = 1.0;
+        gradient_match(&source, &mut model, &weights, 32).unwrap();
+        let result = compose(&source, &model, &weights, &PatchBlend::default(), None, 1.0);
+        assert!(result.pixels[12][0] > 0.5 && result.pixels[12][0] < 0.7);
+        assert_eq!(result.pixels[11], source.pixels[11]);
+    }
+
+    #[test]
+    fn feather_stays_inside_the_effective_mask() {
+        let mut mask = vec![1.0; 25];
+        mask[12] = 0.0;
+        feather(&mut mask, 5, 2.0);
+        assert_eq!(mask[12], 0.0);
+        assert!(mask[7] < mask[6]);
+        assert!(mask[7] < 1.0);
+    }
+}

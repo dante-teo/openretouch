@@ -1,0 +1,157 @@
+pub(crate) mod patch;
+pub(crate) mod store;
+
+use std::path::PathBuf;
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::{Error, ErrorCode, ExportOptions, LocalMask, Mapping, PixelRegion, Selection};
+
+pub use patch::{
+    ExternalPatch, ExternalView, PatchApplication, PatchBlend, PatchDependency, PatchRestoration,
+};
+
+fn invalid(message: impl Into<String>) -> Error {
+    Error::new(ErrorCode::InvalidArgument, message)
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalRequest {
+    pub photo: String,
+    #[serde(default)]
+    pub revision: Selection,
+    pub stage: Option<usize>,
+    pub masks: Option<LocalMask>,
+    pub crop: Option<PixelRegion>,
+    #[serde(default)]
+    pub padding: u32,
+    #[serde(default)]
+    pub references: Vec<PathBuf>,
+    #[serde(default)]
+    pub format: ExternalFormat,
+    #[serde(default)]
+    pub output: ExportOptions,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, JsonSchema, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExternalFormat {
+    #[default]
+    Png,
+    Tiff,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+pub struct ExternalAsset {
+    pub path: PathBuf,
+    pub blake3: String,
+    pub width: u32,
+    pub height: u32,
+    pub bytes: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
+pub struct ExternalManifest {
+    pub version: u32,
+    pub photo_id: Uuid,
+    pub source_blake3: String,
+    pub source_revision: Uuid,
+    pub stage: usize,
+    pub stage_key: String,
+    pub crop: PixelRegion,
+    pub stage_size: (u32, u32),
+    pub integer_grid_origin: Option<(i64, i64)>,
+    pub deformation_key: Option<String>,
+    pub padding: u32,
+    pub mapping: Mapping,
+    pub image: ExternalAsset,
+    pub effective_mask: ExternalAsset,
+    pub masks: Vec<ExternalMaskAsset>,
+    pub references: Vec<ExternalAsset>,
+    pub format: ExternalFormat,
+    pub profile: crate::ProfileInfo,
+    pub bit_depth: u8,
+    pub manifest_path: PathBuf,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
+pub struct ExternalMaskAsset {
+    pub mask_id: Uuid,
+    pub role: ExternalMaskRole,
+    pub asset: ExternalAsset,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExternalMaskRole {
+    Target,
+    Exclusion,
+    HardProtection,
+    SoftProtection,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, JsonSchema, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CandidateDecision {
+    #[default]
+    Pending,
+    Accepted,
+    Rejected,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImportExternal {
+    pub preparation: Uuid,
+    pub path: PathBuf,
+    pub label: Option<String>,
+    /// The candidate content rectangle, in oriented input pixels.
+    pub content: Option<PixelRegion>,
+    /// Where to place the candidate content on the prepared stage grid.
+    pub placement: Option<PixelRegion>,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
+pub struct ExternalCandidate {
+    pub id: Uuid,
+    pub label: Option<String>,
+    pub asset: ExternalAsset,
+    pub source_blake3: String,
+    pub source: crate::SourceInfo,
+    pub content: PixelRegion,
+    pub placement: PixelRegion,
+    pub decision: CandidateDecision,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
+pub struct ExternalPreparation {
+    pub id: Uuid,
+    pub manifest: ExternalManifest,
+    pub masks: Option<LocalMask>,
+    pub candidates: Vec<ExternalCandidate>,
+    pub(crate) pinned_input: ExternalAsset,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
+pub struct ExternalComparison {
+    pub artifact: ExternalAsset,
+    pub panels: Vec<String>,
+    pub panel_mappings: Vec<Mapping>,
+    pub measurements: Vec<PatchMeasurements>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, JsonSchema, Serialize)]
+pub struct PatchMeasurements {
+    pub changed_pixels: u64,
+    pub outside_mask_changes: u64,
+    pub hard_protection_violations: u64,
+    pub changed_bounds: Option<PixelRegion>,
+    pub placement: Option<PixelRegion>,
+    pub mean_boundary_delta: f64,
+    pub mean_detail_delta: f64,
+    pub candidate_grid: (u32, u32),
+    pub native_grid: (u32, u32),
+}

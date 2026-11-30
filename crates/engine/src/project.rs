@@ -15,7 +15,7 @@ use uuid::Uuid;
 use crate::{color, model::stages, *};
 
 const APPLICATION_ID: u32 = 0x4f52_4554;
-const SCHEMA_VERSION: u32 = 7;
+const SCHEMA_VERSION: u32 = 8;
 const PHOTO_COLUMNS: &str = "id, short_id, name, source_path, mode, asset_hash, rating, flag, source_json, initial, current, raw_json";
 
 const MIGRATIONS: &[&str] = &[
@@ -55,6 +55,7 @@ const MIGRATIONS: &[&str] = &[
      CREATE TABLE vision_installations (id TEXT PRIMARY KEY, record TEXT NOT NULL);
      CREATE TABLE subject_roles (photo_id TEXT NOT NULL REFERENCES photos(id), name TEXT NOT NULL, subject_id TEXT NOT NULL REFERENCES vision_subjects(id), PRIMARY KEY(photo_id,name));",
     "CREATE TABLE blemish_sets (id TEXT PRIMARY KEY, photo_id TEXT NOT NULL REFERENCES photos(id), revision_id TEXT NOT NULL REFERENCES revisions(id), record TEXT NOT NULL);",
+    "CREATE TABLE external_preparations (id TEXT PRIMARY KEY, photo_id TEXT NOT NULL REFERENCES photos(id), record TEXT NOT NULL);",
 ];
 
 pub struct Project {
@@ -548,6 +549,7 @@ impl Project {
                 format!("database integrity or foreign key check failed: {integrity}"),
             ));
         }
+        crate::external::store::validate_assets(self, &tx)?;
         let mut checked_revisions = 0;
         let mut photos = tx.prepare(&format!("SELECT {PHOTO_COLUMNS} FROM photos"))?;
         for photo in photos.query_map([], row_photo)? {
@@ -1006,12 +1008,33 @@ impl Project {
         key: &str,
     ) -> Result<Revision> {
         edit.validate_numbers()?;
+        let edited_id = match &edit {
+            Edit::Move { id, .. } | Edit::Update { id, .. } => Some(*id),
+            _ => None,
+        };
+        let added_patch = matches!(
+            &edit,
+            Edit::Add {
+                adjustment: Adjustment::ExternalPatch { .. },
+                ..
+            }
+        );
         self.mutation(request, key, |tx| {
             let photo = photo_in(tx, id)?;
             check_expected(&photo, expected)?;
             let mut revision = revision_in(tx, photo.id, photo.current_revision)?;
+            let previous_count = revision.graph.operations.len();
+            let insertion = match &edit {
+                Edit::Add { index, .. } => index.unwrap_or(previous_count),
+                _ => 0,
+            };
             revision.graph.edit(&photo, revision.id, edit)?;
             crate::selection::validate_local_refs(tx, &photo, &revision)?;
+            if let Some(id) =
+                edited_id.or_else(|| added_patch.then(|| revision.graph.operations[insertion].id))
+            {
+                crate::external::patch::validate_placement(tx, &photo, &revision, id)?;
+            }
             commit_revision(tx, revision)
         })
     }
@@ -1146,7 +1169,8 @@ mod tests {
         project
             .db
             .execute_batch(
-                "DROP TABLE blemish_sets;
+                "DROP TABLE external_preparations;
+                 DROP TABLE blemish_sets;
                  DROP TABLE subject_roles;
                  DROP TABLE subject_regions;
                  DROP TABLE subject_laterality;

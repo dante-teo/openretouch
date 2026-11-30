@@ -1,6 +1,6 @@
 ---
 name: photo-retoucher
-description: Develop RAW, resolve and protect local selections, retouch portraits, and edit, compare, synchronize and export photographs with the OpenRetouch CLI and persistent .orp projects.
+description: Develop RAW, resolve and protect local selections, retouch portraits, integrate external patches, and edit, compare, synchronize and export photographs with the OpenRetouch CLI and persistent .orp projects.
 ---
 
 # Photo Retoucher
@@ -33,6 +33,13 @@ Use `openretouch --json` for every machine call. If the executable is unavailabl
 3. Assign independent skin corrections and strengths to the face, neck, chest, shoulders and arms that need changes. Sample a representative regional Oklab reference. Use `chroma_match` for color differences and a separate tonal operation when the light also needs adjustment. Inspect low and high frequency views before selecting a smoothing scale. Use subtle local dodge or burn on small tonal distractions.
 4. For liquify, author bounded strokes and a transition mask with explicit hard protections. Inspect the grid and displacement view and compare with the image at native resolution. A rejected field needs a smaller displacement or a different support transition. Use `retouch reshape` with `schema contour-reshape` for a visible cheek/jaw, waist, thigh or lower-leg contour. Use `retouch upper-arm` for an arm. Confirm laterality for limbs and place points on the visible edge with native-resolution evidence. Verify the measured motion and anchors with the report, the landmark overlay and the paired crop. Before shaping another disjoint region, set `stage` in the mask request to the operation count from `op list PHOTO` and draw the masks on that native stage. Hidden background detail remains unknown.
 5. Run `retouch report PHOTO OP --revision REV` and `retouch inspect PHOTO OP --revision REV --roi X,Y,W,H -o NEW.png`. Use the `effect` view for retouch coverage and the `donors` view for a same-photo point donor. The report lists ranked automatic donor candidates. The saved point donor is in `op list`. Inspect native changes and then the full rendered image. If upstream edits produce `stale_retouch`, inspect the changed prefix before updating the parameters to re-anchor. For consistency across photos bind the same role per photo and use semantic retouch preset slots with `presets synchronize`. Inspect each mask and keep per-photo overrides. Preserve the accepted revision when exporting.
+
+## Integrate an external result
+
+1. Use native retouching when it is sufficient. For a difficult repair, use `schema external-request` and `external prepare` to export the pinned input, exact crop, masks, references and coordinate manifest. Resolve a narrow target, protect features that must remain unchanged and confirm the image grid after earlier edits.
+2. Choose and run an external tool independently. Give it the files listed in the preparation's manifest. Record any change to result size, orientation or placement. Use `schema import-external` and `external import` to save each alternative without changing the photo.
+3. Review `external compare` at native size and in context. Check boundaries and texture visually. Use the difference view and confirm zero hard-protection and outside-mask changes. Keep rejected alternatives available if another iteration is needed.
+4. Use `schema patch-application` and `external apply` with the current expected revision. Adjust operation strength, opacity, feathering or alignment locally. Use a separate restoration mask to restore fine detail from the pinned stage. Confirm dependency state and inspect evidence before exporting the approved revision.
 
 ## Handle failures
 

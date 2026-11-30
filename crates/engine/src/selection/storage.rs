@@ -197,6 +197,10 @@ pub(crate) fn validate_local_refs(
                 crate::retouch::validate_refs(db, photo, parameters)?;
                 masks.as_ref()
             }
+            Adjustment::ExternalPatch { parameters, .. } => {
+                parameters.validate_refs(db, photo)?;
+                None
+            }
             _ => None,
         };
         if let Some(masks) = masks {
@@ -315,7 +319,7 @@ pub(crate) fn sample_local(
     Ok(out)
 }
 
-pub(super) fn statistics(values: &[f32], width: u32) -> (Option<PixelRegion>, u64, f64) {
+pub(crate) fn statistics(values: &[f32], width: u32) -> (Option<PixelRegion>, u64, f64) {
     let (left, top, right, bottom, nonzero, sum) =
         values.chunks_exact(width as usize).enumerate().fold(
             (usize::MAX, usize::MAX, 0, 0, 0_u64, 0.0_f64),

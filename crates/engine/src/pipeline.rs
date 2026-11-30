@@ -123,7 +123,7 @@ fn cache_stage(directory: &Path, stage: &Stage, raster: &Raster) {
     let _ = write();
 }
 
-fn region(raster: &Raster, roi: PixelRegion) -> Raster {
+pub(crate) fn region(raster: &Raster, roi: PixelRegion) -> Raster {
     let mut pixels = Vec::with_capacity(roi.width as usize * roi.height as usize);
     for y in roi.y..roi.y + roi.height {
         let start = y as usize * raster.width as usize + roi.x as usize;
@@ -250,7 +250,11 @@ pub(crate) fn label(canvas: &mut Raster, label: &str, x: u32, y: u32) {
     }
 }
 
-fn crop_mapping(mapping: &mut Mapping, geometry: Geometry, roi: PixelRegion) -> Result<()> {
+pub(crate) fn crop_mapping(
+    mapping: &mut Mapping,
+    geometry: Geometry,
+    roi: PixelRegion,
+) -> Result<()> {
     if !Rect::from(roi).fits(mapping.artifact) {
         return Err(error(
             ErrorCode::InvalidArgument,
@@ -406,6 +410,7 @@ impl Project {
             }
             if stages[index].key != stages[index + 1].key {
                 crate::retouch::check_dependencies(self, photo, op, &stages[..=index])?;
+                crate::external::patch::check_dependencies(self, photo, op, &stages[..=index])?;
             }
         }
         let final_stage = &stages[stages.len() - 1];
@@ -557,6 +562,9 @@ impl Project {
                 }
                 Adjustment::Retouch { .. } => {
                     crate::retouch::apply(self, photo, &mut raster, op)?;
+                }
+                Adjustment::ExternalPatch { .. } => {
+                    crate::external::patch::apply(self, &mut raster, previous, op)?;
                 }
                 Adjustment::Exposure { ev } => {
                     adjustment::apply_exposure(&mut raster, *ev, op.strength, None);

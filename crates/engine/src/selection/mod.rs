@@ -10,7 +10,7 @@ use uuid::Uuid;
 use crate::{CoordinateSystem, Error, ErrorCode, PixelRegion, Point, Rect, Result, Selection};
 
 pub(crate) use storage::{
-    check_local, check_photo, load, mask_in, mask_mapping, sample, sample_local,
+    check_local, check_photo, load, mask_in, mask_mapping, sample, sample_local, statistics,
     validate_local_refs,
 };
 

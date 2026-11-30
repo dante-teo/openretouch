@@ -1973,3 +1973,348 @@ fn retouch_blemishes_require_selection_and_warp_rejects_unsafe_fields() {
         "retouch_needs_review"
     );
 }
+
+#[test]
+fn external_regional_candidates_preserve_protection_and_render_after_file_removal() {
+    use serde_json::json;
+
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path();
+    let project = root.join("external.orp");
+    let source = root.join("original.png");
+    let alternative = root.join("external-result.png");
+    let definition = root.join("definition.json");
+    ImageBuffer::from_fn(40, 32, |x, y| {
+        Rgba([50 + x as u8, 60 + y as u8, 100, 255_u8])
+    })
+    .save(&source)
+    .unwrap();
+    ImageBuffer::from_pixel(16, 16, Rgba([190_u8, 140, 85, 255]))
+        .save(&alternative)
+        .unwrap();
+    let write = |value: Value| fs::write(&definition, serde_json::to_vec(&value).unwrap()).unwrap();
+    ok(&project, &["project", "create"]);
+    let imported = ok(&project, &["import", as_path(&source)]);
+    let photo = as_str(&imported[0]["short_id"]);
+    let base = ok(&project, &["op", "exposure", photo, "--ev", "0.25"]);
+    let base = as_str(&base["id"]);
+    let mask = |x, y, width, height| {
+        write(
+            json!({"definition":{"type":"rectangle","rect":{"x":x,"y":y,"width":width,"height":height}}}),
+        );
+        ok(&project, &["masks", "resolve", photo, as_path(&definition)])["mask"]["id"].clone()
+    };
+    let target = mask(10, 8, 10, 9);
+    let hard = mask(12, 8, 2, 9);
+    let detail = mask(16, 10, 2, 3);
+    let excluded = mask(19, 15, 1, 2);
+    write(
+        json!({"photo":photo, "revision":{"type":"revision","id":base},"stage":1,"padding":2,
+            "format":"tiff","output":{"bits":16},"references":[source],"masks":{
+                "target":target, "exclusions":[excluded], "protections":[{"mask":hard,"mode":"hard","strength":1.0}]
+            }
+        }),
+    );
+    let preparation = ok(
+        &project,
+        &[
+            "external",
+            "prepare",
+            as_path(&definition),
+            "--request-id",
+            "prepare",
+        ],
+    );
+    assert_eq!(
+        preparation,
+        ok(
+            &project,
+            &[
+                "external",
+                "prepare",
+                as_path(&definition),
+                "--request-id",
+                "prepare"
+            ]
+        )
+    );
+    let id = as_str(&preparation["id"]);
+    let manifest = &preparation["manifest"];
+    assert_eq!(
+        manifest["crop"],
+        json!({"x":8,"y":6,"width":14,"height":13})
+    );
+    assert_eq!(manifest["source_revision"], base);
+    assert_eq!(manifest["bit_depth"], 16);
+    assert_eq!(
+        manifest["mapping"]["source"],
+        json!({"x":8.0,"y":6.0,"width":14.0,"height":13.0})
+    );
+    assert_eq!(manifest["references"][0]["width"], 40);
+    let mask_file = project.join(as_str(&manifest["effective_mask"]["path"]));
+    let weights = image::open(mask_file).unwrap().to_luma16();
+    assert_eq!(weights.get_pixel(4, 2).0[0], 0);
+    assert_eq!(weights.get_pixel(2, 2).0[0], u16::MAX);
+    assert_eq!(weights.get_pixel(11, 9).0[0], 0);
+    assert_eq!(manifest["masks"][2]["role"], "hard_protection");
+    assert_eq!(
+        serde_json::from_slice::<Value>(
+            &fs::read(project.join(as_str(&manifest["manifest_path"]))).unwrap()
+        )
+        .unwrap(),
+        *manifest
+    );
+
+    write(json!({"preparation":id,"path":alternative,"label":"external candidate"}));
+    let candidate = ok(
+        &project,
+        &[
+            "external",
+            "import",
+            as_path(&definition),
+            "--request-id",
+            "import",
+        ],
+    );
+    assert_eq!(
+        candidate,
+        ok(
+            &project,
+            &[
+                "external",
+                "import",
+                as_path(&definition),
+                "--request-id",
+                "import"
+            ]
+        )
+    );
+    let candidate = as_str(&candidate["id"]);
+    write(
+        json!({"preparation":id,"path":alternative,"content":{"x":1,"y":1,"width":8,"height":8},
+            "placement":{"x":10,"y":8,"width":10,"height":9},"label":"other candidate"
+        }),
+    );
+    let alternate = ok(&project, &["external", "import", as_path(&definition)]);
+    let alternate = as_str(&alternate["id"]);
+    write(
+        json!({"preparation":id,"path":alternative,"placement":{"x":10,"y":8,"width":32,"height":9}}),
+    );
+    assert_eq!(
+        invoke(&project, &["external", "import", as_path(&definition)], 2)["error"]["code"],
+        "invalid_argument"
+    );
+    fs::remove_file(alternative).unwrap();
+    assert_eq!(
+        ok(&project, &["photos", "show", photo])["current_revision"],
+        base
+    );
+    let comparison = ok(&project, &["external", "compare", id, "--view", "context"]);
+    assert_eq!(comparison["artifact"]["width"], 80);
+    assert_eq!(comparison["measurements"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        comparison["measurements"][1]["candidate_grid"],
+        json!([8, 8])
+    );
+    assert_eq!(
+        comparison["measurements"][1]["hard_protection_violations"],
+        0
+    );
+    ok(&project, &["external", "decide", id, alternate, "rejected"]);
+    assert_eq!(
+        ok(&project, &["external", "show", id])["candidates"][1]["decision"],
+        "rejected"
+    );
+
+    let before = root.join("before.png");
+    let accepted = root.join("accepted.png");
+    let restored = root.join("restored.png");
+    ok(
+        &project,
+        &["export", photo, "--revision", base, "-o", as_path(&before)],
+    );
+    write(
+        json!({"preparation":id,"candidate":candidate,"expected_revision":base,"blend":{"feather_pixels":1.0}}),
+    );
+    let applied = ok(
+        &project,
+        &[
+            "external",
+            "apply",
+            as_path(&definition),
+            "--request-id",
+            "apply",
+        ],
+    );
+    assert_eq!(
+        applied,
+        ok(
+            &project,
+            &[
+                "external",
+                "apply",
+                as_path(&definition),
+                "--request-id",
+                "apply"
+            ]
+        )
+    );
+    let op = as_str(&applied["graph"]["operations"][1]["id"]);
+    assert_eq!(ok(&project, &["external", "inspect", photo, op]), "valid");
+    ok(&project, &["export", photo, "-o", as_path(&accepted)]);
+    let old = image::open(&before).unwrap().to_rgba16();
+    let current = image::open(&accepted).unwrap().to_rgba16();
+    let mut changed = 0;
+    for (x, y, pixel) in old.enumerate_pixels() {
+        if pixel != current.get_pixel(x, y) {
+            assert!((10..20).contains(&x) && (8..17).contains(&y) && !(12..14).contains(&x));
+            assert!(!(x == 19 && (15..17).contains(&y)));
+            changed += 1;
+        }
+    }
+    assert!(changed > 0);
+
+    write(
+        json!({"preparation":id,"candidate":alternate,"expected_revision":applied["id"],
+            "replace":op,"blend":{"restoration":{"masks":{"target":detail},"strength":1.0}}
+        }),
+    );
+    let refined = ok(&project, &["external", "apply", as_path(&definition)]);
+    assert_eq!(refined["graph"]["operations"][1]["id"], op);
+    ok(&project, &["export", photo, "-o", as_path(&restored)]);
+    let restored = image::open(restored).unwrap().to_rgba16();
+    assert_eq!(old.get_pixel(16, 10), restored.get_pixel(16, 10));
+    assert_ne!(current.get_pixel(16, 10), restored.get_pixel(16, 10));
+    let evidence = ok(
+        &project,
+        &["external", "evidence", photo, op, "--view", "difference"],
+    );
+    assert_eq!(evidence["measurements"][0]["outside_mask_changes"], 0);
+    assert_eq!(evidence["panel_mappings"][1]["artifact"]["x"], 10.0);
+
+    let half = ok(
+        &project,
+        &[
+            "op",
+            "update",
+            photo,
+            op,
+            "--strength",
+            "0.5",
+            "--expect-revision",
+            as_str(&refined["id"]),
+        ],
+    );
+    ok(
+        &project,
+        &[
+            "history",
+            "undo",
+            photo,
+            "--expect-revision",
+            as_str(&half["id"]),
+        ],
+    );
+    assert_eq!(
+        ok(
+            &project,
+            &[
+                "history",
+                "redo",
+                photo,
+                "--expect-revision",
+                as_str(&refined["id"])
+            ]
+        )["id"],
+        half["id"]
+    );
+    let upstream = as_str(&applied["graph"]["operations"][0]["id"]);
+    let stale = ok(
+        &project,
+        &["op", "update", photo, upstream, "--strength", "0.8"],
+    );
+    assert_eq!(ok(&project, &["external", "inspect", photo, op]), "stale");
+    write(
+        json!({"preparation":id,"candidate":alternate,"expected_revision":stale["id"],"replace":op}),
+    );
+    assert_eq!(
+        invoke(&project, &["external", "apply", as_path(&definition)], 4)["error"]["code"],
+        "retouch_needs_review"
+    );
+    ok(
+        &project,
+        &[
+            "op", "crop", photo, "--x", "2", "--y", "2", "--width", "32", "--height", "28",
+            "--index", "1",
+        ],
+    );
+    assert_eq!(
+        ok(&project, &["external", "inspect", photo, op]),
+        "safely_remappable"
+    );
+
+    let moved = root.join("moved.orp");
+    fs::rename(project, &moved).unwrap();
+    let historical = root.join("historical.png");
+    ok(
+        &moved,
+        &[
+            "export",
+            photo,
+            "--revision",
+            as_str(&applied["id"]),
+            "-o",
+            as_path(&historical),
+        ],
+    );
+    assert_eq!(image::open(historical).unwrap().to_rgba16(), current);
+    ok(&moved, &["project", "validate"]);
+}
+
+#[test]
+fn external_full_frame_import_uses_oriented_alpha_and_independent_opacity() {
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("full.orp");
+    let base = dir.path().join("base.png");
+    let candidate = dir.path().join("alpha.png");
+    let result = dir.path().join("result.png");
+    let args = dir.path().join("args.json");
+    ImageBuffer::from_pixel(16, 16, Rgba([90_u8, 90, 90, 255]))
+        .save(&base)
+        .unwrap();
+    ImageBuffer::from_fn(8, 8, |x, _| {
+        Rgba([210_u8, 40, 60, if x > 3 { 255 } else { 0 }])
+    })
+    .save(&candidate)
+    .unwrap();
+    let write = |data: Value| fs::write(&args, serde_json::to_vec(&data).unwrap()).unwrap();
+    ok(&root, &["project", "create"]);
+    let source = ok(&root, &["import", as_path(&base)]);
+    let photo = as_str(&source[0]["short_id"]);
+    write(json!({"photo":photo,"revision":{"type":"original"}}));
+    let prepared = ok(&root, &["external", "prepare", as_path(&args)]);
+    let id = as_str(&prepared["id"]);
+    assert_eq!(
+        prepared["manifest"]["crop"],
+        json!({"x":0,"y":0,"width":16,"height":16})
+    );
+    write(json!({"preparation":id,"path":candidate}));
+    let candidate = ok(&root, &["external", "import", as_path(&args)]);
+    write(
+        json!({"preparation":id,"candidate":candidate["id"],"expected_revision":source[0]["current_revision"],
+        "strength":0.5,"blend":{"opacity":0.5}}),
+    );
+    let revision = ok(&root, &["external", "apply", as_path(&args)]);
+    let operation = &revision["graph"]["operations"][0];
+    assert_eq!(operation["strength"], 0.5);
+    assert_eq!(
+        operation["adjustment"]["parameters"]["blend"]["opacity"],
+        0.5
+    );
+    ok(&root, &["export", photo, "-o", as_path(&result)]);
+    let actual = image::open(result).unwrap().to_rgb8();
+    assert_eq!(actual.get_pixel(0, 6).0, [90, 90, 90]);
+    assert!((110..155).contains(&actual.get_pixel(15, 6).0[0]));
+}

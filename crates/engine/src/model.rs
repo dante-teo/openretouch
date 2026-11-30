@@ -350,6 +350,12 @@ pub enum Adjustment {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         group: Option<Uuid>,
     },
+    ExternalPatch {
+        #[serde(default = "operation_version")]
+        #[schemars(range(min = 1, max = 1))]
+        version: u32,
+        parameters: crate::ExternalPatch,
+    },
     Localized {
         #[serde(default = "operation_version")]
         #[schemars(range(min = 1, max = 1))]
@@ -396,6 +402,13 @@ impl Adjustment {
                     masks.validate()?;
                 }
                 parameters.validate(masks.as_ref())
+            }
+            Self::ExternalPatch {
+                version,
+                parameters,
+            } => {
+                validate_operation_version(*version, "external patch")?;
+                parameters.validate()
             }
             Self::Localized {
                 version,
@@ -551,7 +564,7 @@ impl Edit {
             Some(Adjustment::Crop { rect }) => [rect.x, rect.y, rect.width, rect.height]
                 .into_iter()
                 .all(f64::is_finite),
-            Some(value @ Adjustment::Retouch { .. }) => {
+            Some(value @ (Adjustment::Retouch { .. } | Adjustment::ExternalPatch { .. })) => {
                 value.validate_parameters(strength.unwrap_or(1.0))?;
                 true
             }
@@ -844,6 +857,7 @@ pub(crate) struct Stage {
     pub(crate) key: String,
     pub(crate) transform_id: String,
     pub(crate) step: Option<Homography>,
+    pub(crate) deformation_key: Option<String>,
 }
 
 pub(crate) fn base_stage(photo: &Photo, raw_develop: Option<&crate::RawDevelopment>) -> Stage {
@@ -870,6 +884,7 @@ pub(crate) fn base_stage(photo: &Photo, raw_develop: Option<&crate::RawDevelopme
             lens: None,
         },
         step: None,
+        deformation_key: None,
         transform_id: geometry_key(Rect::image(width, height), width, height),
         key,
     }
@@ -1031,9 +1046,10 @@ fn operation_stage(previous: &Stage, op: &Operation) -> Result<Stage> {
                 let key =
                     serde_json::to_vec(&(&previous.transform_id, &op.adjustment, op.strength))?;
                 stage.transform_id = blake3::hash(&key).to_hex().to_string();
+                stage.deformation_key = Some(stage.transform_id.clone());
             }
         }
-        Adjustment::Retouch { .. } => {}
+        Adjustment::Retouch { .. } | Adjustment::ExternalPatch { .. } => {}
         Adjustment::Photographic { parameters, .. } | Adjustment::Localized { parameters, .. } => {
             active &= !parameters.neutral()
         }
