@@ -1,6 +1,7 @@
 //! Source-grid portrait edits. Each pass reads its immutable input before publishing a patch.
 mod blemish;
 mod brush;
+mod contour;
 mod evidence;
 mod inpaint;
 mod repair;
@@ -23,9 +24,12 @@ use crate::{
 
 pub use blemish::*;
 pub use brush::{Brush, BrushPoint, Stroke};
+pub use contour::{ContourGeometry, ContourMeasurement, ContourReshape, LegSegment, ReshapeRegion};
 pub use evidence::RetouchView;
 pub use repair::{Donor, DonorSource, RepairStroke};
-pub use reshape::{ArmGeometry, ArmMeasurement, BodySide, UpperArmReshape};
+pub use reshape::{
+    AnatomyGeometry, AnatomyMeasurement, ArmGeometry, ArmMeasurement, BodySide, UpperArmReshape,
+};
 pub use tone::{Frequency, SkinCorrection, SkinReference};
 pub use warp::{LiquifyMode, LiquifyStroke};
 
@@ -63,7 +67,7 @@ pub enum Retouch {
         strokes: Vec<LiquifyStroke>,
         max_displacement: f32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        anatomy: Option<ArmGeometry>,
+        anatomy: Option<AnatomyGeometry>,
     },
 }
 
@@ -500,7 +504,7 @@ pub struct WarpDiagnostics {
     pub maximum_displacement: f32,
     pub mean_displacement: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub anatomy: Option<ArmMeasurement>,
+    pub anatomy: Option<AnatomyMeasurement>,
 }
 
 #[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
@@ -634,13 +638,14 @@ pub(crate) fn check_masks(
     let input = stages.last().expect("a photo has a base stage");
     for id in masks.ids() {
         let record = crate::selection::mask_in(db, id)?;
-        if stages[0].transform_id != input.transform_id
-            && record.anchor.transform_id != input.transform_id
+        if record.anchor.transform_id != input.transform_id
+            && (stages[0].transform_id != input.transform_id
+                || stages[0].transform_id != record.anchor.transform_id)
         {
             return Err(Error::new(
                 ErrorCode::StaleMask,
                 format!(
-                    "mask {id} predates a nonlinear edit; review it on the new canvas or explicitly use frozen coverage"
+                    "mask {id} belongs to a different nonlinear stage; review it on the edit canvas or explicitly use frozen coverage"
                 ),
             ));
         }
@@ -716,10 +721,11 @@ pub(crate) fn validate_refs(
         ..
     } = parameters
     {
-        let (analysis, _) = crate::vision::subject_in(db, photo.id, anatomy.subject)?;
-        if analysis.id != anatomy.analysis {
+        let (subject, expected_analysis) = anatomy.identity();
+        let (analysis, _) = crate::vision::subject_in(db, photo.id, subject)?;
+        if analysis.id != expected_analysis {
             return Err(invalid(
-                "upper-arm operation refers to a different subject analysis",
+                "reshape operation refers to a different subject analysis",
             ));
         }
     }

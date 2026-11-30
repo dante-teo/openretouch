@@ -184,6 +184,7 @@ enum SchemaName {
     BlemishDecisions,
     BlemishRepairs,
     UpperArmReshape,
+    ContourReshape,
 }
 
 #[derive(Args, Clone, Copy)]
@@ -918,6 +919,14 @@ enum RetouchCommand {
         #[command(flatten)]
         output: Output,
     },
+    /// Compile a verified face, waist or leg contour into editable liquify strokes.
+    Reshape {
+        photo: String,
+        #[arg(value_name = "FILE")]
+        parameters: PathBuf,
+        #[command(flatten)]
+        guard: Guard,
+    },
     /// Compile a verified upper-arm contour into editable liquify strokes.
     UpperArm {
         photo: String,
@@ -1192,6 +1201,9 @@ fn capabilities() -> Capabilities {
             "retouch_evidence",
             "blemish_review",
             "semantic_upper_arm_reshape",
+            "semantic_face_reshape",
+            "semantic_waist_reshape",
+            "semantic_leg_reshape",
             "semantic_retouch_presets",
         ],
         unsupported: vec![
@@ -1297,6 +1309,7 @@ fn schema(name: SchemaName) -> Result<Response> {
         SchemaName::BlemishDecisions => schema_for!(Vec<BlemishDecision>),
         SchemaName::BlemishRepairs => schema_for!(Vec<BlemishRepair>),
         SchemaName::UpperArmReshape => schema_for!(UpperArmReshape),
+        SchemaName::ContourReshape => schema_for!(ContourReshape),
     })?))
 }
 
@@ -1387,6 +1400,16 @@ fn run(cli: Cli) -> Result<Response> {
                 },
                 output,
             ),
+            RetouchCommand::Reshape {
+                photo,
+                parameters,
+                guard,
+            } => Ok(Response::Revision(open()?.reshape_contour(
+                &photo,
+                read_json(&parameters)?,
+                guard.expect_revision,
+                request,
+            )?)),
             RetouchCommand::UpperArm {
                 photo,
                 parameters,

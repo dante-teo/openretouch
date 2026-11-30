@@ -385,9 +385,20 @@ impl Project {
         let stage = stages
             .get(index)
             .ok_or_else(|| argument("selection stage index is out of range"))?;
-        if stage.transform_id != stages[0].transform_id {
+        let changed_grid = stage.transform_id != stages[0].transform_id;
+        if changed_grid && !crate::retouch::native(stage.geometry) {
             return Err(argument(
                 "mask selection inputs use the full source-oriented grid; choose a stage before cropping or warping",
+            ));
+        }
+        if changed_grid
+            && matches!(
+                command.definition,
+                SelectionDefinition::SubjectRegion { .. } | SelectionDefinition::SceneRegion { .. }
+            )
+        {
+            return Err(argument(
+                "model regions use the analysis input grid; draw a mask on the current nonlinear stage instead",
             ));
         }
         let anchor = stage_anchor(revision.id, index, stage);
@@ -457,6 +468,16 @@ impl Project {
             evaluate(&command.definition, &grid, raster.as_ref(), |id| {
                 let record = mask_in(&self.db, id)?;
                 check_photo(&record, &photo)?;
+                if record.anchor.transform_id != stage.transform_id
+                    && (changed_grid || record.anchor.transform_id != stages[0].transform_id)
+                {
+                    return Err(Error::new(
+                        ErrorCode::StaleMask,
+                        format!(
+                            "mask {id} belongs to a different nonlinear stage; resolve a mask on the chosen stage"
+                        ),
+                    ));
+                }
                 if !dependencies.contains(&id) {
                     dependencies.push(id);
                 }

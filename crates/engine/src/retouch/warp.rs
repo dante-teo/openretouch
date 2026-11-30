@@ -204,7 +204,7 @@ pub(super) fn apply(
     strokes: &[LiquifyStroke],
     strength: f32,
     maximum: f32,
-    anatomy: Option<&super::ArmGeometry>,
+    anatomy: Option<&super::AnatomyGeometry>,
 ) -> Result<WarpDiagnostics> {
     let size = (input.width, input.height);
     let mut field = vec![[0.0; 2]; patch.area.len()];

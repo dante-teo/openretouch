@@ -103,7 +103,7 @@ impl Project {
             if view == RetouchView::Landmarks && geometry.is_none() {
                 return Err(Error::new(
                     ErrorCode::Unsupported,
-                    "landmark evidence requires a measured upper-arm reshape",
+                    "landmark evidence requires a measured anatomical reshape",
                 ));
             }
             if matches!(view, RetouchView::Donors) {
@@ -238,7 +238,7 @@ impl Project {
                     }
                     RetouchView::Landmarks => {
                         let point = area.point(i);
-                        let geometry = geometry.as_ref().unwrap();
+                        let (before, after_points) = geometry.as_ref().unwrap().contours();
                         let cross = |points: &[crate::Point]| {
                             points.iter().any(|p| {
                                 let x = (p.x - point.x).abs();
@@ -246,9 +246,9 @@ impl Project {
                                 x.max(y) <= 8.0 && x.min(y) <= 0.9
                             })
                         };
-                        if cross(&geometry.after) {
+                        if cross(after_points) {
                             super::mix(after, [0.02, 1.0, 0.25, 1.0], 0.9)
-                        } else if cross(&geometry.before) {
+                        } else if cross(before) {
                             super::mix(after, [1.0, 0.1, 0.05, 1.0], 0.85)
                         } else {
                             after

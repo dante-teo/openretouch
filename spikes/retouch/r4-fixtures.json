@@ -16,7 +16,9 @@
         "neck and chest",
         "flyaways",
         "preset synchronization",
-        "24 MP workload"
+        "24 MP workload",
+        "lower cheek and jaw",
+        "left thigh after face reshape"
       ]
     },
     "marina-7885.jpg": {
@@ -47,6 +49,52 @@
       ],
       "used_for": [
         "overlapping people rejection"
+      ]
+    },
+    "marina-5176.jpg": {
+      "source": "https://commons.wikimedia.org/wiki/File:Kindai_Mahjong_Swimsuit_Festival_(September_22,_2024)IMG_5176.jpg",
+      "original": "https://upload.wikimedia.org/wikipedia/commons/1/1b/Kindai_Mahjong_Swimsuit_Festival_%28September_22%2C_2024%29IMG_5176.jpg",
+      "author": "Bject",
+      "license": "CC BY 4.0",
+      "license_url": "https://creativecommons.org/licenses/by/4.0/",
+      "sha256": "b99db53a289e588ebf6d0f3256b460f0936a2825824c94661d2170844f2fdfe8",
+      "dimensions": [
+        4000,
+        6000
+      ],
+      "used_for": [
+        "standing waist reshape"
+      ]
+    },
+    "marina-5308.jpg": {
+      "source": "https://commons.wikimedia.org/wiki/File:Kindai_Mahjong_Swimsuit_Festival_(September_22,_2024)IMG_5308.jpg",
+      "original": "https://upload.wikimedia.org/wikipedia/commons/9/98/Kindai_Mahjong_Swimsuit_Festival_%28September_22%2C_2024%29IMG_5308.jpg",
+      "author": "Bject",
+      "license": "CC BY 4.0",
+      "license_url": "https://creativecommons.org/licenses/by/4.0/",
+      "sha256": "9f7cf70d2b9ef8e36079e1e79d0f606d305a05bc204fabfe9d97fa4b7f20eddd",
+      "dimensions": [
+        4000,
+        6000
+      ],
+      "used_for": [
+        "pose screening",
+        "independent workflow input"
+      ]
+    },
+    "lucy-hassell.jpg": {
+      "source": "https://commons.wikimedia.org/wiki/File:007_Elite_marathon_runner_Lucy_Hassell_-_English_professional_woman_athlete.jpg",
+      "original": "https://upload.wikimedia.org/wikipedia/commons/f/f6/007_Elite_marathon_runner_Lucy_Hassell_-_English_professional_woman_athlete.jpg",
+      "author": "Marek Ślusarczyk",
+      "license": "CC BY 3.0",
+      "license_url": "https://creativecommons.org/licenses/by/3.0/",
+      "sha256": "d3d4473dc44fd6f2d36beb1c4a916d95ea248ec19bc1b480a0a72fc984c93ea7",
+      "dimensions": [
+        2592,
+        3888
+      ],
+      "used_for": [
+        "left lower-leg reshape"
       ]
     }
   },

@@ -3,11 +3,13 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
-    Adjustment, Edit, Error, ErrorCode, Laterality, LocalMask, Point, Project, Result, Revision,
-    Selection,
+    Adjustment, Edit, Error, ErrorCode, Laterality, LocalMask, Photo, Point, Project, Result,
+    Revision, Selection, Subject,
     model::stages,
     project::{check_expected, commit_revision, photo_in, receipt, revision_in, signature},
 };
+
+use super::contour::{ContourGeometry, ContourMeasurement};
 
 use super::{
     Area, Brush, BrushPoint, LiquifyMode, LiquifyStroke, Retouch, Stroke, brush::distance,
@@ -62,6 +64,206 @@ pub struct ArmMeasurement {
     pub after: Vec<Point>,
 }
 
+/// Untagged to keep the persisted upper-arm format and report fields readable.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum AnatomyGeometry {
+    UpperArm(ArmGeometry),
+    Contour(ContourGeometry),
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
+#[serde(untagged)]
+pub enum AnatomyMeasurement {
+    UpperArm(ArmMeasurement),
+    Contour(ContourMeasurement),
+}
+
+impl AnatomyGeometry {
+    pub(crate) fn identity(&self) -> (Uuid, Uuid) {
+        match self {
+            Self::UpperArm(g) => (g.subject, g.analysis),
+            Self::Contour(g) => (g.subject, g.analysis),
+        }
+    }
+
+    pub(super) fn requested(&self) -> f32 {
+        match self {
+            Self::UpperArm(g) => g.requested_inward_pixels,
+            Self::Contour(g) => g.requested_inward_pixels,
+        }
+    }
+
+    pub(super) fn validate(&self) -> Result<()> {
+        match self {
+            Self::UpperArm(g) => g.validate(),
+            Self::Contour(g) => g.validate(),
+        }
+    }
+
+    pub(super) fn measure(&self, field: impl Fn(Point) -> [f32; 2]) -> Result<AnatomyMeasurement> {
+        match self {
+            Self::UpperArm(g) => g.measure(field).map(AnatomyMeasurement::UpperArm),
+            Self::Contour(g) => g.measure(field).map(AnatomyMeasurement::Contour),
+        }
+    }
+}
+
+impl AnatomyMeasurement {
+    pub(super) fn contours(&self) -> (&[Point], &[Point]) {
+        match self {
+            Self::UpperArm(m) => (&m.before, &m.after),
+            Self::Contour(m) => (&m.before, &m.after),
+        }
+    }
+
+    fn range(&self) -> (f64, f64) {
+        match self {
+            Self::UpperArm(m) => (m.minimum_inward_pixels, m.maximum_inward_pixels),
+            Self::Contour(m) => (m.minimum_inward_pixels, m.maximum_inward_pixels),
+        }
+    }
+}
+
+pub(super) fn forward_point(source: Point, field: &impl Fn(Point) -> [f32; 2]) -> Result<Point> {
+    let mut guess = source;
+    for _ in 0..24 {
+        let [dx, dy] = field(guess);
+        let next = Point {
+            x: source.x - f64::from(dx),
+            y: source.y - f64::from(dy),
+        };
+        if distance(next, guess) < 0.0001 {
+            return Ok(next);
+        }
+        guess = Point {
+            x: (guess.x + next.x) * 0.5,
+            y: (guess.y + next.y) * 0.5,
+        };
+    }
+    let [dx, dy] = field(guess);
+    let residual = distance(
+        source,
+        Point {
+            x: guess.x + f64::from(dx),
+            y: guess.y + f64::from(dy),
+        },
+    );
+    if residual > 0.02 || !residual.is_finite() {
+        return Err(review(
+            "cannot resolve forward landmark positions from the accepted field",
+        ));
+    }
+    Ok(guess)
+}
+
+pub(super) fn pose_anchor(subject: &Subject, index: usize) -> Option<Point> {
+    subject
+        .pose_landmarks
+        .get(index)
+        .filter(|p| p.visibility.unwrap_or(0.0) >= 0.70 && p.presence.unwrap_or(0.0) >= 0.70)
+        .map(|p| Point {
+            x: f64::from(p.x),
+            y: f64::from(p.y),
+        })
+}
+
+pub(super) fn push_stroke(center: Point, vector: [f32; 2], radius: f32) -> LiquifyStroke {
+    LiquifyStroke {
+        mode: LiquifyMode::Push,
+        vector: Some(vector),
+        falloff: 1.5,
+        stroke: Stroke {
+            id: Uuid::new_v4(),
+            enabled: true,
+            strength: 1.0,
+            brush: Brush {
+                radius,
+                hardness: 0.3,
+                opacity: 1.0,
+                flow: 1.0,
+                spacing: 0.25,
+            },
+            path: vec![BrushPoint {
+                point: center,
+                pressure: 1.0,
+            }],
+        },
+    }
+}
+
+pub(super) struct ShapeCommit<'a> {
+    pub masks: LocalMask,
+    pub laterality: Laterality,
+    pub key: &'a str,
+    pub request: Option<&'a str>,
+}
+
+pub(super) fn commit_reshape(
+    project: &mut Project,
+    photo: &Photo,
+    revision: Revision,
+    strokes: Vec<LiquifyStroke>,
+    geometry: AnatomyGeometry,
+    options: ShapeCommit<'_>,
+) -> Result<Revision> {
+    let (subject, _) = geometry.identity();
+    let requested = geometry.requested();
+    let adjustment = Adjustment::Retouch {
+        version: 1,
+        parameters: Retouch::Liquify {
+            strokes,
+            max_displacement: requested * 1.7,
+            anatomy: Some(geometry),
+        },
+        masks: Some(options.masks),
+        group: None,
+    };
+    let mut prepared = revision.clone();
+    prepared.graph.edit(
+        photo,
+        revision.id,
+        Edit::Add {
+            adjustment,
+            strength: 1.0,
+            index: None,
+        },
+    )?;
+    let op = prepared.graph.operations.last().unwrap();
+    let prefix = stages(photo, &revision.graph)?;
+    super::check_dependencies(project, photo, op, &prefix)?;
+    let (raster, _) = project.render_prefix_scaled(
+        photo,
+        revision.clone(),
+        revision.graph.operations.len(),
+        None,
+    )?;
+    let (_, _, warp) = make_patch(project, photo, &raster, op)?;
+    let result = warp
+        .and_then(|w| w.anatomy)
+        .ok_or_else(|| review("contour has no accepted deformation"))?;
+    let (minimum, maximum) = result.range();
+    let requested = f64::from(requested);
+    if minimum < 0.70 * requested || maximum > 1.4 * requested {
+        return Err(review(format!(
+            "requested {requested:.2} px inward, measured {minimum:.2}–{maximum:.2} px; review transition mask and contour",
+        )));
+    }
+    project.mutation(options.request, options.key, |tx| {
+        let current = photo_in(tx, &photo.id.to_string())?;
+        check_expected(&current, Some(revision.id))?;
+        if crate::vision::subject_laterality(tx, subject)? != options.laterality {
+            return Err(Error::new(
+                ErrorCode::RevisionConflict,
+                "subject laterality changed during reshape",
+            ));
+        }
+        let mut saved = revision_in(tx, photo.id, revision.id)?;
+        saved.graph = prepared.graph;
+        commit_revision(tx, saved)
+    })
+}
+
 impl ArmGeometry {
     pub(super) fn validate(&self) -> Result<()> {
         if !(1..=5).contains(&self.contour.len())
@@ -86,27 +288,9 @@ impl ArmGeometry {
     }
 
     pub(super) fn measure(&self, field: impl Fn(Point) -> [f32; 2]) -> Result<ArmMeasurement> {
-        let forward = |source: Point| -> Point {
-            let mut guess = source;
-            for _ in 0..24 {
-                let [dx, dy] = field(guess);
-                let next = Point {
-                    x: source.x - f64::from(dx),
-                    y: source.y - f64::from(dy),
-                };
-                if distance(next, guess) < 0.0001 {
-                    return next;
-                }
-                guess = Point {
-                    x: (guess.x + next.x) * 0.5,
-                    y: (guess.y + next.y) * 0.5,
-                };
-            }
-            guess
-        };
         let mut joint = 0.0_f64;
         for point in [self.shoulder, self.elbow] {
-            joint = joint.max(distance(point, forward(point)));
+            joint = joint.max(distance(point, forward_point(point, &field)?));
         }
         if joint > 0.15 {
             return Err(review("upper arm field conflicts with a joint anchor"));
@@ -114,22 +298,11 @@ impl ArmGeometry {
         let (_, normal, _) = self.axes();
         let across =
             |p: Point| (p.x - self.shoulder.x) * normal[0] + (p.y - self.shoulder.y) * normal[1];
-        let after: Vec<_> = self.contour.iter().map(|&point| forward(point)).collect();
-        let residual = self.contour.iter().zip(&after).any(|(before, after)| {
-            let [dx, dy] = field(*after);
-            distance(
-                *before,
-                Point {
-                    x: after.x + f64::from(dx),
-                    y: after.y + f64::from(dy),
-                },
-            ) > 0.02
-        });
-        if residual {
-            return Err(review(
-                "cannot resolve forward contour positions from the accepted field",
-            ));
-        }
+        let after = self
+            .contour
+            .iter()
+            .map(|&p| forward_point(p, &field))
+            .collect::<Result<Vec<_>>>()?;
         let changes: Vec<_> = self
             .contour
             .iter()
@@ -191,19 +364,8 @@ impl Project {
         }
         let side = usize::from(input.side == BodySide::Right)
             ^ usize::from(inspection.laterality == Laterality::Swap);
-        let joint = |index| -> Result<Point> {
-            inspection
-                .subject
-                .pose_landmarks
-                .get(index)
-                .filter(|landmark: &&crate::Landmark| {
-                    landmark.visibility.unwrap_or(0.0) >= 0.70
-                        && landmark.presence.unwrap_or(0.0) >= 0.70
-                })
-                .map(|p| Point {
-                    x: f64::from(p.x),
-                    y: f64::from(p.y),
-                })
+        let joint = |index| {
+            pose_anchor(&inspection.subject, index)
                 .ok_or_else(|| review("upper arm requires an unobstructed shoulder and elbow"))
         };
         let geometry = ArmGeometry {
@@ -261,81 +423,20 @@ impl Project {
                     "upper-arm influence overlaps another subject's possible coverage",
                 ));
             }
-            strokes.push(LiquifyStroke {
-                mode: LiquifyMode::Push,
-                vector: Some(vector),
-                falloff: 1.5,
-                stroke: Stroke {
-                    id: Uuid::new_v4(),
-                    enabled: true,
-                    strength: 1.0,
-                    brush: Brush {
-                        radius: input.radius,
-                        hardness: 0.3,
-                        opacity: 1.0,
-                        flow: 1.0,
-                        spacing: 0.25,
-                    },
-                    path: vec![BrushPoint {
-                        point: center,
-                        pressure: 1.0,
-                    }],
-                },
-            });
+            strokes.push(push_stroke(center, vector, input.radius));
         }
-        let adjustment = Adjustment::Retouch {
-            version: 1,
-            parameters: Retouch::Liquify {
-                strokes,
-                max_displacement: input.inward_pixels * 1.7,
-                anatomy: Some(geometry),
-            },
-            masks: Some(input.masks),
-            group: None,
-        };
-        let mut prepared = revision.clone();
-        prepared.graph.edit(
+        commit_reshape(
+            self,
             &photo,
-            revision.id,
-            Edit::Add {
-                adjustment,
-                strength: 1.0,
-                index: None,
+            revision,
+            strokes,
+            AnatomyGeometry::UpperArm(geometry),
+            ShapeCommit {
+                masks: input.masks,
+                laterality: inspection.laterality,
+                key: &key,
+                request,
             },
-        )?;
-        let op = prepared.graph.operations.last().unwrap();
-        super::check_dependencies(self, &photo, op, &prefix)?;
-        let (raster, _) = self.render_prefix_scaled(
-            &photo,
-            revision.clone(),
-            revision.graph.operations.len(),
-            None,
-        )?;
-        let (_, _, warp) = make_patch(self, &photo, &raster, op)?;
-        let result = warp
-            .and_then(|w| w.anatomy)
-            .ok_or_else(|| review("upper-arm contour has no accepted deformation"))?;
-        let request_px = f64::from(result.requested_inward_pixels);
-        if result.minimum_inward_pixels < 0.70 * request_px
-            || result.maximum_inward_pixels > 1.4 * request_px
-        {
-            return Err(review(format!(
-                "requested {request_px:.2} px inward, measured {:.2}–{:.2} px; review transition mask and contour",
-                result.minimum_inward_pixels, result.maximum_inward_pixels
-            )));
-        }
-        self.mutation(request, &key, |tx| {
-            let current = photo_in(tx, &photo.id.to_string())?;
-            check_expected(&current, Some(revision.id))?;
-            if crate::vision::subject_laterality(tx, input.subject)? != inspection.laterality {
-                return Err(Error::new(
-                    ErrorCode::RevisionConflict,
-                    "subject laterality changed during reshape",
-                ));
-            }
-            let mut saved = revision_in(tx, photo.id, revision.id)?;
-            saved.graph = prepared.graph;
-            commit_revision(tx, saved)
-        })
+        )
     }
 }

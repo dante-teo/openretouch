@@ -248,3 +248,22 @@ The macOS release build on an Apple M1 Max with 32 GiB RAM wrote full-resolution
 | 45.4 MP NASA portrait, five retouch operations | 16.02 s | 1.36 s | 1,401 MiB |
 
 Cold and warm artifacts matched byte for byte. The selected Marina forehead spot changed 225 pixels. The protected beauty mark's 12 × 12 crop stayed byte-identical. The neck and chest corrections kept mean absolute linear luminance drift below 0.00000001 on their changed pixels. The arm edit moved the measured contour 8.0 px with zero measured joint motion and kept the 43,260-pixel background lock exact. The multi-person edit left the other subject's entire 6,223,445-pixel bounding crop byte-identical. The NASA Apollo 11 crew fixture returned a review error for potentially overlapping influence while retaining its original photo revision. The synchronized preset resolved its own mask and filter radius for each photo, and reapplying preserved both revisions and the strength override.
+
+### Face, waist and leg contour qualification
+
+The contour compiler chooses an anatomical axis from current face-mesh or pose evidence and accepts operator-verified points on the visible edge. It narrows lower cheeks and jaw against the eye-to-chin axis, the waist against the shoulder-to-hip axis, and a selected thigh or lower leg against its joint axis. It keeps expression landmarks, shoulders and hips, or visible leg joints pinned as applicable. Limb overlap, uncertain axes and interference from other subjects trigger review. The compiler writes normal liquify strokes with the subject, analysis, axis and measurement points. Its preflight samples the forward contour implied by the accepted inverse field before committing. The stored upper-arm geometry and report retain their existing JSON representation.
+
+Sequential reshapes can use disjoint regions in the same native revision. Manual selections can be authored on the chosen nonlinear stage with the `stage` index. A mask combined or refined there must have input masks on that same nonlinear grid. Model regions retain their analysis-stage coordinates. This keeps the second reshape tied to its own reviewed canvas while preserving the first edit in the revision chain.
+
+The real-photo validation measured both the inverse field and the visible edge change in native before/after rasters. The raster estimates use the median of nearby scan lines across the observed edge. Reported changes are per contour point. Every listed operation had zero measured anchor motion, no invalid interpolation footprints and no invalid cells.
+
+| Fixture and edit | Measured field | Raster edge estimate | Unchanged protected pixels |
+| --- | ---: | ---: | ---: |
+| Marina 7891, both lower cheeks | 5.50 px per side | 5.25 px per side | 22,500 |
+| Marina 5176, both sides of the waist | 8.00 px per side | 8.00 px per side | 112,800 |
+| Marina 7891, left thigh after face reshape | 7.00 px | 7.00 px | 33,600 |
+| Lucy Hassell, left lower leg | 4.50 px | 4.25 px | 14,000 |
+
+A leg request without confirmed laterality and off-contour face and waist requests left the current revision unchanged. Halving thigh strength measured about 3.5 px and undo and redo returned the exact saved revision IDs. [Fixture attribution](../spikes/retouch/r4-fixtures.json)
+
+A separate operator used only the product guide, Photo Retoucher skill, CLI schemas and rendered evidence in a fresh project. On Marina 5308 the operator reviewed 33 spot proposals, chose one for repair, matched shoulder color to a named swatch, dodged a local cheek region and reshaped a visible side of the waist by 5.50 px. The stripe of fabric, pool line and chin-mark sample crops matched byte for byte. An identical request returned the existing reshape receipt. Undo, redo and reopen reproduced the pinned native comparison, and export delivered a 4,000 × 6,000 sRGB JPEG. Project validation checked four original sources and eight revisions.

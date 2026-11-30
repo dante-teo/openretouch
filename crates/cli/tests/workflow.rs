@@ -1925,6 +1925,43 @@ fn retouch_blemishes_require_selection_and_warp_rejects_unsafe_fields() {
     let report = ok(&project, &["retouch", "report", photo, op]);
     assert!(report["warp"]["maximum_displacement"].as_f64().unwrap() > 1.0);
     assert_eq!(report["warp"]["invalid_cells"], 0);
+    let nonlinear_revision = as_str(&edited["id"]);
+    write(serde_json::json!({
+        "revision":{"type":"revision","id":nonlinear_revision},
+        "stage":2,
+        "definition":{"type":"rectangle","rect":{"x":11,"y":12,"width":12,"height":13}}
+    }));
+    let newer_mask = ok(&project, &["masks", "resolve", photo, as_path(&file)]);
+    assert_eq!(newer_mask["mask"]["anchor"]["stage"], 2);
+    assert_eq!(
+        newer_mask["mask"]["anchor"]["revision_id"],
+        nonlinear_revision
+    );
+    let newer_id = as_str(&newer_mask["mask"]["id"]);
+    write(serde_json::json!({
+        "revision":{"type":"revision","id":nonlinear_revision},
+        "stage":2,
+        "definition":{"type":"combine","operator":"intersection","inputs":[newer_id,mask_id]}
+    }));
+    assert_eq!(
+        invoke(&project, &["masks", "resolve", photo, as_path(&file)], 4)["error"]["code"],
+        "stale_mask"
+    );
+    write(
+        serde_json::json!({"type":"retouch","masks":{"target":newer_id},
+        "parameters":{"tool":"dodge","ev":0.25,"strokes":[]}}),
+    );
+    let second_edit = ok(
+        &project,
+        &["op", "add", photo, "--parameters", as_path(&file)],
+    );
+    let dodge = as_str(&second_edit["graph"]["operations"][2]["id"]);
+    assert!(
+        ok(&project, &["retouch", "report", photo, dodge])["changed_pixels"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
     warp["parameters"]["strokes"][0]["vector"] = serde_json::json!([50.0, 0.0]);
     write(warp);
     ok(

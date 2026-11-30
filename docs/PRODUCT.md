@@ -205,7 +205,39 @@ openretouch --json --project session.orp retouch inspect PHOTO OP --revision REV
 
 For a qualified arm contour, use `schema upper-arm-reshape` and `retouch upper-arm PHOTO FILE --expect-revision REV`. Confirm the subject's anatomical side and verify the visible contour at native resolution. Supply the subject UUID, side, one to five confirmed contour points, inward distance in source pixels, brush radius, and a reviewed transition mask. Protect attachments, straps, jewelry, nearby people and background lines. Choose a different contour or stop when a landmark is occluded, when another subject overlaps the influence, or when the exposed background would need hidden detail. The command records standard editable push strokes, runs the same deformation checks as manual liquify, and reports actual contour movement and joint motion. Use `--view landmarks` to see authored contour points in red and their measured positions in green.
 
+### Reshape a face, waist or leg contour
+
+Use `schema contour-reshape` and `retouch reshape PHOTO FILE --expect-revision REV --request-id KEY`. Inspect `vision overlay` and `subjects show`, then choose points on the **visible outer edge** in a native-resolution crop. For a leg, use `subjects correct-laterality` only after checking the person's own left and right. The command accepts these region objects.
+
+| Region | What it uses |
+| --- | --- |
+| `{"type":"face"}` | Lower-cheek and jaw edges on a frontal or mildly turned face. The eye line, brow, nose, mouth and chin anchor the expression. |
+| `{"type":"waist"}` | A visible side of the lower torso between the shoulders and hips. The shoulders and hip joints stay pinned. |
+| `{"type":"leg","side":"left","segment":"thigh"}` | A visible outer edge between the hip and knee. `"lower_leg"` uses the knee and ankle. Choose either confirmed side and avoid an overlapping limb. |
+
+Prepare a reviewed transition mask in the current native stage. It should include enough nearby visible pixels for the edge to move smoothly. Add hard protection masks for relevant hair, features, joints, garments, other people, or straight background edges. Inspect both the contour and the mask before applying the edit. A previous disjoint reshape can remain in the revision. For subsequent shapes set `"stage"` in the mask request to the number of operations in the selected revision, including disabled ones. Stage 0 is the original native grid and remains the default. Draw the mask on the rendered current stage and choose an area clear of the earlier field. Model regions still use their analysis grid. A combined or refined mask on the edited canvas uses inputs drawn at that same nonlinear stage.
+
+```json
+{
+  "subject": "SUBJECT_UUID",
+  "region": { "type": "waist" },
+  "contour": [{ "x": 1444.5, "y": 2050.5 }],
+  "inward_pixels": 5,
+  "radius": 72,
+  "masks": {
+    "target": "TRANSITION_MASK_UUID",
+    "protections": [{ "mask": "BACKGROUND_LOCK_UUID", "mode": "hard", "strength": 1 }]
+  }
+}
+```
+
+Use 1–5 well-separated contour points, an 8–512 px brush radius and a 0.5–40 px inward request. The request is limited to 18% of the brush radius and 5.5% of the landmark span. Use a small shift first. A shape with unclear landmarks, overlapping people or limbs, a conflicting mask, or unsafe interpolation produces `retouch_needs_review` before a new revision is saved. Use one point per independently observed part of the edge. Regions can be narrowed on one or both sides.
+
+Run `retouch report PHOTO OP --revision REV` and read `warp.anatomy`. Its change values are the inward movement per marked edge point relative to the anatomical axis, in source pixels. A two-sided edit's full narrowing is the sum of the two opposing edge motions at that cross section. Use `--view landmarks`, `--view grid` and the before/after comparison. The output moves already visible pixels in the transition. A contour requiring substantial concealed detail needs review.
+
 For reusable color and texture recipes, use the existing semantic preset format with a retouch adjustment and role-based `semantic` selectors. Omit photo-specific `masks` inside the preset. The synchronizer builds masks per photo and scales an authored filter radius relative to a 1,000 px short side of the target mask bounds. Safe presets include portable skin settings, frequency separation and mask-only dodge or burn. Author clone coordinates, spot repairs and deformation separately per photo. Reapplying a preset preserves photo overrides and stable slots.
+
+Use `retouch inspect PHOTO OP --revision REV --view effect` for effective retouch coverage. For a point-donor repair, read the authored point in `op list PHOTO --revision REV` and use the `donors` view when it samples the same photo. The report's `donors` array lists ranked automatic candidates.
 
 The left panel is the operation input and the right panel is its immediate output. Reports identify the exact revision and operator version and include effective bounds, pixel and color deltas, and geometry diagnostics when applicable. `difference` amplifies pixel deltas for inspection. `grid` and `displacement` visualize the inverse map. The liquify effect view reports normalized displacement instead of brush opacity. `high-frequency` centers the signed RGB residual at 0.18 linear with gain 2 for display. Use normal ROI or export for final pixels and `masks overlay` to inspect a source protection. Numerical results describe the operation. Review the photographs for seams, repeated texture and silhouette changes.
 
