@@ -1,6 +1,6 @@
 # Architecture
 
-The Rust workspace has two crates. `crates/engine` provides domain types, project persistence, the shared renderer, coordinate mappings and job management. `crates/cli` maps flags and schemas onto the engine and owns stdout and exit status. Optional `spikes/` harnesses evaluate external development and vision backends in isolation. The production engine builds independently of the machine-learning runtimes.
+The Rust workspace has two crates. `crates/engine` provides domain types, project persistence, the shared renderer, coordinate mappings and job management. `crates/cli` maps flags and schemas onto the engine and owns stdout and exit status. Optional `spikes/` harnesses evaluate external development and vision backends. The opt-in `crates/vision` worker hosts the local vision runtimes in a separate process. The main CLI and the renderer build independently of those runtimes.
 
 ## Project storage
 
@@ -49,6 +49,72 @@ Jobs pin revision UUIDs on submission. They run synchronously in the submitting 
 The renderer stages a file next to the output, verifies its format, dimensions, bit depth, ICC profile and selected metadata, hashes and syncs it, records `prepared`, then links it atomically to a free destination. A prepared job can resume publication from its staged file. If the destination was linked just before an interruption, retry uses the staging link to confirm that the destination belongs to the job. A success requires the destination to match the staged content. When copying selected metadata from a TIFF source or RAW development, and when verifying a TIFF export, the renderer seeks to the image file directories and reads the relevant tags without loading the raster.
 
 When retry starts a new attempt, it holds the job lock, removes the abandoned staging file if present, and syncs the output directory after removal. It then records the new attempt. Output volumes must support directory sync and hard links. Project files and existing outputs are protected by collision checks. Jobs retain their absolute output destinations when a project moves.
+
+## Persistent selection and protection
+
+Schema 6 stores selection recipes and immutable resolved masks in separate tables. A recipe UUID and version describe the intent. A resolved mask UUID pins a photo, source digest, creation revision, stage, transform ID, grid size, bounds, statistics, dependencies and uncertainty. Masks use the upright source grid and a lossless Zlib stream of little-endian float32 coverage in `masks-v1/`. Their BLAKE3 digest includes the uncompressed samples, asset version and dimensions. The asset is synced before any referring row commits. Preserve `masks-v1/` and `vision-v1/` when moving a project. Project validation checks their saved digests. Repeated 16-bit export quantization does not affect these assets.
+
+Manual rectangles integrate exact area at pixel edges. Ellipses and polygon paths sample four subpixels per axis. Béziers flatten to a polyline at a quarter-pixel flatness target, then use the same polygon rasterizer. Brush pressure scales radius and flow. Dabs are sampled at the specified spacing, expressed as a fraction of the base radius. Each dab contributes `flow × pressure × coverage` to the remaining unpainted area. Stroke opacity makes a final blend into the base mask. An eraser multiplies existing coverage by the unpainted fraction.
+
+| Operation | Soft-mask behavior |
+| --- | --- |
+| Union and intersection | Pointwise maximum and minimum |
+| Subtraction, exclusive, inversion | `max(0,A−B)`, `abs(A−B)`, `1−A` |
+| Dilation and erosion | Local maximum and minimum in a square radius, clipped at the source edges |
+| Opening and closing | Erosion then dilation, or dilation then erosion |
+| Feather and smooth | One or two separable box means on the clipped neighborhood |
+| Component filtering | 4-connected values at or above the threshold. Discard smaller components and sub-threshold values. Retained pixels keep their weights. Largest-component ties use scan order |
+| Hole fill | Set enclosed 4-connected components below the threshold to 1 if their pixel count fits the area limit. Exterior-connected components are preserved |
+| Edge-aware and guided | Bilateral smoothing in a local OKLab neighborhood, or a local linear fit to OKLab lightness with configurable regularization. The latter keeps uniform interior/exterior coverage outside its boundary band |
+
+Color range selections use straight working color from a named full-grid stage before spatial edits. Luminance uses linear Rec.2020 Y. Hue and chroma use polar OKLab with a circular hue interval. Sample matching uses Euclidean distance in the selected color space, closest inclusion/exclusion samples and a cubic transition band. Flood fill uses 4-connected neighbors and OKLab distance from the seed. Fully transparent pixels carry zero color selection weight. Recipes inherit the color and semantic stage dependencies of their input masks.
+
+A localized operation uses the existing photographic implementation. The renderer maps its input grid to the original source and bilinearly samples the target and blockers. Exclusions subtract `max(exclusion)` from the target and clamp to zero. Each hard protection contributes 1 where its coverage is at least 0.5. A soft rule contributes `strength × coverage`. The remainder is multiplied by `1 − max(protection)` and the operation strength. The input-stage raster is the reference for checking exact protection before later geometry, profile conversion or quantization. Neighborhood operators can read pixels outside the target while applying their results only inside its effective support.
+
+An upstream spatial transform may change where coverage is sampled while the source grid remains fixed. Edits that remove an input stage key invalidate color or model dependencies. The active operation reports `stale_mask` until the caller resolves the mask at the new stage or explicitly uses its frozen coverage. The source hash and resolution must still match. Undo, redo and renders by revision retain the earlier IDs. Preset synchronization looks up each role and region per photo, applies an explicit missing-region policy and preserves overrides and deleted slots from that photo’s edit history.
+
+## R3 vision and mask validation
+
+The Apple Silicon CPU worker uses the fixed MediaPipe Tasks C ABI for face and pose landmarks, LiteRT for the Selfie Multiclass model, and ONNX Runtime for SAM 2. Each installation records pinned weight and runtime digests, weight licensing references, the worker digest and the requested provider. Each analysis records the models actually run, the RAW/base stage key, prompts, original grid mapping, subject IDs and signed inference outputs. Run `vision models` for the manifests and `vision check INSTALLATION` to verify exact installed bytes. The process is serialized per project. It has a deadline, a cancellation ID and a sampled resident-memory limit. The SAM 2 encoder and sessions are reused for prompts on that image. A different image starts a fresh worker.
+
+One model pass analyzes a color-managed sRGB preview with at most 1280 pixels on the long side. Auto analysis forms instance prompts from visible pose evidence and uses distinct semantic components for candidates the pose detector misses. Broad pose boxes get positive body points and negative points from clear background. For weak automatic proposals, the worker compares SAM candidates against semantic foreground evidence. The explicit prompt path accepts boxes and positive/negative points. Each subject keeps its own signed mask grid. Whole-image categories are constrained by those instance masks when resolving a subject region. Landmarks are assigned only when they have sufficient support in one instance. Missing, occluded, uncertain and unverified anatomical sides remain visible in the structured states. Anatomical outlines derived from landmarks are reviewable proposals. User-confirmed masks and side assignments are recorded separately.
+
+The validation harness uses licensed originals, per-region reference outlines traced independently of inference and fixed per-fixture regression floors. It scores thresholded coverage at 0.5, with the border F-score using a documented per-case tolerance in source pixels. The four-photo set measures two independent subjects, three portrait regions, short hair, a suit and a rear-view garment. The floors apply only to these fixtures. Reference adaptations retain the attribution and license in the fixture manifest. [Reference outlines and attribution](../spikes/vision/r3-references.json) · [Validation harness](../spikes/vision/validate-r3.py)
+
+| Region and fixture | IoU before → after guided | Dice before → after | Boundary F before → after | Leakage before → after |
+| --- | ---: | ---: | ---: | ---: |
+| Left subject, 24 MP | 0.855 → 0.859 | 0.922 → 0.924 | 0.466 → 0.552 | 5.3% → 5.0% |
+| Right subject, 24 MP | 0.923 → 0.925 | 0.960 → 0.961 | 0.692 → 0.728 | 1.9% → 1.6% |
+| Lips, 45 MP | 0.920 → 0.885 | 0.958 → 0.939 | 0.819 → 0.750 | 5.2% → 1.5% |
+| Neck, 45 MP | 0.865 → 0.871 | 0.927 → 0.931 | 0.459 → 0.495 | 8.3% → 6.9% |
+| Face, 45 MP | 0.804 → 0.808 | 0.891 → 0.894 | 0.144 → 0.116 | 8.6% → 7.3% |
+| Short hair, 45 MP | 0.565 → 0.543 | 0.722 → 0.704 | 0.370 → 0.371 | 8.4% → 8.0% |
+| Suit, 45 MP | 0.958 → 0.958 | 0.979 → 0.979 | 0.440 → 0.404 | 1.1% → 1.0% |
+| Rear-view garment, 4 MP | 0.980 → 0.981 | 0.990 → 0.990 | 0.623 → 0.673 | 0.8% → 1.0% |
+
+| Release CLI, Apple M1 Max CPU | 24 MP | 45 MP |
+| --- | ---: | ---: |
+| Cold analysis, including source prep | 3.9 s | 8.7–13.4 s |
+| Return cached analysis | 14 ms | 9–23 ms |
+| SAM 2 encoder | 1.10 s | 1.12–1.18 s |
+| SAM 2 decoder per prompt, same encoder result | 21–22 ms | 21–22 ms |
+| Guided refinement, radius 24 | 0.92–0.97 s | 1.54–2.04 s |
+| Load cached mask and export a native PNG crop | 0.13 s | 0.18–0.36 s |
+| Shared renderer native overlay crop | 0.44–0.46 s | 0.70–0.88 s |
+| Peak sampled worker RSS | 1.01 GiB | 0.98–0.99 GiB |
+
+The two 24 MP instance masks had zero overlap at the model’s positive-logit boundary. Native inspection showed spill onto a vehicle tire. Prompt corrections restored the full 45 MP suit portrait after an initial box selected background. The data confirms the frontal anatomical side assignment on that portrait, and the rear crop returned no face mask. The harness also checks hard-protection alpha, frozen rendering after removing the worker, a resource-limit rejection and both missing-region policies for preset sync. A separate CLI run canceled a live analysis and confirmed it published no record.
+
+Guided refinement improved the measured silhouettes and neck boundary. Lips, face and short hair still need targeted review. Automatic laterality across side and back views, strongly overlapping people, hair strand matting and individual fingers need wider independent annotation. Accessories, eyelashes, makeup and natural skin marks can be protected with verified manual masks. This qualification covers the pinned CPU runtime and same-image SAM decoder reuse. Benchmarks for alternative model stacks, cross-photo warm sessions and GPU remain open.
+
+```sh
+spikes/vision/fetch-r3-fixtures.sh target/r3-fixtures
+uv pip install --python target/r3-vision-venv/bin/python 'pillow==12.2.0'
+target/r3-vision-venv/bin/python spikes/vision/validate-r3.py \
+  target/release/openretouch config.json target/r3-fixtures target/r3-validation
+```
+
+The fetcher verifies source digests. The validator verifies the native masks, saves auditable overlays and prints timing and accuracy results. Use the installed JSON configuration described in the [product guide](PRODUCT.md#analyze-subjects-on-apple-silicon).
 
 ## R2 validation on Apple Silicon
 
@@ -153,4 +219,4 @@ export ORT_DYLIB_PATH=$(find "$PWD/target/r1-vision-venv" -name libonnxruntime.1
 - Rust `ort` 2.0.0-rc.12 ran the Apache-2.0 SAM 2 Tiny ONNX export at revision `13811f1` on the CPU. The probe normalizes 1024 × 1024 RGB with ImageNet channel statistics, transforms source points and boxes onto that grid, selects the best-scoring candidate and maps the bilinear-interpolated mask logits back to source pixel centers. Encoding took about 1.14 s, each prompt decoded in 23–24 ms and peak process RSS was 1.17 GiB. The two box prompts returned masks with 3,202,661 and 3,156,629 foreground pixels and zero pixel overlap. The single positive point selected the subject’s hair. These are prompted masks, with manually supplied source prompts. [SAM 2 Tiny ONNX files](https://huggingface.co/onnx-community/sam2-hiera-tiny/tree/main/onnx).
 - The MediaPipe Tasks 0.10.35 CPU runner exercised the official Face Landmarker and Pose Landmarker Lite bundles. Limiting the inference image to 1280 pixels on its long edge preserved the mapping `x × source_width`, `y × source_height` for normalized results. The 24 MP two-person photo yielded two poses of 33 landmarks, and face coverings caused zero face detections. The frontal CC0 portrait yielded 478 face landmarks and one 33-point pose at 0.41 GiB peak process RSS. The output JSON records the raw model z value alongside source-oriented x and y. [MediaPipe Tasks API](https://ai.google.dev/edge/api/mediapipe/python/mp/tasks/vision), [Portrait 2024, CC0](https://commons.wikimedia.org/wiki/File:Portrait_2024.jpg).
 
-Use LiteRT CPU for semantic inference and ONNX Runtime CPU for SAM 2 as tested. The MediaPipe Tasks runner is the simplest validated option for the multi-stage landmark graphs. The spike uses external model files. The segmentation, FaceMesh and BlazePose model cards identify Apache-2.0, as do Meta’s SAM 2 weights and code. Verify notices for the exact MediaPipe `.task` bundles before any redistribution. The probes generate overlays and full-resolution masks. The production CLI reports vision editing as unavailable. [Selfie Multiclass model card](https://huggingface.co/litert-community/MediaPipe-ImageSegmenter-Selfie-Multiclass), [FaceMesh V2 model card](https://storage.googleapis.com/mediapipe-assets/Model%20Card%20MediaPipe%20Face%20Mesh%20V2.pdf), [BlazePose model card](https://storage.googleapis.com/mediapipe-assets/Model%20Card%20BlazePose%20GHUM%203D.pdf), [SAM 2 license](https://github.com/facebookresearch/sam2#license).
+Use LiteRT CPU for semantic inference and ONNX Runtime CPU for SAM 2 as tested. The MediaPipe Tasks runner is the simplest validated option for the multi-stage landmark graphs. The spike uses external model files. The segmentation, FaceMesh and BlazePose model cards identify Apache-2.0, as do Meta’s SAM 2 weights and code. Verify notices for the exact MediaPipe `.task` bundles before any redistribution. The probes generate overlays and full-resolution masks. These R1 runs preceded integration with the project store and shared rendering pipeline. [Selfie Multiclass model card](https://huggingface.co/litert-community/MediaPipe-ImageSegmenter-Selfie-Multiclass), [FaceMesh V2 model card](https://storage.googleapis.com/mediapipe-assets/Model%20Card%20MediaPipe%20Face%20Mesh%20V2.pdf), [BlazePose model card](https://storage.googleapis.com/mediapipe-assets/Model%20Card%20BlazePose%20GHUM%203D.pdf), [SAM 2 license](https://github.com/facebookresearch/sam2#license).
