@@ -15,8 +15,8 @@ use uuid::Uuid;
 use crate::{color, model::stages, *};
 
 const APPLICATION_ID: u32 = 0x4f52_4554;
-const SCHEMA_VERSION: u32 = 2;
-const PHOTO_COLUMNS: &str = "id, short_id, name, source_path, mode, asset_hash, rating, flag, source_json, initial, current";
+const SCHEMA_VERSION: u32 = 5;
+const PHOTO_COLUMNS: &str = "id, short_id, name, source_path, mode, asset_hash, rating, flag, source_json, initial, current, raw_json";
 
 const MIGRATIONS: &[&str] = &[
     "CREATE TABLE project (id TEXT NOT NULL PRIMARY KEY);
@@ -39,6 +39,10 @@ const MIGRATIONS: &[&str] = &[
      );
      CREATE TABLE requests (id TEXT PRIMARY KEY, signature TEXT NOT NULL, response TEXT NOT NULL);",
     "CREATE TABLE jobs (seq INTEGER PRIMARY KEY, id TEXT UNIQUE NOT NULL, record TEXT NOT NULL);",
+    "ALTER TABLE photos ADD COLUMN raw_json TEXT;",
+    "CREATE TABLE reference_images (seq INTEGER PRIMARY KEY, id TEXT UNIQUE NOT NULL, record TEXT NOT NULL);
+     CREATE TABLE color_samples (seq INTEGER PRIMARY KEY, id TEXT UNIQUE NOT NULL, record TEXT NOT NULL);",
+    "CREATE TABLE presets (id TEXT NOT NULL, edition INTEGER NOT NULL, record TEXT NOT NULL, PRIMARY KEY(id, edition));",
 ];
 
 pub struct Project {
@@ -88,6 +92,10 @@ fn row_photo(row: &rusqlite::Row<'_>) -> rusqlite::Result<Photo> {
         source: sql_value(row.get(8)?, 8)?,
         initial_revision: row_uuid(row, 9)?,
         current_revision: row_uuid(row, 10)?,
+        raw_baseline: row
+            .get::<_, Option<String>>(11)?
+            .map(|json| sql_value(json, 11))
+            .transpose()?,
     })
 }
 
@@ -112,7 +120,7 @@ fn row_revision(row: &rusqlite::Row<'_>) -> rusqlite::Result<Revision> {
     })
 }
 
-fn photo_in(db: &Connection, id: &str) -> Result<Photo> {
+pub(crate) fn photo_in(db: &Connection, id: &str) -> Result<Photo> {
     db.query_row(
         &format!("SELECT {PHOTO_COLUMNS} FROM photos WHERE id = ?1 OR short_id = ?1"),
         [id],
@@ -140,6 +148,22 @@ fn insert_revision(db: &Connection, revision: &Revision) -> Result<()> {
         ],
     )?;
     Ok(())
+}
+
+pub(crate) fn commit_revision(db: &Connection, mut revision: Revision) -> Result<Revision> {
+    revision.parent_id = Some(revision.id);
+    revision.id = Uuid::new_v4();
+    revision.created_at = now();
+    insert_revision(db, &revision)?;
+    db.execute(
+        "UPDATE photos SET current = ?1 WHERE id = ?2",
+        params![revision.id.to_string(), revision.photo_id.to_string()],
+    )?;
+    db.execute(
+        "DELETE FROM redo WHERE photo_id = ?1",
+        [revision.photo_id.to_string()],
+    )?;
+    Ok(revision)
 }
 
 fn connect(path: &Path, create: bool) -> Result<Connection> {
@@ -265,7 +289,10 @@ fn source_paths(input: &Path) -> Result<Vec<PathBuf>> {
                 walk(&path, paths)?;
             }
             if kind.is_file()
-                && matches!(extension.as_str(), "jpg" | "jpeg" | "png" | "tif" | "tiff")
+                && (matches!(
+                    extension.as_str(),
+                    "jpg" | "jpeg" | "png" | "tif" | "tiff" | "heic" | "heif"
+                ) || raw::supported_extension(&extension))
             {
                 paths.push(path);
             }
@@ -291,39 +318,17 @@ fn source_paths(input: &Path) -> Result<Vec<PathBuf>> {
         };
         // Several RAW formats use TIFF containers and may carry an ordinary preview as their first IFD.
         for path in [input, source.as_path()] {
-            if matches!(
-                extension(path).as_str(),
-                "3fr"
-                    | "arw"
-                    | "cr2"
-                    | "cr3"
-                    | "crw"
-                    | "dcr"
-                    | "dng"
-                    | "erf"
-                    | "heic"
-                    | "heif"
-                    | "iiq"
-                    | "kdc"
-                    | "mef"
-                    | "mos"
-                    | "mrw"
-                    | "nef"
-                    | "nrw"
-                    | "orf"
-                    | "pef"
-                    | "raf"
-                    | "raw"
-                    | "rw2"
-                    | "rwl"
-                    | "sr2"
-                    | "srf"
-                    | "srw"
-                    | "x3f"
-            ) {
+            let format = extension(path);
+            if raw::raw_extension(&format) && !raw::supported_extension(&format) {
                 return Err(Error::new(
                     ErrorCode::Unsupported,
-                    "RAW and HEIF sources require development to JPEG, PNG or TIFF before import",
+                    format!("unsupported RAW format {format}"),
+                ));
+            }
+            if raw::supported_extension(&format) && format != extension(&source) {
+                return Err(Error::new(
+                    ErrorCode::Unsupported,
+                    "RAW reference must retain its file extension",
                 ));
             }
         }
@@ -406,7 +411,7 @@ pub(crate) fn save_receipt(
     Ok(())
 }
 
-fn check_expected(photo: &Photo, expected: Option<Uuid>) -> Result<()> {
+pub(crate) fn check_expected(photo: &Photo, expected: Option<Uuid>) -> Result<()> {
     if let Some(expected) = expected
         && expected != photo.current_revision
     {
@@ -536,8 +541,14 @@ impl Project {
         for photo in photos.query_map([], row_photo)? {
             let photo = photo?;
             self.open_verified_source(&photo)?;
+            if let Some(development) = &photo.raw_baseline {
+                self.open_development(&photo, development)?;
+            }
             let initial = revision_in(&tx, photo.id, photo.initial_revision)?;
-            if initial.parent_id.is_some() || !initial.graph.operations.is_empty() {
+            if initial.parent_id.is_some()
+                || !initial.graph.operations.is_empty()
+                || initial.graph.raw_develop.is_some()
+            {
                 return Err(Error::new(
                     ErrorCode::InvalidProject,
                     "initial revision must have an empty graph and no parent",
@@ -546,6 +557,7 @@ impl Project {
             revision_in(&tx, photo.id, photo.current_revision)?;
             let mut revisions = tx.prepare("SELECT id, photo_id, parent, created_at, graph FROM revisions WHERE photo_id = ?1 ORDER BY seq")?;
             let mut seen = std::collections::HashSet::new();
+            let mut developments = std::collections::HashSet::new();
             for revision in revisions.query_map([photo.id.to_string()], row_revision)? {
                 let revision = revision?;
                 if revision.id != initial.id
@@ -557,12 +569,29 @@ impl Project {
                     ));
                 }
                 stages(&photo, &revision.graph)?;
+                if let Some(development) = &revision.graph.raw_develop
+                    && developments.insert((
+                        development.dependency_blake3.clone(),
+                        development.tiff_blake3.clone(),
+                    ))
+                {
+                    self.open_development(&photo, development)?;
+                }
                 seen.insert(revision.id);
                 checked_revisions += 1;
             }
         }
+        let references = self.references()?;
+        for reference in &references {
+            let photo = &reference.photo;
+            self.open_verified_source(photo)?;
+            if let Some(development) = &photo.raw_baseline {
+                self.open_development(photo, development)?;
+            }
+        }
         Ok(Validation {
             checked_sources: project.photos,
+            checked_references: references.len() as u64,
             project,
             checked_revisions,
         })
@@ -608,9 +637,9 @@ impl Project {
                 ImportMode::Copy => "copy",
                 ImportMode::Reference => "reference",
             };
-            tx.execute("INSERT INTO photos(id, short_id, name, source_path, mode, asset_hash, source_json, initial, current)
-                VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?8)", params![photo.id.to_string(), photo.short_id, photo.name,
-                    path_text(&photo.original_path)?, mode, photo.asset_hash, serde_json::to_string(&photo.source)?, photo.initial_revision.to_string()])?;
+            tx.execute("INSERT INTO photos(id, short_id, name, source_path, mode, asset_hash, source_json, initial, current, raw_json)
+                VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?8,?9)", params![photo.id.to_string(), photo.short_id, photo.name,
+                    path_text(&photo.original_path)?, mode, photo.asset_hash, serde_json::to_string(&photo.source)?, photo.initial_revision.to_string(), photo.raw_baseline.as_ref().map(serde_json::to_string).transpose()?])?;
             insert_revision(
                 &tx,
                 &Revision {
@@ -627,7 +656,7 @@ impl Project {
         Ok(photos)
     }
 
-    fn prepare_import(&self, source: PathBuf, mode: ImportMode) -> Result<Photo> {
+    pub(crate) fn prepare_import(&self, source: PathBuf, mode: ImportMode) -> Result<Photo> {
         let name =
             path_text(source.file_name().map(Path::new).ok_or_else(|| {
                 Error::new(ErrorCode::InvalidArgument, "source has no file name")
@@ -637,7 +666,23 @@ impl Project {
         let mut snapshot = NamedTempFile::new_in(&originals)?;
         io::copy(&mut File::open(&source)?, snapshot.as_file_mut())?;
         let asset_hash = hash_file(snapshot.as_file_mut())?;
-        let (metadata, _) = color::decode(snapshot.as_file_mut())?;
+        let extension = source
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let (metadata, raw_baseline) = if raw::supported_extension(&extension) {
+            let (development, metadata) = raw::develop(
+                &self.root,
+                snapshot.as_file_mut(),
+                &extension,
+                &asset_hash,
+                &RawSettings::default(),
+            )?;
+            (metadata, Some(development))
+        } else {
+            (color::decode(snapshot.as_file_mut())?.0, None)
+        };
         let original_path = match mode {
             ImportMode::Copy => {
                 let relative = Path::new("originals").join(&asset_hash);
@@ -683,6 +728,7 @@ impl Project {
             rating: 0,
             flag: Flag::None,
             source: metadata,
+            raw_baseline,
             initial_revision: revision,
             current_revision: revision,
         })
@@ -724,6 +770,45 @@ impl Project {
         Ok(file)
     }
 
+    fn open_development(&self, photo: &Photo, development: &RawDevelopment) -> Result<File> {
+        raw::open(
+            &self.root,
+            &photo.asset_hash,
+            development,
+            photo.source.width,
+            photo.source.height,
+        )
+    }
+
+    pub(crate) fn read_photo_source<T>(
+        &self,
+        photo: &Photo,
+        original: &mut File,
+        development: Option<&RawDevelopment>,
+        read: impl FnOnce(&mut File) -> Result<T>,
+    ) -> Result<T> {
+        let result = if let Some(development) = development {
+            let mut tiff = self.open_development(photo, development)?;
+            let result = read(&mut tiff)?;
+            if hash_file(&mut tiff)? != development.tiff_blake3 {
+                return Err(Error::new(
+                    ErrorCode::InvalidProject,
+                    "RAW development changed while reading",
+                ));
+            }
+            result
+        } else {
+            read(original)?
+        };
+        if hash_file(original)? != photo.asset_hash {
+            return Err(Error::new(
+                ErrorCode::SourceModified,
+                "source changed while reading",
+            ));
+        }
+        Ok(result)
+    }
+
     pub fn photo(&self, id: &str) -> Result<Photo> {
         photo_in(&self.db, id)
     }
@@ -740,6 +825,10 @@ impl Project {
             Sort::Imported => "seq",
             Sort::Name => "name COLLATE NOCASE",
             Sort::Rating => "rating",
+            Sort::CaptureTime => {
+                "coalesce(json_extract(source_json, '$.exif.DateTimeOriginal'), '')"
+            }
+            Sort::Flag => "CASE flag WHEN 'pick' THEN 2 WHEN 'reject' THEN 0 ELSE 1 END",
         };
         let direction = if query.descending { "DESC" } else { "ASC" };
         let filter = "WHERE rating >= ?1 AND (?2 IS NULL OR flag = ?2)";
@@ -763,7 +852,7 @@ impl Project {
         })
     }
 
-    fn mutation<T: DeserializeOwned + Serialize>(
+    pub(crate) fn mutation<T: DeserializeOwned + Serialize>(
         &mut self,
         request: Option<&str>,
         key: &str,
@@ -779,6 +868,52 @@ impl Project {
         save_receipt(&tx, request, key, &response)?;
         tx.commit()?;
         Ok(response)
+    }
+
+    pub fn sort_selection(
+        &self,
+        ids: &[String],
+        sort: Sort,
+        descending: bool,
+    ) -> Result<Vec<String>> {
+        let mut query = self.db.prepare(&format!(
+            "SELECT {PHOTO_COLUMNS}, seq FROM photos WHERE id = ?1 OR short_id = ?1"
+        ))?;
+        let photos = ids.iter().map(|id| {
+            query
+                .query_row([id], |row| Ok((row_photo(row)?, row.get::<_, i64>("seq")?)))
+                .optional()?
+                .ok_or_else(|| Error::new(ErrorCode::NotFound, format!("photo {id} was not found")))
+        });
+        let mut photos = photos.collect::<Result<Vec<_>>>()?;
+        photos.sort_by(|(a, a_seq), (b, b_seq)| {
+            let order = match sort {
+                Sort::Imported => a_seq.cmp(b_seq),
+                Sort::Name => a
+                    .name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase()),
+                Sort::Rating => a.rating.cmp(&b.rating),
+                Sort::CaptureTime => a
+                    .source
+                    .exif
+                    .get("DateTimeOriginal")
+                    .cmp(&b.source.exif.get("DateTimeOriginal")),
+                Sort::Flag => {
+                    let rank = |flag| match flag {
+                        Flag::Reject => 0,
+                        Flag::None => 1,
+                        Flag::Pick => 2,
+                    };
+                    rank(a.flag).cmp(&rank(b.flag))
+                }
+            };
+            if descending { order.reverse() } else { order }
+        });
+        Ok(photos
+            .into_iter()
+            .map(|(photo, _)| photo.id.to_string())
+            .collect())
     }
 
     pub fn tag(
@@ -836,25 +971,78 @@ impl Project {
         expected: Option<Uuid>,
         request: Option<&str>,
     ) -> Result<Revision> {
+        let key = signature("op", &(id, &edit, expected))?;
+        self.edit_with_signature(id, edit, expected, request, &key)
+    }
+
+    pub(crate) fn edit_with_signature(
+        &mut self,
+        id: &str,
+        edit: Edit,
+        expected: Option<Uuid>,
+        request: Option<&str>,
+        key: &str,
+    ) -> Result<Revision> {
         edit.validate_numbers()?;
-        self.mutation(request, &signature("op", &(id, &edit, expected))?, |tx| {
+        self.mutation(request, key, |tx| {
             let photo = photo_in(tx, id)?;
             check_expected(&photo, expected)?;
             let mut revision = revision_in(tx, photo.id, photo.current_revision)?;
             revision.graph.edit(&photo, edit)?;
-            revision.parent_id = Some(revision.id);
-            revision.id = Uuid::new_v4();
-            revision.created_at = now();
-            insert_revision(tx, &revision)?;
-            tx.execute(
-                "UPDATE photos SET current = ?1 WHERE id = ?2",
-                params![revision.id.to_string(), photo.id.to_string()],
-            )?;
-            tx.execute(
-                "DELETE FROM redo WHERE photo_id = ?1",
-                [photo.id.to_string()],
-            )?;
-            Ok(revision)
+            commit_revision(tx, revision)
+        })
+    }
+
+    pub fn develop_raw(
+        &mut self,
+        id: &str,
+        settings: RawSettings,
+        expected: Option<Uuid>,
+        request: Option<&str>,
+    ) -> Result<Revision> {
+        let key = signature("raw.develop", &(id, &settings, expected))?;
+        if let Some(result) = receipt(&self.db, request, &key)? {
+            return Ok(result);
+        }
+        let photo = self.photo(id)?;
+        check_expected(&photo, expected)?;
+        let baseline = photo.raw_baseline.as_ref().ok_or_else(|| {
+            Error::new(
+                ErrorCode::Unsupported,
+                "RAW development requires an imported RAW source",
+            )
+        })?;
+        let current = revision_in(&self.db, photo.id, photo.current_revision)?;
+        let active = current.graph.raw_develop.as_ref().unwrap_or(baseline);
+        let mut source = self.open_verified_source(&photo)?;
+        let development = if active.settings == settings {
+            None
+        } else if baseline.settings == settings {
+            Some(baseline.clone())
+        } else {
+            Some(
+                raw::develop(
+                    &self.root,
+                    &mut source,
+                    &photo.source.format,
+                    &photo.asset_hash,
+                    &settings,
+                )?
+                .0,
+            )
+        };
+        self.mutation(request, &key, |tx| {
+            let latest = photo_in(tx, id)?;
+            check_expected(&latest, Some(photo.current_revision))?;
+            let Some(development) = development else {
+                return Ok(current);
+            };
+            let mut revision = current;
+            revision.graph.raw_develop = (development.dependency_blake3
+                != baseline.dependency_blake3)
+                .then_some(development);
+            stages(&latest, &revision.graph)?;
+            commit_revision(tx, revision)
         })
     }
 
@@ -934,7 +1122,9 @@ mod tests {
         );
         project
             .db
-            .execute_batch("DROP TABLE jobs; PRAGMA user_version=1;")
+            .execute_batch(
+                "DROP TABLE jobs; DROP TABLE reference_images; DROP TABLE color_samples; DROP TABLE presets; ALTER TABLE photos DROP COLUMN raw_json; PRAGMA user_version=1;",
+            )
             .unwrap();
         drop(project);
         let moved = dir.path().join("new.orp");

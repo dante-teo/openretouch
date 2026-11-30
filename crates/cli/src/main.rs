@@ -27,7 +27,7 @@ struct Cli {
     /// Path to an existing .orp project, except when creating one.
     #[arg(long, global = true, value_name = "DIRECTORY")]
     project: Option<PathBuf>,
-    /// Idempotency key for creation, import, tagging, editing, navigation and render jobs.
+    /// Idempotency key for project mutations and render jobs.
     #[arg(long, global = true, value_name = "ID")]
     request_id: Option<String>,
     #[command(subcommand)]
@@ -50,7 +50,7 @@ enum Command {
         #[command(subcommand)]
         command: ProjectCommand,
     },
-    /// Import photos or recursively scan directories for JPEG, PNG and TIFF.
+    /// Import photos or recursively scan directories for RAW, HEIC, JPEG, PNG and TIFF.
     Import {
         #[arg(required = true)]
         paths: Vec<PathBuf>,
@@ -73,6 +73,33 @@ enum Command {
         #[command(subcommand)]
         command: CoordsCommand,
     },
+    /// Inspect a built-in output profile or compatible custom ICC file.
+    Profile {
+        #[arg(value_enum, default_value = "srgb", conflicts_with = "icc")]
+        profile: ProfileArg,
+        #[arg(long)]
+        icc: Option<PathBuf>,
+    },
+    /// Create, exchange, and synchronize reusable adjustment presets.
+    Presets {
+        #[command(subcommand)]
+        command: PresetsCommand,
+    },
+    /// Import, inspect, and remove reference photographs.
+    References {
+        #[command(subcommand)]
+        command: ReferencesCommand,
+    },
+    /// Measure or save image color statistics and apply reference-based matching.
+    Samples {
+        #[command(subcommand)]
+        command: SamplesCommand,
+    },
+    /// Reprocess the original sensor file with absolute development settings.
+    Raw {
+        #[command(subcommand)]
+        command: RawCommand,
+    },
     /// List or change the operations in a photo revision.
     Op {
         #[command(subcommand)]
@@ -90,7 +117,7 @@ enum Command {
         #[command(flatten)]
         output: Output,
     },
-    /// Export one photo at full resolution as JPEG or 16-bit PNG.
+    /// Export one photo at full resolution as JPEG, PNG or TIFF.
     Export {
         #[command(flatten)]
         target: Target,
@@ -108,6 +135,14 @@ enum Command {
 enum SchemaName {
     Response,
     Operation,
+    Adjustment,
+    RawSettings,
+    SampleInput,
+    SampleRegion,
+    MatchSettings,
+    Preset,
+    PresetSync,
+    PresetTargets,
     Graph,
     Coordinates,
     Artifact,
@@ -148,6 +183,8 @@ enum SortArg {
     Imported,
     Name,
     Rating,
+    CaptureTime,
+    Flag,
 }
 impl From<SortArg> for Sort {
     fn from(value: SortArg) -> Self {
@@ -155,6 +192,8 @@ impl From<SortArg> for Sort {
             SortArg::Imported => Self::Imported,
             SortArg::Name => Self::Name,
             SortArg::Rating => Self::Rating,
+            SortArg::CaptureTime => Self::CaptureTime,
+            SortArg::Flag => Self::Flag,
         }
     }
 }
@@ -224,14 +263,59 @@ struct Target {
     revision: Selection,
 }
 
+#[derive(Clone, Copy, Default, ValueEnum)]
+enum ProfileArg {
+    #[default]
+    Srgb,
+    DisplayP3,
+    AdobeRgb,
+    ProphotoRgb,
+}
+
+#[derive(Clone, Copy, Default, ValueEnum)]
+enum MetadataArg {
+    #[default]
+    Strip,
+    Copyright,
+    Camera,
+    Custom,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum MetadataFieldArg {
+    Capture,
+    Camera,
+    Exposure,
+    Copyright,
+    Gps,
+}
+
 #[derive(Args)]
 struct Output {
-    /// New path ending in .png, .jpg or .jpeg; parent directory must exist.
+    /// New path ending in .png, .jpg, .jpeg, .tif or .tiff; parent directory must exist.
     #[arg(short, long, value_name = "FILE")]
     output: PathBuf,
     /// JPEG encoding quality (1–100); PNG is lossless.
     #[arg(long, default_value_t = 90, value_parser = clap::value_parser!(u8).range(1..=100))]
     quality: u8,
+    /// Destination RGB profile. Defaults to sRGB.
+    #[arg(long, value_enum)]
+    profile: Option<ProfileArg>,
+    /// Embed and convert into this compatible RGB ICC file.
+    #[arg(long, conflicts_with = "profile")]
+    icc: Option<PathBuf>,
+    /// Output sample depth. Defaults to 8 for JPEG and 16 otherwise.
+    #[arg(long)]
+    bits: Option<u8>,
+    /// Policy for copying selected Exif fields from the original.
+    #[arg(long, value_enum, default_value = "strip")]
+    metadata: MetadataArg,
+    /// Fields to copy when using custom metadata. GPS requires explicit selection.
+    #[arg(long, value_enum, value_delimiter = ',')]
+    metadata_fields: Vec<MetadataFieldArg>,
+    /// Exact EXIF names, such as DateTimeOriginal or Artist, for custom metadata.
+    #[arg(long, value_delimiter = ',')]
+    metadata_tags: Vec<String>,
 }
 
 impl Output {
@@ -245,20 +329,78 @@ impl Output {
         {
             Some("png") => OutputFormat::Png,
             Some("jpg" | "jpeg") => OutputFormat::Jpeg,
+            Some("tif" | "tiff") => OutputFormat::Tiff,
             _ => {
                 return Err(Error::new(
                     ErrorCode::Unsupported,
-                    "output file extension must be .png, .jpg or .jpeg",
+                    "output file extension must be PNG, JPEG or TIFF",
                 ));
             }
+        };
+        let profile = select_profile(self.profile.unwrap_or_default(), self.icc)?;
+        if !matches!(self.metadata, MetadataArg::Custom)
+            && (!self.metadata_fields.is_empty() || !self.metadata_tags.is_empty())
+        {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                "--metadata-fields and --metadata-tags require --metadata custom",
+            ));
+        }
+        let metadata = match self.metadata {
+            MetadataArg::Strip => MetadataPolicy::Strip,
+            MetadataArg::Copyright => MetadataPolicy::Copyright,
+            MetadataArg::Camera => MetadataPolicy::Camera,
+            MetadataArg::Custom => MetadataPolicy::Custom {
+                tags: self.metadata_tags,
+                fields: self
+                    .metadata_fields
+                    .into_iter()
+                    .map(|field| match field {
+                        MetadataFieldArg::Capture => MetadataField::Capture,
+                        MetadataFieldArg::Camera => MetadataField::Camera,
+                        MetadataFieldArg::Exposure => MetadataField::Exposure,
+                        MetadataFieldArg::Copyright => MetadataField::Copyright,
+                        MetadataFieldArg::Gps => MetadataField::Gps,
+                    })
+                    .collect(),
+            },
         };
         Ok(RenderRequest {
             input,
             path: self.output,
             format,
             quality: self.quality,
+            options: ExportOptions {
+                profile,
+                bits: self.bits,
+                metadata,
+            },
         })
     }
+}
+
+fn select_profile(profile: ProfileArg, icc_file: Option<PathBuf>) -> Result<ExportProfile> {
+    let profile = if let Some(path) = icc_file {
+        let file = std::fs::File::open(&path)?;
+        if file.metadata()?.len() > 1024 * 1024 {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                "custom ICC must be at most 1 MiB",
+            ));
+        }
+        use io::Read;
+        let mut icc = Vec::new();
+        file.take(1024 * 1024 + 1).read_to_end(&mut icc)?;
+        ExportProfile::Custom { icc }
+    } else {
+        match profile {
+            ProfileArg::Srgb => ExportProfile::Srgb,
+            ProfileArg::DisplayP3 => ExportProfile::DisplayP3,
+            ProfileArg::AdobeRgb => ExportProfile::AdobeRgb,
+            ProfileArg::ProphotoRgb => ExportProfile::ProPhotoRgb,
+        }
+    };
+    Ok(profile)
 }
 
 #[derive(Subcommand)]
@@ -302,10 +444,34 @@ enum InspectCommand {
         #[command(flatten)]
         output: Output,
     },
-    /// Render 1–200 photos in the supplied order with their short IDs.
+    /// Compare a saved revision with one operation bypassed on the left.
+    Operation {
+        #[command(flatten)]
+        target: Target,
+        operation: Uuid,
+        #[arg(long, default_value_t = 1200, value_parser = clap::value_parser!(u32).range(1..=32768))]
+        max_edge: u32,
+        #[command(flatten)]
+        output: Output,
+    },
+    /// Show sRGB black clipping in blue and white/channel clipping in red.
+    Clipping {
+        #[command(flatten)]
+        target: Target,
+        #[arg(long, default_value_t = 1200, value_parser = clap::value_parser!(u32).range(1..=32768))]
+        max_edge: u32,
+        #[command(flatten)]
+        output: Output,
+    },
+    /// Render 1–200 photos with their short IDs, in the supplied order by default.
     Contact {
         #[arg(required = true, value_delimiter = ',')]
         photos: Vec<String>,
+        /// Order panels by the selected field. Imported uses project import order.
+        #[arg(long, value_enum)]
+        sort: Option<SortArg>,
+        #[arg(long, requires = "sort")]
+        descending: bool,
         /// Revision selection for each photo (typically current or original).
         #[arg(long, default_value = "current")]
         revision: Selection,
@@ -329,7 +495,7 @@ enum CoordsCommand {
     /// Map one subpixel point using a succeeded job's stored artifact metadata.
     Map {
         job: Uuid,
-        /// Zero-based mapping index (left-to-right for comparison, input order for contact sheets).
+        /// Zero-based index in the artifact's panel order.
         #[arg(long, default_value_t = 0)]
         panel: usize,
         #[arg(long, value_enum, default_value_t = Direction::ToSource)]
@@ -387,11 +553,192 @@ impl From<CropArgs> for Rect {
 }
 
 #[derive(Subcommand)]
+enum PresetsCommand {
+    /// Capture global photographic operations from the selected revision.
+    Create {
+        name: String,
+        #[command(flatten)]
+        target: Target,
+        /// Comma-separated operation UUIDs. Omit to capture all portable operations.
+        #[arg(long, value_delimiter = ',')]
+        operations: Vec<Uuid>,
+    },
+    List,
+    Show {
+        id: Uuid,
+        #[arg(long)]
+        edition: Option<u32>,
+    },
+    /// Validate a portable preset JSON file.
+    Validate {
+        file: PathBuf,
+    },
+    Import {
+        file: PathBuf,
+        #[arg(long)]
+        expect_edition: Option<u32>,
+    },
+    Export {
+        id: Uuid,
+        #[arg(long)]
+        edition: Option<u32>,
+        #[arg(short, long)]
+        output: PathBuf,
+    },
+    Apply {
+        id: Uuid,
+        #[arg(long)]
+        edition: Option<u32>,
+        #[arg(
+            value_delimiter = ',',
+            required_unless_present = "targets",
+            conflicts_with = "targets"
+        )]
+        photos: Vec<String>,
+        #[arg(long)]
+        expect_revision: Option<Uuid>,
+        /// JSON array of photos with optional expected revisions.
+        #[arg(long)]
+        targets: Option<PathBuf>,
+        /// JSON synchronization options for categories and override resets.
+        #[arg(long)]
+        sync: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum ReferencesCommand {
+    Import { path: PathBuf },
+    List,
+    Show { id: Uuid },
+    Remove { id: Uuid },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum SampleSpaceArg {
+    LinearRec2020,
+    Srgb,
+    Oklab,
+}
+
+impl From<SampleSpaceArg> for SampleSpace {
+    fn from(value: SampleSpaceArg) -> Self {
+        match value {
+            SampleSpaceArg::LinearRec2020 => Self::LinearRec2020,
+            SampleSpaceArg::Srgb => Self::Srgb,
+            SampleSpaceArg::Oklab => Self::Oklab,
+        }
+    }
+}
+
+#[derive(Args)]
+struct SamplingArgs {
+    /// JSON source descriptor selecting a project photo or reference.
+    #[arg(long)]
+    input: PathBuf,
+    /// JSON native-resolution region. Omit to sample the full image.
+    #[arg(long)]
+    region: Option<PathBuf>,
+    /// Color space reported by the three channel distributions.
+    #[arg(long, value_enum, default_value = "linear-rec2020")]
+    space: SampleSpaceArg,
+}
+
+impl SamplingArgs {
+    fn load(self) -> Result<(SampleInput, SampleRegion, SampleSpace)> {
+        Ok((
+            read_json(&self.input)?,
+            self.region
+                .as_deref()
+                .map(read_json)
+                .transpose()?
+                .unwrap_or_default(),
+            self.space.into(),
+        ))
+    }
+}
+
+#[derive(Subcommand)]
+enum SamplesCommand {
+    Measure {
+        #[command(flatten)]
+        args: SamplingArgs,
+    },
+    Save {
+        name: String,
+        #[command(flatten)]
+        args: SamplingArgs,
+    },
+    List,
+    Show {
+        id: Uuid,
+    },
+    Match {
+        photo: String,
+        /// JSON match settings containing a named reference sample.
+        #[arg(long)]
+        settings: PathBuf,
+        #[command(flatten)]
+        guard: Guard,
+    },
+}
+
+#[derive(Subcommand)]
+enum RawCommand {
+    /// Develop a RAW photo with the complete settings in a JSON file.
+    Develop {
+        photo: String,
+        #[arg(long, value_name = "FILE")]
+        settings: PathBuf,
+        #[command(flatten)]
+        guard: Guard,
+    },
+}
+
+#[derive(Subcommand)]
 enum OpCommand {
     /// Show stable operation IDs and absolute parameters in a revision.
     List {
         #[command(flatten)]
         target: Target,
+    },
+    /// Add a versioned adjustment from JSON. Use schema adjustment to see the accepted parameters.
+    Add {
+        photo: String,
+        #[arg(long, value_name = "FILE")]
+        parameters: PathBuf,
+        #[command(flatten)]
+        options: AddOptions,
+    },
+    /// Apply a calibrated Lensfun distortion profile before composition.
+    LensProfile {
+        photo: String,
+        /// Lensfun database XML file or directory.
+        #[arg(long)]
+        database: Option<PathBuf>,
+        /// Camera make override. Defaults to imported EXIF.
+        #[arg(long)]
+        camera_make: Option<String>,
+        /// Camera model override. Defaults to imported EXIF.
+        #[arg(long)]
+        camera_model: Option<String>,
+        /// Exact Lensfun lens model override. Defaults to imported EXIF.
+        #[arg(long)]
+        lens_model: Option<String>,
+        /// Actual shot focal length in millimeters. Defaults to imported EXIF.
+        #[arg(long)]
+        focal_mm: Option<f64>,
+        /// Replace this lens operation and keep its operation ID.
+        #[arg(long, conflicts_with = "index")]
+        replace: Option<Uuid>,
+        /// Lens correction strength (0–1).
+        #[arg(long, default_value_t = 1.0)]
+        strength: f64,
+        /// Zero-based insertion index. Defaults to the start of the edit list.
+        #[arg(long)]
+        index: Option<usize>,
+        #[command(flatten)]
+        guard: Guard,
     },
     /// Add an exposure adjustment (−10 to +10 EV).
     Exposure {
@@ -413,6 +760,9 @@ enum OpCommand {
     Update {
         photo: String,
         operation: Uuid,
+        /// JSON file containing an Adjustment object.
+        #[arg(long, conflicts_with_all = ["ev", "rect"])]
+        parameters: Option<PathBuf>,
         /// Absolute exposure in EV (−10 to +10).
         #[arg(long, allow_negative_numbers = true, conflicts_with = "rect")]
         ev: Option<f64>,
@@ -524,10 +874,27 @@ fn capabilities() -> Capabilities {
             "jpeg_import",
             "png_import",
             "tiff_import",
+            "heic_import",
+            "raw_import",
+            "raw_development",
             "jpeg_export",
             "png_export",
+            "tiff_export",
+            "output_profiles",
+            "metadata_policies",
+            "geometry",
+            "lens_profile",
+            "references",
+            "color_sampling",
+            "reference_matching",
+            "presets",
+            "operation_comparison",
+            "clipping_visualization",
             "icc",
             "exposure",
+            "photographic_adjustments",
+            "curves",
+            "color_grading",
             "crop",
             "roi",
             "comparison",
@@ -536,8 +903,6 @@ fn capabilities() -> Capabilities {
             "jobs",
         ],
         unsupported: vec![
-            "raw_import",
-            "heic_import",
             "semantic_segmentation",
             "face_landmarks",
             "pose_landmarks",
@@ -576,6 +941,16 @@ enum Response {
     Job(Job),
     Jobs(Page<Job>),
     Point(Point),
+    Reference(ReferenceImage),
+    References(Vec<ReferenceImage>),
+    Statistics(ColorStatistics),
+    Sample(NamedSample),
+    Samples(Vec<NamedSample>),
+    Preset(Preset),
+    Presets(Vec<Preset>),
+    Revisions(Vec<Revision>),
+    SavedPath(PathBuf),
+    Profile(ProfileInfo),
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -595,6 +970,14 @@ enum Envelope {
 fn schema(name: SchemaName) -> Result<Response> {
     Ok(Response::Schema(serde_json::to_value(match name {
         SchemaName::Response => schema_for!(Envelope),
+        SchemaName::Preset => schema_for!(Preset),
+        SchemaName::PresetSync => schema_for!(PresetSync),
+        SchemaName::PresetTargets => schema_for!(Vec<PresetTarget>),
+        SchemaName::RawSettings => schema_for!(RawSettings),
+        SchemaName::SampleInput => schema_for!(SampleInput),
+        SchemaName::SampleRegion => schema_for!(SampleRegion),
+        SchemaName::MatchSettings => schema_for!(MatchSettings),
+        SchemaName::Adjustment => schema_for!(Adjustment),
         SchemaName::Operation => schema_for!(Operation),
         SchemaName::Graph => schema_for!(Graph),
         SchemaName::Coordinates => schema_for!(Mapping),
@@ -602,6 +985,15 @@ fn schema(name: SchemaName) -> Result<Response> {
         SchemaName::RenderRequest => schema_for!(RenderRequest),
         SchemaName::PhotoQuery => schema_for!(PhotoQuery),
     })?))
+}
+
+fn read_json<T: serde::de::DeserializeOwned>(path: &std::path::Path) -> Result<T> {
+    serde_json::from_reader(io::BufReader::new(std::fs::File::open(path)?)).map_err(|e| {
+        Error::new(
+            ErrorCode::InvalidArgument,
+            format!("{}: {e}", path.display()),
+        )
+    })
 }
 
 fn single(target: Target, roi: Option<PixelRegion>, max_edge: Option<u32>) -> RenderInput {
@@ -772,8 +1164,36 @@ fn run(cli: Cli) -> Result<Response> {
                 },
                 output,
             ),
+            InspectCommand::Operation {
+                target,
+                operation,
+                max_edge,
+                output,
+            } => render(
+                RenderInput::OperationComparison {
+                    photo: target.photo,
+                    selection: target.revision,
+                    operation,
+                    max_edge,
+                },
+                output,
+            ),
+            InspectCommand::Clipping {
+                target,
+                max_edge,
+                output,
+            } => render(
+                RenderInput::Clipping {
+                    photo: target.photo,
+                    selection: target.revision,
+                    max_edge,
+                },
+                output,
+            ),
             InspectCommand::Contact {
                 photos,
+                sort,
+                descending,
                 revision,
                 columns,
                 cell,
@@ -781,6 +1201,8 @@ fn run(cli: Cli) -> Result<Response> {
             } => render(
                 RenderInput::Contact {
                     photos,
+                    sort: sort.map(Into::into),
+                    descending,
                     selection: revision,
                     columns,
                     cell,
@@ -798,16 +1220,7 @@ fn run(cli: Cli) -> Result<Response> {
                     y,
                 },
         } => {
-            let job = open()?.job(job)?;
-            if !matches!(job.status, JobStatus::Succeeded) {
-                return Err(Error::new(
-                    ErrorCode::JobConflict,
-                    "coordinate mapping requires a succeeded job",
-                ));
-            }
-            let artifact = job
-                .artifact
-                .ok_or_else(|| Error::new(ErrorCode::NotFound, "job has no artifact"))?;
+            let artifact = open()?.verified_artifact(job)?;
             let mapping = artifact.mappings.get(panel).ok_or_else(|| {
                 Error::new(
                     ErrorCode::InvalidArgument,
@@ -819,12 +1232,189 @@ fn run(cli: Cli) -> Result<Response> {
                 matches!(direction, Direction::ToSource),
             )?))
         }
+        Command::Profile { profile, icc } => {
+            Ok(Response::Profile(select_profile(profile, icc)?.info()?))
+        }
+        Command::Presets { command } => {
+            if let PresetsCommand::Validate { file } = command {
+                let preset: Preset = read_json(&file)?;
+                preset.validate()?;
+                return Ok(Response::Preset(preset));
+            }
+            let mut project = open()?;
+            match command {
+                PresetsCommand::Create {
+                    name,
+                    target,
+                    operations,
+                } => Ok(Response::Preset(project.preset_create(
+                    name,
+                    &target.photo,
+                    &target.revision,
+                    &operations,
+                    request,
+                )?)),
+                PresetsCommand::List => Ok(Response::Presets(project.presets()?)),
+                PresetsCommand::Show { id, edition } => {
+                    Ok(Response::Preset(project.preset(id, edition)?))
+                }
+                PresetsCommand::Import {
+                    file,
+                    expect_edition,
+                } => Ok(Response::Preset(project.preset_import(
+                    read_json(&file)?,
+                    expect_edition,
+                    request,
+                )?)),
+                PresetsCommand::Export {
+                    id,
+                    edition,
+                    output,
+                } => Ok(Response::SavedPath(
+                    project.preset_export(id, edition, &output)?,
+                )),
+                PresetsCommand::Apply {
+                    id,
+                    edition,
+                    photos,
+                    expect_revision,
+                    targets,
+                    sync,
+                } => {
+                    if expect_revision.is_some() && photos.len() != 1 {
+                        return Err(Error::new(
+                            ErrorCode::InvalidArgument,
+                            "--expect-revision is for one positional photo; use --targets for group guards",
+                        ));
+                    }
+                    let targets: Vec<PresetTarget> = if let Some(path) = targets {
+                        read_json(&path)?
+                    } else {
+                        photos
+                            .into_iter()
+                            .map(|photo| PresetTarget {
+                                photo,
+                                expect_revision,
+                            })
+                            .collect()
+                    };
+                    let sync = sync
+                        .as_deref()
+                        .map(read_json)
+                        .transpose()?
+                        .unwrap_or_default();
+                    Ok(Response::Revisions(
+                        project.preset_apply(id, edition, &targets, &sync, request)?,
+                    ))
+                }
+                PresetsCommand::Validate { .. } => unreachable!(),
+            }
+        }
+        Command::References { command } => {
+            let mut project = open()?;
+            match command {
+                ReferencesCommand::Import { path } => Ok(Response::Reference(
+                    project.reference_import(&path, request)?,
+                )),
+                ReferencesCommand::List => Ok(Response::References(project.references()?)),
+                ReferencesCommand::Show { id } => Ok(Response::Reference(project.reference(id)?)),
+                ReferencesCommand::Remove { id } => {
+                    Ok(Response::Reference(project.reference_remove(id, request)?))
+                }
+            }
+        }
+        Command::Samples { command } => {
+            let mut project = open()?;
+            match command {
+                SamplesCommand::Measure { args } => {
+                    let (input, region, space) = args.load()?;
+                    Ok(Response::Statistics(
+                        project.sample(&input, &region, space)?,
+                    ))
+                }
+                SamplesCommand::Save { name, args } => {
+                    let (input, region, space) = args.load()?;
+                    Ok(Response::Sample(
+                        project.sample_save(name, input, region, space, request)?,
+                    ))
+                }
+                SamplesCommand::List => Ok(Response::Samples(project.samples()?)),
+                SamplesCommand::Show { id } => Ok(Response::Sample(project.named_sample(id)?)),
+                SamplesCommand::Match {
+                    photo,
+                    settings,
+                    guard,
+                } => Ok(Response::Revision(project.match_sample(
+                    &photo,
+                    read_json(&settings)?,
+                    guard.expect_revision,
+                    request,
+                )?)),
+            }
+        }
+        Command::Raw {
+            command:
+                RawCommand::Develop {
+                    photo,
+                    settings,
+                    guard,
+                },
+        } => Ok(Response::Revision(open()?.develop_raw(
+            &photo,
+            read_json(&settings)?,
+            guard.expect_revision,
+            request,
+        )?)),
         Command::Op { command } => {
             let mut project = open()?;
             match command {
                 OpCommand::List { target } => Ok(Response::Revision(
                     project.revision(&target.photo, &target.revision)?,
                 )),
+                OpCommand::Add {
+                    photo,
+                    parameters,
+                    options,
+                } => edit(
+                    &mut project,
+                    photo,
+                    Edit::Add {
+                        adjustment: read_json(&parameters)?,
+                        strength: options.strength,
+                        index: options.index,
+                    },
+                    options.guard,
+                    request,
+                ),
+                OpCommand::LensProfile {
+                    photo,
+                    database,
+                    camera_make,
+                    camera_model,
+                    lens_model,
+                    focal_mm,
+                    replace,
+                    strength,
+                    index,
+                    guard,
+                } => {
+                    let selection = LensSelection {
+                        database,
+                        camera_make,
+                        camera_model,
+                        lens_model,
+                        focal_mm,
+                        replace,
+                    };
+                    Ok(Response::Revision(project.correct_lens(
+                        &photo,
+                        selection,
+                        strength,
+                        index,
+                        guard.expect_revision,
+                        request,
+                    )?))
+                }
                 OpCommand::Exposure { photo, ev, options } => edit(
                     &mut project,
                     photo,
@@ -854,14 +1444,18 @@ fn run(cli: Cli) -> Result<Response> {
                 OpCommand::Update {
                     photo,
                     operation,
+                    parameters,
                     ev,
                     rect,
                     strength,
                     enabled,
                     guard,
                 } => {
-                    let adjustment = ev
-                        .map(|ev| Adjustment::Exposure { ev })
+                    let adjustment = parameters
+                        .as_deref()
+                        .map(read_json)
+                        .transpose()?
+                        .or_else(|| ev.map(|ev| Adjustment::Exposure { ev }))
                         .or_else(|| rect.map(|rect| Adjustment::Crop { rect }));
                     if adjustment.is_none() && strength.is_none() && enabled.is_none() {
                         return Err(Error::new(

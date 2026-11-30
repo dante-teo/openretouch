@@ -65,7 +65,7 @@ fn import_edit_inspect_undo_reopen_export() {
         .save(&jpg)
         .unwrap();
     DynamicImage::ImageRgba16(photo.clone()).save(&tif).unwrap();
-    let raw_alias = root.join("camera.dng");
+    let raw_alias = root.join("camera.3fr");
     fs::copy(&tif, &raw_alias).unwrap();
     let bytes = fs::read(&photo_path).unwrap();
     let versioned_schema = decode(cli().args(["schema", "--json"]).output().unwrap(), 0);
@@ -351,7 +351,7 @@ fn import_edit_inspect_undo_reopen_export() {
     );
     assert_eq!(fs::read(&photo_path).unwrap(), bytes);
     assert_eq!(
-        invoke(&project, &["capabilities", "raw_import"], 5)["error"]["code"],
+        invoke(&project, &["capabilities", "semantic_segmentation"], 5)["error"]["code"],
         "unsupported"
     );
     fs::remove_file(&full).unwrap();
@@ -566,4 +566,742 @@ fn modified_reference_and_competing_edit_are_reported() {
         "source_modified"
     );
     assert!(!output.exists());
+}
+
+fn json_file(path: &Path, value: Value) {
+    fs::write(path, serde_json::to_vec(&value).unwrap()).unwrap();
+}
+
+#[test]
+fn photographic_neutrals_are_exact_and_projective_roi_matches_full_render() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let project = root.join("geometry.orp");
+    let source = root.join("gradient.png");
+    DynamicImage::ImageRgba16(ImageBuffer::from_fn(53, 37, |x, y| {
+        Rgba([
+            1500 + x as u16 * 975,
+            1100 + y as u16 * 1175,
+            9783,
+            if x > 5 { 65535 } else { 21000 },
+        ])
+    }))
+    .save(&source)
+    .unwrap();
+    ok(&project, &["project", "create"]);
+    let imports = ok(&project, &["import", as_path(&source)]);
+    let id = imports[0]["short_id"].as_str().unwrap();
+    let first = root.join("first.png");
+    let neutral = root.join("neutral.png");
+    ok(&project, &["export", id, "-o", as_path(&first)]);
+    let params = root.join("op.json");
+    for operator in [
+        serde_json::json!({"operator":"tone"}),
+        serde_json::json!({"operator":"white_balance"}),
+        serde_json::json!({"operator":"color"}),
+        serde_json::json!({"operator":"levels"}),
+        serde_json::json!({"operator":"detail","kind":"texture"}),
+        serde_json::json!({"operator":"curve","points":[{"input":0,"output":0},{"input":1,"output":1}]}),
+    ] {
+        json_file(
+            &params,
+            serde_json::json!({"type":"photographic","parameters":operator}),
+        );
+        ok(
+            &project,
+            &["op", "add", id, "--parameters", as_path(&params)],
+        );
+    }
+    json_file(
+        &params,
+        serde_json::json!({"type":"geometry","parameters":{}}),
+    );
+    ok(
+        &project,
+        &["op", "add", id, "--parameters", as_path(&params)],
+    );
+    ok(&project, &["export", id, "-o", as_path(&neutral)]);
+    assert_eq!(fs::read(&first).unwrap(), fs::read(&neutral).unwrap());
+
+    json_file(
+        &params,
+        serde_json::json!({
+            "type":"geometry", "parameters":{"rotate_degrees":8,"flip_horizontal":true,"canvas":"expand"}
+        }),
+    );
+    let rotation = ok(
+        &project,
+        &["op", "add", id, "--parameters", as_path(&params)],
+    );
+    json_file(
+        &params,
+        serde_json::json!({
+            "type":"geometry", "parameters":{"horizontal_perspective":0.12,"canvas":"expand"}
+        }),
+    );
+    ok(
+        &project,
+        &["op", "add", id, "--parameters", as_path(&params)],
+    );
+    json_file(
+        &params,
+        serde_json::json!({
+            "type":"photographic",
+            "parameters":{"operator":"detail","kind":"sharpening","amount":0.5,"radius":1.2},
+            "mask":{"type":"rectangle","rect":{"x":5,"y":3,"width":38,"height":25}}
+        }),
+    );
+    let detailed = ok(
+        &project,
+        &["op", "add", id, "--parameters", as_path(&params)],
+    );
+    let detail_id = detailed["graph"]["operations"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()["id"]
+        .as_str()
+        .unwrap();
+    let warm = root.join("roi.png");
+    let cold = root.join("roi-cold.png");
+    let full = root.join("full.png");
+
+    let roi = |path: &Path| {
+        ok(
+            &project,
+            &[
+                "inspect",
+                "roi",
+                id,
+                "--x",
+                "9",
+                "--y",
+                "10",
+                "--width",
+                "23",
+                "--height",
+                "14",
+                "-o",
+                as_path(path),
+            ],
+        )
+    };
+    let cold_job = roi(&cold);
+    let full_job = ok(&project, &["render", id, "-o", as_path(&full)]);
+    let warm_job = roi(&warm);
+    assert_eq!(
+        cold_job["artifact"]["blake3"],
+        warm_job["artifact"]["blake3"]
+    );
+    let full_pixels = image::open(&full).unwrap().into_rgba16();
+    let roi_pixels = image::open(&warm).unwrap().into_rgba16();
+    assert_eq!(
+        image::imageops::crop_imm(&full_pixels, 9, 10, 23, 14).to_image(),
+        roi_pixels
+    );
+    let job = full_job["id"].as_str().unwrap();
+    let source_point = ok(
+        &project,
+        &["coords", "map", job, "--x", "18.5", "--y", "17.5"],
+    );
+    let x = source_point["x"].as_f64().unwrap().to_string();
+    let y = source_point["y"].as_f64().unwrap().to_string();
+    let point = ok(
+        &project,
+        &[
+            "coords",
+            "map",
+            job,
+            "--direction",
+            "to-artifact",
+            "--x",
+            &x,
+            "--y",
+            &y,
+        ],
+    );
+    assert!((point["x"].as_f64().unwrap() - 18.5).abs() < 1e-9);
+    assert!((point["y"].as_f64().unwrap() - 17.5).abs() < 1e-9);
+    let compare = root.join("operation.png");
+    let comparison = ok(
+        &project,
+        &[
+            "inspect",
+            "operation",
+            id,
+            detail_id,
+            "-o",
+            as_path(&compare),
+        ],
+    );
+    assert_eq!(
+        comparison["artifact"]["mappings"][0]["bypass_operation"],
+        detail_id
+    );
+    assert_ne!(rotation["id"], detailed["id"]);
+    json_file(
+        &params,
+        serde_json::json!({
+            "type":"geometry","parameters":{"rectify_quad":[{"x":0,"y":0},{"x":1,"y":1},{"x":1,"y":0},{"x":0,"y":1}]}
+        }),
+    );
+    assert_eq!(
+        invoke(
+            &project,
+            &["op", "add", id, "--parameters", as_path(&params)],
+            2
+        )["error"]["code"],
+        "invalid_graph"
+    );
+    assert_eq!(
+        ok(&project, &["photos", "show", id])["current_revision"],
+        detailed["id"]
+    );
+}
+
+#[test]
+fn references_preserve_named_masked_statistics_and_matching_after_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let project = root.join("references.orp");
+    let source = root.join("subject.png");
+    let ref_path = root.join("reference.png");
+    ImageBuffer::from_fn(4, 2, |_, _| Rgba([82_u8, 82, 82, 255]))
+        .save(&source)
+        .unwrap();
+    ImageBuffer::from_fn(4, 2, |x, _| {
+        if x < 2 {
+            Rgba([125_u8, 125, 125, 255])
+        } else {
+            Rgba([230, 30, 20, 255])
+        }
+    })
+    .save(&ref_path)
+    .unwrap();
+    ok(&project, &["project", "create"]);
+    let main = ok(&project, &["import", as_path(&source)]);
+    let id = main[0]["short_id"].as_str().unwrap();
+    let reference = ok(
+        &project,
+        &[
+            "references",
+            "import",
+            as_path(&ref_path),
+            "--request-id",
+            "ref-import",
+        ],
+    );
+    let reference_id = reference["id"].as_str().unwrap();
+    let input = root.join("input.json");
+    let mask = root.join("region.json");
+    json_file(
+        &input,
+        serde_json::json!({"type":"reference","id":reference_id}),
+    );
+    json_file(
+        &mask,
+        serde_json::json!({
+            "type":"mask","mask":{"type":"raster","width":4,"height":2,"values":[1,1,0,0,1,1,0,0]}
+        }),
+    );
+    let args = [
+        "samples",
+        "save",
+        "Neutral patch",
+        "--input",
+        as_path(&input),
+        "--region",
+        as_path(&mask),
+        "--space",
+        "srgb",
+        "--request-id",
+        "named-patch",
+    ];
+    let saved = ok(&project, &args);
+    assert_eq!(saved, ok(&project, &args));
+    let stats = &saved["statistics"];
+    assert_eq!(stats["selected_pixels"], 4);
+    assert_eq!(stats["coverage"], 0.5);
+    assert!((stats["channels"][0]["mean"].as_f64().unwrap() - 125.0 / 255.0).abs() < 1e-5);
+    assert_eq!(
+        stats["luminance_histogram"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_u64().unwrap())
+            .sum::<u64>(),
+        4
+    );
+    assert_eq!(ok(&project, &["project", "open"])["photos"], 1);
+    let sample = saved["id"].as_str().unwrap();
+    assert_eq!(ok(&project, &["samples", "show", sample]), saved);
+    ok(&project, &["references", "remove", reference_id]);
+    assert_eq!(ok(&project, &["references", "list"]), serde_json::json!([]));
+    assert_eq!(ok(&project, &["samples", "show", sample]), saved);
+    let settings = root.join("match.json");
+    json_file(
+        &settings,
+        serde_json::json!({"reference":sample,"tone":1.0,"chroma":0.0}),
+    );
+    let applied = ok(
+        &project,
+        &[
+            "samples",
+            "match",
+            id,
+            "--settings",
+            as_path(&settings),
+            "--request-id",
+            "tone",
+        ],
+    );
+    assert_eq!(
+        applied["graph"]["operations"][0]["adjustment"]["parameters"]["chroma_delta"],
+        serde_json::json!([0.0, 0.0])
+    );
+    json_file(&input, serde_json::json!({"type":"photo","photo":id}));
+    json_file(&mask, serde_json::json!({"type":"pixel","x":1,"y":1}));
+    let measured = ok(
+        &project,
+        &[
+            "samples",
+            "measure",
+            "--input",
+            as_path(&input),
+            "--region",
+            as_path(&mask),
+        ],
+    );
+    assert!(
+        (measured["luminance"]["median"].as_f64().unwrap()
+            - stats["luminance"]["median"].as_f64().unwrap())
+        .abs()
+            < 1e-6
+    );
+}
+
+#[test]
+fn preset_editions_synchronize_atomically_and_respect_local_overrides() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let project = root.join("presets.orp");
+    let source = root.join("small.png");
+    image::RgbImage::from_pixel(10, 8, image::Rgb([120, 91, 76]))
+        .save(&source)
+        .unwrap();
+    ok(&project, &["project", "create"]);
+    let imports = ok(
+        &project,
+        &[
+            "import",
+            as_path(&source),
+            as_path(&source),
+            as_path(&source),
+        ],
+    );
+    let id = |i: usize| imports[i]["short_id"].as_str().unwrap();
+    ok(&project, &["op", "exposure", id(0), "--ev", "0.4"]);
+    let params = root.join("color.json");
+    json_file(
+        &params,
+        serde_json::json!({"type":"photographic","parameters":{"operator":"color","saturation":0.1}}),
+    );
+    ok(
+        &project,
+        &["op", "add", id(0), "--parameters", as_path(&params)],
+    );
+    let preset = ok(&project, &["presets", "create", "Base correction", id(0)]);
+    let preset_id = preset["id"].as_str().unwrap();
+    let exported = root.join("preset.json");
+    ok(
+        &project,
+        &["presets", "export", preset_id, "-o", as_path(&exported)],
+    );
+    assert_eq!(
+        ok(&project, &["presets", "validate", as_path(&exported)]),
+        preset
+    );
+    let mut invalid = preset.clone();
+    invalid["items"][0]["enabled"] = serde_json::json!(false);
+    invalid["items"][0]["adjustment"]["ev"] = serde_json::json!(12.0);
+    let invalid_path = root.join("invalid-preset.json");
+    json_file(&invalid_path, invalid);
+    assert_eq!(
+        invoke(
+            &project,
+            &["presets", "validate", as_path(&invalid_path)],
+            2
+        )["error"]["code"],
+        "invalid_graph"
+    );
+    let selected = format!("{},{}", id(1), id(2));
+    let applied = ok(
+        &project,
+        &[
+            "presets",
+            "apply",
+            preset_id,
+            &selected,
+            "--request-id",
+            "apply1",
+        ],
+    );
+    assert_eq!(
+        applied,
+        ok(&project, &["presets", "apply", preset_id, &selected])
+    );
+    let local_id = applied[0]["graph"]["operations"][0]["id"].as_str().unwrap();
+    let color_id = applied[0]["graph"]["operations"][1]["id"].as_str().unwrap();
+    ok(&project, &["op", "update", id(1), local_id, "--ev", "0.7"]);
+    ok(&project, &["op", "remove", id(1), color_id]);
+
+    let mut second = preset.clone();
+    second["edition"] = serde_json::json!(2);
+    second["items"][0]["adjustment"]["ev"] = serde_json::json!(0.2);
+    second["items"][1]["adjustment"]["parameters"]["saturation"] = serde_json::json!(0.3);
+    let new_path = root.join("preset-2.json");
+    json_file(&new_path, second);
+    ok(
+        &project,
+        &[
+            "presets",
+            "import",
+            as_path(&new_path),
+            "--expect-edition",
+            "1",
+        ],
+    );
+    let groups = root.join("targets.json");
+    json_file(
+        &groups,
+        serde_json::json!([{"photo":id(2)},{"photo":id(1),"expect_revision":applied[0]["id"]}]),
+    );
+    let stale = invoke(
+        &project,
+        &["presets", "apply", preset_id, "--targets", as_path(&groups)],
+        4,
+    );
+    assert_eq!(stale["error"]["code"], "revision_conflict");
+    assert_eq!(
+        ok(&project, &["photos", "show", id(2)])["current_revision"],
+        applied[1]["id"]
+    );
+    let synced = ok(&project, &["presets", "apply", preset_id, &selected]);
+    assert_eq!(
+        synced[0]["graph"]["operations"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(synced[0]["graph"]["operations"][0]["adjustment"]["ev"], 0.7);
+    assert_eq!(synced[1]["graph"]["operations"][0]["adjustment"]["ev"], 0.2);
+    let sync = root.join("sync.json");
+    json_file(
+        &sync,
+        serde_json::json!({"categories":["tone"],"reset_overrides":true}),
+    );
+    let reset = ok(
+        &project,
+        &[
+            "presets",
+            "apply",
+            preset_id,
+            id(1),
+            "--sync",
+            as_path(&sync),
+        ],
+    );
+    assert_eq!(reset[0]["graph"]["operations"][0]["id"], local_id);
+    assert_eq!(reset[0]["graph"]["operations"][0]["adjustment"]["ev"], 0.2);
+    assert_eq!(reset[0]["graph"]["operations"].as_array().unwrap().len(), 1);
+    json_file(&sync, serde_json::json!({"reset_overrides":true}));
+    let reset = ok(
+        &project,
+        &[
+            "presets",
+            "apply",
+            preset_id,
+            id(1),
+            "--sync",
+            as_path(&sync),
+        ],
+    );
+    assert_eq!(reset[0]["graph"]["operations"].as_array().unwrap().len(), 2);
+    assert_eq!(ok(&project, &["presets", "apply", preset_id, id(1)]), reset);
+}
+
+#[test]
+fn preset_slot_category_cannot_change_after_an_edition_omits_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("presets.orp");
+    let file = dir.path().join("preset.json");
+    let id = "e88768d1-9bf7-4177-a1e4-7fc84ac8edbd";
+    ok(&project, &["project", "create"]);
+    let first = serde_json::json!({
+        "version":1,"id":id,"name":"Corrections","edition":1,
+        "items":[
+            {"slot_id":"775e12a8-7e2b-4a87-8077-aa0278f45373","enabled":true,"strength":1.0,
+             "adjustment":{"type":"exposure","ev":0.5}},
+            {"slot_id":"bdd93c19-9c41-4d94-bbd8-077d622f31f1","enabled":true,"strength":1.0,
+             "adjustment":{"type":"photographic","parameters":{"operator":"color","saturation":0.1}}}
+        ]
+    });
+    json_file(&file, first.clone());
+    ok(&project, &["presets", "import", as_path(&file)]);
+    let mut second = first.clone();
+    second["edition"] = serde_json::json!(2);
+    second["items"].as_array_mut().unwrap().remove(0);
+    json_file(&file, second);
+    ok(
+        &project,
+        &["presets", "import", as_path(&file), "--expect-edition", "1"],
+    );
+
+    let mut third = first;
+    third["edition"] = serde_json::json!(3);
+    let mut invalid = third.clone();
+    invalid["items"][0]["adjustment"] = third["items"][1]["adjustment"].clone();
+    json_file(&file, invalid);
+    let args = ["presets", "import", as_path(&file), "--expect-edition", "2"];
+    assert_eq!(
+        invoke(&project, &args, 2)["error"]["code"],
+        "invalid_argument"
+    );
+    assert_eq!(ok(&project, &["presets", "show", id])["edition"], 2);
+
+    json_file(&file, third);
+    assert_eq!(ok(&project, &args)["edition"], 3);
+}
+
+#[test]
+fn explicit_contact_sheet_import_sort_uses_project_order_in_both_directions() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let project = root.join("contact.orp");
+    let source = root.join("photo.png");
+    image::RgbImage::from_pixel(6, 4, image::Rgb([120, 91, 76]))
+        .save(&source)
+        .unwrap();
+    ok(&project, &["project", "create"]);
+    let photos = ok(&project, &["import", as_path(&source), as_path(&source)]);
+    let first = as_str(&photos[0]["short_id"]);
+    let second = as_str(&photos[1]["id"]);
+    let forward = format!("{first},{second}");
+    let reverse = format!("{second},{first}");
+
+    for (name, selection, sort, first_panel) in [
+        ("caller", &reverse, &[][..], 1),
+        ("ascending", &reverse, &["--sort", "imported"][..], 0),
+        (
+            "descending",
+            &forward,
+            &["--sort", "imported", "--descending"][..],
+            1,
+        ),
+    ] {
+        let path = root.join(format!("{name}.png"));
+        let mut args = vec![
+            "inspect",
+            "contact",
+            selection,
+            "--cell",
+            "128",
+            "-o",
+            as_path(&path),
+        ];
+        args.extend_from_slice(sort);
+        let sheet = ok(&project, &args);
+        let panels = sheet["artifact"]["mappings"].as_array().unwrap();
+        assert_eq!(panels[0]["photo_id"], photos[first_panel]["id"]);
+        assert_eq!(panels[1]["photo_id"], photos[1 - first_panel]["id"]);
+    }
+}
+
+#[test]
+fn contact_sheet_orders_capture_times_and_pins_its_photo_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let project = root.join("contact.orp");
+    let encode = |name: &str, date: &[u8; 19], gray| {
+        let path = root.join(name);
+        let mut exif = vec![
+            b'I', b'I', 42, 0, 8, 0, 0, 0, 1, 0, 0x69, 0x87, 4, 0, 1, 0, 0, 0, 26, 0, 0, 0, 0, 0,
+            0, 0, 1, 0, 3, 0x90, 2, 0, 20, 0, 0, 0, 44, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        exif.extend(date);
+        exif.push(0);
+        let mut encoder = PngEncoder::new(fs::File::create(&path).unwrap());
+        encoder.set_exif_metadata(exif).unwrap();
+        encoder
+            .write_image(&[gray; 24], 6, 4, image::ExtendedColorType::L8)
+            .unwrap();
+        path
+    };
+    let later = encode("aaa.png", b"2024:01:02 18:25:30", 182);
+    let earlier = encode("zzz.png", b"2022:03:05 08:09:10", 49);
+    ok(&project, &["project", "create"]);
+    let photos = ok(&project, &["import", as_path(&later), as_path(&earlier)]);
+    let first = photos[0]["short_id"].as_str().unwrap();
+    let second = photos[1]["short_id"].as_str().unwrap();
+    let sheet = root.join("sheet.png");
+    let args = [
+        "inspect",
+        "contact",
+        first,
+        second,
+        "--sort",
+        "capture-time",
+        "--request-id",
+        "sheet",
+        "-o",
+        as_path(&sheet),
+    ];
+    let sheet = ok(&project, &args);
+    let panels = sheet["artifact"]["mappings"].as_array().unwrap();
+    assert_eq!(panels[0]["photo_id"], photos[1]["id"]);
+    assert_eq!(panels[1]["photo_id"], photos[0]["id"]);
+    assert_eq!(sheet["artifact"]["draft_thumbnail"], true);
+    ok(&project, &["op", "exposure", first, "--ev", "1"]);
+    assert_eq!(ok(&project, &args), sheet);
+}
+
+#[test]
+fn hdr_png_signaling_cannot_enter_the_sdr_pipeline() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("hdr.png");
+    image::RgbImage::from_pixel(4, 3, image::Rgb([80, 100, 160]))
+        .save(&target)
+        .unwrap();
+    let mut png = fs::read(&target).unwrap();
+    let cicp = [
+        0, 0, 0, 4, b'c', b'I', b'C', b'P', 9, 16, 0, 1, 77, 35, 35, 254,
+    ];
+    png.splice(33..33, cicp);
+    fs::write(&target, png).unwrap();
+    let project = dir.path().join("hdr.orp");
+    ok(&project, &["project", "create"]);
+    let rejected = invoke(&project, &["import", as_path(&target)], 5);
+    assert_eq!(rejected["error"]["code"], "unsupported");
+    assert_eq!(ok(&project, &["project", "open"])["photos"], 0);
+}
+
+#[test]
+fn calibrated_lens_mapping_survives_composition_reopening_and_native_roi() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let source = root.join("grid.png");
+    let project = root.join("lens.orp");
+    let params = root.join("lens.json");
+    image::RgbImage::from_fn(85, 61, |x, y| {
+        image::Rgb([x as u8 * 3, y as u8 * 4, ((x + y) % 8 * 30) as u8])
+    })
+    .save(&source)
+    .unwrap();
+    ok(&project, &["project", "create"]);
+    let photos = ok(&project, &["import", as_path(&source)]);
+    let id = as_str(&photos[0]["short_id"]);
+    json_file(
+        &params,
+        serde_json::json!({
+            "type":"lens_profile", "profile": {
+                "camera_make":"Fixture","camera_model":"Body","lens_make":"Fixture","lens_model":"Zoom",
+                "focal_mm":24.0,"database_blake3":"a".repeat(64),"model":"ptlens",
+                "coefficients":[0.032,-0.114,0.073],"camera_crop_factor":1.0,
+                "calibration_crop_factor":1.0,"calibration_aspect_ratio":1.5
+            }
+        }),
+    );
+    let revision = ok(
+        &project,
+        &["op", "add", id, "--parameters", as_path(&params)],
+    );
+    let op_id = as_str(&revision["graph"]["operations"][0]["id"]);
+    assert_eq!(
+        invoke(
+            &project,
+            &["op", "add", id, "--parameters", as_path(&params)],
+            2
+        )["error"]["code"],
+        "invalid_graph"
+    );
+    assert_eq!(
+        ok(&project, &["photos", "show", id])["current_revision"],
+        revision["id"]
+    );
+    json_file(
+        &params,
+        serde_json::json!({"type":"geometry","parameters":{"rotate_degrees":7,"aspect":"4:5"}}),
+    );
+    ok(
+        &project,
+        &["op", "add", id, "--parameters", as_path(&params)],
+    );
+    ok(&project, &["project", "open"]);
+    let full_path = root.join("full.png");
+    let roi_path = root.join("roi.png");
+    let before_path = root.join("compare.png");
+    let full = ok(&project, &["render", id, "-o", as_path(&full_path)]);
+    assert!(full["artifact"]["mappings"][0]["lens"].is_object());
+    ok(
+        &project,
+        &[
+            "inspect",
+            "operation",
+            id,
+            op_id,
+            "-o",
+            as_path(&before_path),
+        ],
+    );
+    let roi = ok(
+        &project,
+        &[
+            "inspect",
+            "roi",
+            id,
+            "--x",
+            "8",
+            "--y",
+            "9",
+            "--width",
+            "13",
+            "--height",
+            "15",
+            "-o",
+            as_path(&roi_path),
+        ],
+    );
+    let cropped = image::open(full_path).unwrap().into_rgba16();
+    assert_eq!(
+        image::imageops::crop_imm(&cropped, 8, 9, 13, 15).to_image(),
+        image::open(roi_path).unwrap().into_rgba16()
+    );
+    let artifact_point = ok(
+        &project,
+        &[
+            "coords",
+            "map",
+            as_str(&roi["id"]),
+            "--x",
+            "5.5",
+            "--y",
+            "6.5",
+        ],
+    );
+    let x = artifact_point["x"].as_f64().unwrap().to_string();
+    let y = artifact_point["y"].as_f64().unwrap().to_string();
+    let recovered = ok(
+        &project,
+        &[
+            "coords",
+            "map",
+            as_str(&full["id"]),
+            "--direction",
+            "to-artifact",
+            "--x",
+            &x,
+            "--y",
+            &y,
+        ],
+    );
+    assert!((recovered["x"].as_f64().unwrap() - 13.5).abs() < 1e-8);
+    assert!((recovered["y"].as_f64().unwrap() - 15.5).abs() < 1e-8);
 }

@@ -1,0 +1,1115 @@
+use std::{
+    borrow::Cow,
+    fs::File,
+    io::{BufRead, BufReader, BufWriter, Cursor, Seek, Write},
+    path::Path,
+};
+
+use exif::{Context, Field, In, Tag, Value};
+use image::{
+    ExtendedColorType, ImageDecoder, ImageEncoder, ImageFormat, ImageReader,
+    codecs::{jpeg::JpegEncoder, png::PngEncoder},
+};
+use lcms2::{
+    ColorSpaceSignature, Intent, Locale, MLU, PixelFormat, Profile, TagSignature, ToneCurve,
+    Transform,
+};
+use rayon::prelude::*;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use tiff::{
+    decoder::{Decoder, IfdDecoder},
+    encoder::{
+        DirectoryEncoder, Rational, SRational, TiffEncoder, TiffKindStandard, TiffValue, colortype,
+    },
+    tags::{ByteOrder, Tag as TiffTag, Type, ValueBuffer},
+};
+
+use crate::{
+    Error, ErrorCode, OutputFormat, Result,
+    color::{self, Raster},
+};
+
+#[derive(Clone, Debug, Default, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ExportProfile {
+    #[default]
+    Srgb,
+    DisplayP3,
+    AdobeRgb,
+    ProPhotoRgb,
+    Custom {
+        icc: Vec<u8>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MetadataField {
+    Capture,
+    Camera,
+    Exposure,
+    Copyright,
+    Gps,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum MetadataPolicy {
+    #[default]
+    Strip,
+    Copyright,
+    Camera,
+    Custom {
+        #[serde(default)]
+        fields: Vec<MetadataField>,
+        #[serde(default)]
+        tags: Vec<String>,
+    },
+}
+
+#[derive(Clone, Debug, Default, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ExportOptions {
+    pub profile: ExportProfile,
+    /// Defaults to 8 for JPEG and 16 for PNG and TIFF.
+    pub bits: Option<u8>,
+    pub metadata: MetadataPolicy,
+}
+
+impl ExportOptions {
+    pub(crate) fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub(crate) fn bits(&self, format: OutputFormat) -> Result<u8> {
+        match (format, self.bits) {
+            (OutputFormat::Jpeg, None | Some(8)) => Ok(8),
+            (OutputFormat::Png | OutputFormat::Tiff, None | Some(16)) => Ok(16),
+            (OutputFormat::Png | OutputFormat::Tiff, Some(8)) => Ok(8),
+            _ => Err(Error::new(
+                ErrorCode::Unsupported,
+                "JPEG supports 8-bit output; PNG and TIFF support 8- or 16-bit output",
+            )),
+        }
+    }
+}
+
+fn named(profile: Profile, name: &str) -> Result<Vec<u8>> {
+    let mut profile = profile;
+    let mut description = MLU::new(1);
+    if !description.set_text_ascii(name, Locale::new("en_US")) {
+        return Err(Error::new(
+            ErrorCode::Internal,
+            "cannot encode output profile description",
+        ));
+    }
+    if !profile.write_tag(
+        TagSignature::ProfileDescriptionTag,
+        lcms2::Tag::MLU(&description),
+    ) {
+        return Err(Error::new(
+            ErrorCode::Internal,
+            "cannot write output profile description",
+        ));
+    }
+    let mut bytes = profile.icc().map_err(color::cms_error)?;
+    color::fix_profile_date(&mut bytes);
+    Ok(bytes)
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
+pub struct ProfileInfo {
+    pub description: Option<String>,
+    pub blake3: String,
+    pub byte_length: usize,
+    pub rendering_intent: String,
+    pub gamut_mapping: String,
+}
+
+impl ExportProfile {
+    pub fn info(&self) -> Result<ProfileInfo> {
+        let bytes = self.icc()?;
+        let profile = color::parse_icc(&bytes)?;
+        Ok(ProfileInfo {
+            description: color::profile_description(&profile),
+            blake3: blake3::hash(&bytes).to_hex().to_string(),
+            byte_length: bytes.len(),
+            rendering_intent: "relative_colorimetric".into(),
+            gamut_mapping: "output_channel_clip".into(),
+        })
+    }
+
+    pub fn icc(&self) -> Result<Vec<u8>> {
+        let (name, primaries, white, curve) = match self {
+            Self::Srgb => return color::srgb_profile(),
+            Self::DisplayP3 => (
+                "Display P3",
+                [(0.680, 0.320), (0.265, 0.690), (0.150, 0.060)],
+                (0.3127, 0.3290),
+                color::srgb_curve()?,
+            ),
+            Self::AdobeRgb => (
+                "Adobe RGB (1998) primaries",
+                [(0.640, 0.330), (0.210, 0.710), (0.150, 0.060)],
+                (0.3127, 0.3290),
+                ToneCurve::new(563.0 / 256.0),
+            ),
+            Self::ProPhotoRgb => (
+                "ProPhoto RGB",
+                [(0.7347, 0.2653), (0.1596, 0.8404), (0.0366, 0.0001)],
+                (0.3457, 0.3585),
+                ToneCurve::new_parametric(4, &[1.8, 1.0, 0.0, 1.0 / 16.0, 0.03125])
+                    .map_err(color::cms_error)?,
+            ),
+            Self::Custom { icc } => {
+                if !(128..=1024 * 1024).contains(&icc.len()) {
+                    return Err(Error::new(
+                        ErrorCode::InvalidArgument,
+                        "custom ICC size must be 128 bytes to 1 MiB",
+                    ));
+                }
+                let profile = color::parse_icc(icc)?;
+                if profile.color_space() != ColorSpaceSignature::RgbData {
+                    return Err(Error::new(
+                        ErrorCode::Unsupported,
+                        "custom output ICC must describe RGB",
+                    ));
+                }
+                output_transform(&profile)?;
+                return Ok(icc.clone());
+            }
+        };
+        named(color::rgb_profile(white, primaries, &curve)?, name)
+    }
+}
+
+fn output_transform(profile: &Profile) -> Result<Transform<[f32; 3], [f32; 3]>> {
+    Transform::new(
+        &color::linear_rec2020()?,
+        PixelFormat::RGB_FLT,
+        profile,
+        PixelFormat::RGB_FLT,
+        Intent::RelativeColorimetric,
+    )
+    .map_err(color::cms_error)
+}
+
+fn color_samples<T: Send>(
+    raster: &Raster,
+    color: &ExportProfile,
+    icc: &[u8],
+    composite: bool,
+    quantize: impl Fn([f32; 3], f32) -> T + Sync,
+) -> Result<Vec<T>> {
+    let unassociate = |[r, g, b, a]: [f32; 4]| {
+        if composite {
+            [r, g, b]
+        } else if a > 0.0 {
+            [r / a, g / a, b / a]
+        } else {
+            [0.0; 3]
+        }
+    };
+    let checked = |rgb: [f32; 3], alpha| {
+        if rgb.iter().all(|value| value.is_finite()) {
+            Ok(quantize(rgb.map(|v| v.clamp(0.0, 1.0)), alpha))
+        } else {
+            Err(Error::new(
+                ErrorCode::InvalidImage,
+                "ICC conversion produced a non-finite sample",
+            ))
+        }
+    };
+    if *color == ExportProfile::Srgb {
+        return raster
+            .pixels
+            .par_iter()
+            .map(|&pixel| {
+                checked(
+                    color::rec2020_to_srgb_linear(unassociate(pixel)).map(color::linear_to_srgb),
+                    pixel[3],
+                )
+            })
+            .collect();
+    }
+    let transform = output_transform(&color::parse_icc(icc)?)?;
+    let mut result = Vec::with_capacity(raster.pixels.len());
+    let mut input = Vec::with_capacity(8192);
+    let mut output = vec![[0.0; 3]; 8192];
+    for chunk in raster.pixels.chunks(8192) {
+        input.clear();
+        input.extend(chunk.iter().copied().map(unassociate));
+        transform.transform_pixels(&input, &mut output[..input.len()]);
+        for (&rgb, pixel) in output.iter().zip(chunk) {
+            result.push(checked(rgb, pixel[3])?);
+        }
+    }
+    Ok(result)
+}
+
+#[derive(Default)]
+pub(crate) struct Metadata(Vec<Field>);
+
+const METADATA_FIELDS: &[(MetadataField, &[Tag])] = &[
+    (
+        MetadataField::Capture,
+        &[
+            Tag::DateTimeOriginal,
+            Tag::DateTimeDigitized,
+            Tag::OffsetTimeOriginal,
+            Tag::OffsetTimeDigitized,
+            Tag::SubSecTimeOriginal,
+            Tag::SubSecTimeDigitized,
+        ],
+    ),
+    (
+        MetadataField::Camera,
+        &[
+            Tag::Make,
+            Tag::Model,
+            Tag::LensMake,
+            Tag::LensModel,
+            Tag::LensSpecification,
+        ],
+    ),
+    (
+        MetadataField::Exposure,
+        &[
+            Tag::ExposureTime,
+            Tag::FNumber,
+            Tag::PhotographicSensitivity,
+            Tag::ExposureBiasValue,
+            Tag::FocalLength,
+            Tag::FocalLengthIn35mmFilm,
+            Tag::ExposureProgram,
+            Tag::MeteringMode,
+            Tag::Flash,
+            Tag::ExposureMode,
+            Tag::WhiteBalance,
+        ],
+    ),
+    (MetadataField::Copyright, &[Tag::Artist, Tag::Copyright]),
+    (
+        MetadataField::Gps,
+        &[
+            Tag::GPSVersionID,
+            Tag::GPSLatitudeRef,
+            Tag::GPSLatitude,
+            Tag::GPSLongitudeRef,
+            Tag::GPSLongitude,
+            Tag::GPSAltitudeRef,
+            Tag::GPSAltitude,
+            Tag::GPSTimeStamp,
+            Tag::GPSDateStamp,
+            Tag::GPSMapDatum,
+        ],
+    ),
+];
+
+fn category(tag: Tag) -> Option<MetadataField> {
+    METADATA_FIELDS
+        .iter()
+        .find_map(|(field, tags)| tags.contains(&tag).then_some(*field))
+}
+
+// Some RAW-backed TIFFs store tag 34855 as a signed TIFF integer. EXIF
+// requires SHORT, and standards-compliant readers otherwise drop the value.
+fn standardize_field(mut field: Field) -> Result<Field> {
+    if field.tag != Tag::PhotographicSensitivity || matches!(field.value, Value::Short(_)) {
+        return Ok(field);
+    }
+    let converted: Option<Vec<u16>> = match &field.value {
+        Value::Byte(values) => Some(values.iter().copied().map(u16::from).collect()),
+        Value::Long(values) => values.iter().map(|v| u16::try_from(*v).ok()).collect(),
+        Value::SByte(values) => values.iter().map(|v| u16::try_from(*v).ok()).collect(),
+        Value::SShort(values) => values.iter().map(|v| u16::try_from(*v).ok()).collect(),
+        Value::SLong(values) => values.iter().map(|v| u16::try_from(*v).ok()).collect(),
+        _ => None,
+    };
+    field.value = Value::Short(converted.filter(|values| !values.is_empty()).ok_or_else(||
+        Error::new(ErrorCode::Unsupported,"legacy ISO value cannot be represented in the EXIF PhotographicSensitivity field"))?);
+    Ok(field)
+}
+
+fn read_metadata(
+    reader: &mut (impl BufRead + Seek),
+    primary_only: bool,
+    select: impl Fn(Tag) -> bool,
+) -> Result<Vec<Field>> {
+    let tiff = matches!(
+        reader.fill_buf()?.get(..4),
+        Some(b"II\x2a\x00" | b"MM\x00\x2a" | b"II\x2b\x00" | b"MM\x00\x2b")
+    );
+    if !tiff {
+        return match exif::Reader::new().read_from_container(reader) {
+            Ok(exif) => Ok(exif
+                .fields()
+                .filter(|field| {
+                    (!primary_only || field.ifd_num == In::PRIMARY) && select(field.tag)
+                })
+                .cloned()
+                .collect()),
+            Err(exif::Error::NotFound(_)) => Ok(Vec::new()),
+            Err(error) => Err(Error::new(ErrorCode::InvalidImage, error.to_string())),
+        };
+    }
+
+    // The generic EXIF reader buffers an entire TIFF. Read its directories by offset.
+    let mut decoder = Decoder::new(reader).map_err(tiff_error)?;
+    let mut result = Vec::new();
+    let mut index = In::PRIMARY;
+    loop {
+        read_tiff_directory(
+            decoder.image_ifd(),
+            Context::Tiff,
+            index,
+            &select,
+            &mut result,
+        )?;
+        for (context, pointer) in [
+            (Context::Exif, TiffTag::ExifDirectory),
+            (Context::Gps, TiffTag::GpsDirectory),
+        ] {
+            if let Some(offset) = decoder
+                .find_tag_unsigned::<u64>(pointer)
+                .map_err(tiff_error)?
+            {
+                let directory = decoder
+                    .read_directory(tiff::tags::IfdPointer(offset))
+                    .map_err(tiff_error)?;
+                read_tiff_directory(
+                    decoder.read_directory_tags(&directory),
+                    context,
+                    index,
+                    &select,
+                    &mut result,
+                )?;
+            }
+        }
+        if primary_only || !decoder.more_images() {
+            break;
+        }
+        index = In(index
+            .0
+            .checked_add(1)
+            .ok_or_else(|| Error::new(ErrorCode::InvalidImage, "too many TIFF directories"))?);
+        decoder.next_image().map_err(tiff_error)?;
+    }
+    Ok(result)
+}
+
+fn read_tiff_directory(
+    mut directory: IfdDecoder<'_>,
+    context: Context,
+    ifd_num: In,
+    select: &impl Fn(Tag) -> bool,
+    result: &mut Vec<Field>,
+) -> Result<()> {
+    let tags: Vec<_> = directory
+        .directory()
+        .iter()
+        .filter_map(|(tag, _)| {
+            let exif_tag = Tag(context, tag.to_u16());
+            select(exif_tag).then_some((tag, exif_tag))
+        })
+        .collect();
+    let mut value = ValueBuffer::empty(Type::BYTE);
+    for (tiff_tag, tag) in tags {
+        if directory
+            .find_tag_buf(tiff_tag, &mut value)
+            .map_err(tiff_error)?
+            .is_some()
+        {
+            let value = exif_value(&mut value)?;
+            result.push(Field {
+                tag,
+                ifd_num,
+                value,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn native_values<T: bytemuck::Pod>(bytes: &[u8]) -> impl Iterator<Item = T> {
+    bytes
+        .chunks_exact(std::mem::size_of::<T>())
+        .map(bytemuck::pod_read_unaligned)
+}
+
+fn exif_value(buffer: &mut ValueBuffer) -> Result<Value> {
+    buffer.set_byte_order(ByteOrder::native());
+    let bytes = buffer.as_bytes();
+    Ok(match buffer.data_type() {
+        Type::BYTE => Value::Byte(bytes.to_vec()),
+        Type::ASCII => {
+            let mut strings: Vec<_> = bytes.split(|&byte| byte == 0).map(<[u8]>::to_vec).collect();
+            if strings.last().is_some_and(Vec::is_empty) {
+                strings.pop();
+            }
+            Value::Ascii(strings)
+        }
+        Type::SHORT => Value::Short(native_values(bytes).collect()),
+        Type::LONG => Value::Long(native_values(bytes).collect()),
+        Type::RATIONAL => Value::Rational(
+            native_values::<[u32; 2]>(bytes)
+                .map(|[num, denom]| exif::Rational { num, denom })
+                .collect(),
+        ),
+        Type::SBYTE => Value::SByte(native_values(bytes).collect()),
+        Type::UNDEFINED => Value::Undefined(bytes.to_vec(), 0),
+        Type::SSHORT => Value::SShort(native_values(bytes).collect()),
+        Type::SLONG => Value::SLong(native_values(bytes).collect()),
+        Type::SRATIONAL => Value::SRational(
+            native_values::<[i32; 2]>(bytes)
+                .map(|[num, denom]| exif::SRational { num, denom })
+                .collect(),
+        ),
+        Type::FLOAT => Value::Float(native_values(bytes).collect()),
+        Type::DOUBLE => Value::Double(native_values(bytes).collect()),
+        _ => {
+            return Err(Error::new(
+                ErrorCode::Unsupported,
+                "TIFF metadata field has an unsupported value type",
+            ));
+        }
+    })
+}
+
+// The TIFF encoder's string type rejects embedded NULs, including valid ASCII separators.
+struct TiffAscii<'a>(&'a [u8]);
+
+impl TiffValue for TiffAscii<'_> {
+    const BYTE_LEN: u8 = 1;
+    const FIELD_TYPE: Type = Type::ASCII;
+
+    fn count(&self) -> usize {
+        self.0.len()
+    }
+
+    fn data(&self) -> Cow<'_, [u8]> {
+        Cow::Borrowed(self.0)
+    }
+}
+
+impl Metadata {
+    pub(crate) fn from_file(file: &mut File, policy: &MetadataPolicy) -> Result<Self> {
+        Self::from_reader(&mut BufReader::new(file), policy)
+    }
+
+    fn from_reader(reader: &mut (impl BufRead + Seek), policy: &MetadataPolicy) -> Result<Self> {
+        let (categories, tags): (&[MetadataField], &[String]) = match policy {
+            MetadataPolicy::Strip => return Ok(Self::default()),
+            MetadataPolicy::Copyright => (&[MetadataField::Copyright], &[]),
+            MetadataPolicy::Camera => (
+                &[
+                    MetadataField::Copyright,
+                    MetadataField::Capture,
+                    MetadataField::Camera,
+                    MetadataField::Exposure,
+                ],
+                &[],
+            ),
+            MetadataPolicy::Custom { fields, tags } => (fields, tags),
+        };
+        for tag in tags {
+            if !METADATA_FIELDS
+                .iter()
+                .flat_map(|(_, tags)| tags.iter())
+                .any(|allowed| allowed.to_string() == *tag)
+            {
+                return Err(Error::new(
+                    ErrorCode::InvalidArgument,
+                    format!("unsupported metadata tag {tag}"),
+                ));
+            }
+        }
+        let fields = read_metadata(reader, true, |tag| {
+            category(tag).is_some_and(|field| categories.contains(&field))
+                || tags.contains(&tag.to_string())
+        })
+        .map_err(|error| Error::new(error.code, format!("cannot read source metadata: {error}")))?;
+        let fields = fields
+            .into_iter()
+            .map(standardize_field)
+            .collect::<Result<_>>()?;
+        Ok(Self(fields))
+    }
+
+    fn exif(&self) -> Result<Option<Vec<u8>>> {
+        if self.0.is_empty() {
+            return Ok(None);
+        }
+        let mut writer = exif::experimental::Writer::new();
+        for field in &self.0 {
+            writer.push_field(field);
+        }
+        let mut dst = Cursor::new(Vec::new());
+        writer.write(&mut dst, false).map_err(|error| {
+            Error::new(
+                ErrorCode::InvalidImage,
+                format!("cannot encode selected Exif fields: {error}"),
+            )
+        })?;
+        Ok(Some(dst.into_inner()))
+    }
+
+    fn tiff_fields<W: Write + std::io::Seek>(
+        &self,
+        directory: &mut DirectoryEncoder<'_, W, TiffKindStandard>,
+        context: Context,
+    ) -> Result<()> {
+        for field in self.0.iter().filter(|field| field.tag.context() == context) {
+            let tag = TiffTag::from_u16_exhaustive(field.tag.number());
+            match &field.value {
+                Value::Ascii(values) => {
+                    let mut bytes = Vec::new();
+                    for text in values {
+                        if !text.is_ascii() || text.contains(&0) {
+                            return Err(Error::new(
+                                ErrorCode::Unsupported,
+                                "invalid TIFF metadata ASCII text",
+                            ));
+                        }
+                        bytes.extend_from_slice(text);
+                        bytes.push(0);
+                    }
+                    directory.write_tag(tag, TiffAscii(&bytes))
+                }
+                Value::Byte(values) => directory.write_tag(tag, values.as_slice()),
+                Value::Short(values) => directory.write_tag(tag, values.as_slice()),
+                Value::Long(values) => directory.write_tag(tag, values.as_slice()),
+                Value::SByte(values) => directory.write_tag(tag, values.as_slice()),
+                Value::SShort(values) => directory.write_tag(tag, values.as_slice()),
+                Value::SLong(values) => directory.write_tag(tag, values.as_slice()),
+                Value::Rational(values) => {
+                    let values: Vec<_> = values
+                        .iter()
+                        .map(|v| Rational {
+                            n: v.num,
+                            d: v.denom,
+                        })
+                        .collect();
+                    directory.write_tag(tag, values.as_slice())
+                }
+                Value::SRational(values) => {
+                    let values: Vec<_> = values
+                        .iter()
+                        .map(|v| SRational {
+                            n: v.num,
+                            d: v.denom,
+                        })
+                        .collect();
+                    directory.write_tag(tag, values.as_slice())
+                }
+                _ => {
+                    return Err(Error::new(
+                        ErrorCode::Unsupported,
+                        format!(
+                            "TIFF cannot preserve metadata tag {} with this value type",
+                            field.tag
+                        ),
+                    ));
+                }
+            }
+            .map_err(tiff_error)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn verify(&self, path: &Path) -> Result<Vec<String>> {
+        self.verify_reader(&mut BufReader::new(File::open(path)?))
+    }
+
+    fn verify_reader(&self, reader: &mut (impl BufRead + Seek)) -> Result<Vec<String>> {
+        let data = read_metadata(reader, false, |tag| {
+            tag == Tag::Orientation || category(tag).is_some() || tag.context() == Context::Gps
+        })
+        .map_err(|error| {
+            Error::new(
+                ErrorCode::InvalidImage,
+                format!("cannot verify exported metadata: {error}"),
+            )
+        })?;
+        let primary = |tag| {
+            data.iter()
+                .find(|field| field.tag == tag && field.ifd_num == In::PRIMARY)
+        };
+        if primary(Tag::Orientation).is_some_and(|field| field.value.get_uint(0) != Some(1)) {
+            return Err(Error::new(
+                ErrorCode::InvalidImage,
+                "export has stale orientation metadata",
+            ));
+        }
+        for field in data.iter().filter(|field| field.tag != Tag::Orientation) {
+            if !self.0.iter().any(|expected| expected.tag == field.tag) {
+                return Err(Error::new(
+                    ErrorCode::InvalidImage,
+                    "export contains unrequested metadata",
+                ));
+            }
+        }
+        let mut tags = Vec::with_capacity(self.0.len());
+        for expected in &self.0 {
+            let actual = primary(expected.tag);
+            if !actual.is_some_and(|field| {
+                format!("{:?}", field.value) == format!("{:?}", expected.value)
+            }) {
+                return Err(Error::new(
+                    ErrorCode::InvalidImage,
+                    format!("export metadata tag {} failed verification", expected.tag),
+                ));
+            }
+            tags.push(expected.tag.to_string());
+        }
+        tags.sort();
+        Ok(tags)
+    }
+}
+
+fn tiff_error(err: tiff::TiffError) -> Error {
+    Error::new(ErrorCode::InvalidImage, format!("TIFF: {err}"))
+}
+
+fn tiff<C: colortype::ColorType>(
+    destination: &mut BufWriter<&mut File>,
+    raster: &Raster,
+    metadata: &Metadata,
+    icc: &[u8],
+    samples: &[C::Inner],
+) -> Result<()>
+where
+    [C::Inner]: tiff::encoder::TiffValue,
+{
+    let mut writer = TiffEncoder::new(destination).map_err(tiff_error)?;
+    let mut pointers = Vec::new();
+    for (context, tag) in [
+        (Context::Exif, TiffTag::ExifDirectory),
+        (Context::Gps, TiffTag::GpsDirectory),
+    ] {
+        if metadata
+            .0
+            .iter()
+            .any(|field| field.tag.context() == context)
+        {
+            let mut directory = writer.extra_directory().map_err(tiff_error)?;
+            metadata.tiff_fields(&mut directory, context)?;
+            pointers.push((
+                tag,
+                directory.finish_with_offsets().map_err(tiff_error)?.offset,
+            ));
+        }
+    }
+    let mut image = writer
+        .new_image::<C>(raster.width, raster.height)
+        .map_err(tiff_error)?;
+    let directory = image.encoder();
+    directory
+        .write_tag(TiffTag::IccProfile, icc)
+        .map_err(tiff_error)?;
+    directory
+        .write_tag(TiffTag::ExtraSamples, 2_u16)
+        .map_err(tiff_error)?;
+    for (tag, offset) in pointers {
+        directory.write_tag(tag, offset).map_err(tiff_error)?;
+    }
+    metadata.tiff_fields(directory, Context::Tiff)?;
+    image.write_data(samples).map_err(tiff_error)
+}
+
+pub(crate) fn encode(
+    raster: &Raster,
+    format: OutputFormat,
+    quality: u8,
+    options: &ExportOptions,
+    metadata: &Metadata,
+    icc: &[u8],
+    file: &mut File,
+) -> Result<()> {
+    let bits = options.bits(format)?;
+    crate::resource::check_pixels(
+        raster.width,
+        raster.height,
+        if format == OutputFormat::Png { 48 } else { 32 },
+    )?;
+    if raster
+        .pixels
+        .par_iter()
+        .any(|p| p.iter().any(|value| !value.is_finite()))
+    {
+        return Err(Error::new(
+            ErrorCode::InvalidImage,
+            "render contains a non-finite sample",
+        ));
+    }
+    let mut writer = BufWriter::new(file);
+    let png = matches!(format, OutputFormat::Png);
+    let size = (raster.width, raster.height);
+    let sample8 = |v: f32| (v * 255.0).round() as u8;
+    let sample16 = |v: f32| (v * 65535.0).round() as u16;
+    let color = &options.profile;
+    if format == OutputFormat::Jpeg {
+        let samples = color_samples(raster, color, icc, true, |rgb, _| rgb.map(sample8))?;
+        let mut encoder = JpegEncoder::new_with_quality(&mut writer, quality);
+        set_metadata(&mut encoder, metadata, icc)?;
+        encoder.write_image(
+            bytemuck::cast_slice(&samples),
+            size.0,
+            size.1,
+            ExtendedColorType::Rgb8,
+        )?;
+    } else if bits == 8 {
+        let samples = color_samples(raster, color, icc, false, |[r, g, b], a| {
+            [r, g, b, a].map(sample8)
+        })?;
+        if png {
+            let mut encoder = PngEncoder::new(&mut writer);
+            set_metadata(&mut encoder, metadata, icc)?;
+            encoder.write_image(
+                bytemuck::cast_slice(&samples),
+                size.0,
+                size.1,
+                ExtendedColorType::Rgba8,
+            )?;
+        } else {
+            tiff::<colortype::RGBA8>(
+                &mut writer,
+                raster,
+                metadata,
+                icc,
+                bytemuck::cast_slice(&samples),
+            )?;
+        }
+    } else {
+        let samples = color_samples(raster, color, icc, false, |[r, g, b], a| {
+            [r, g, b, a].map(sample16)
+        })?;
+        if png {
+            let mut encoder = PngEncoder::new(&mut writer);
+            set_metadata(&mut encoder, metadata, icc)?;
+            encoder.write_image(
+                bytemuck::cast_slice(&samples),
+                size.0,
+                size.1,
+                ExtendedColorType::Rgba16,
+            )?;
+        } else {
+            tiff::<colortype::RGBA16>(
+                &mut writer,
+                raster,
+                metadata,
+                icc,
+                bytemuck::cast_slice(&samples),
+            )?;
+        }
+    }
+    writer.flush()?;
+    Ok(())
+}
+
+fn set_metadata(encoder: &mut impl ImageEncoder, metadata: &Metadata, icc: &[u8]) -> Result<()> {
+    encoder
+        .set_icc_profile(icc.to_vec())
+        .map_err(image::ImageError::Unsupported)?;
+    if let Some(exif) = metadata.exif()? {
+        encoder
+            .set_exif_metadata(exif)
+            .map_err(image::ImageError::Unsupported)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn verify(
+    path: &Path,
+    format: OutputFormat,
+    dimensions: (u32, u32),
+    bits: u8,
+    icc: &[u8],
+) -> Result<()> {
+    let reader = ImageReader::new(BufReader::new(File::open(path)?)).with_guessed_format()?;
+    let expected_format = match format {
+        OutputFormat::Jpeg => ImageFormat::Jpeg,
+        OutputFormat::Png => ImageFormat::Png,
+        OutputFormat::Tiff => ImageFormat::Tiff,
+    };
+    let expected_color = match (format, bits) {
+        (OutputFormat::Jpeg, _) => image::ColorType::Rgb8,
+        (_, 8) => image::ColorType::Rgba8,
+        _ => image::ColorType::Rgba16,
+    };
+    let actual_format = reader.format();
+    let mut decoder = reader.into_decoder()?;
+    let actual_icc = if format == OutputFormat::Tiff {
+        let mut tiff =
+            tiff::decoder::Decoder::new(BufReader::new(File::open(path)?)).map_err(tiff_error)?;
+        tiff.find_tag(TiffTag::IccProfile)
+            .map_err(tiff_error)?
+            .map(|value| value.into_u8_vec().map_err(tiff_error))
+            .transpose()?
+    } else {
+        decoder.icc_profile()?
+    };
+    if actual_format != Some(expected_format)
+        || decoder.dimensions() != dimensions
+        || decoder.color_type() != expected_color
+        || actual_icc.as_deref() != Some(icc)
+    {
+        return Err(Error::new(
+            ErrorCode::InvalidImage,
+            "encoded output failed format, dimensions, sample depth or ICC validation",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn display_p3_reference_red_round_trips_in_rec2020() {
+        let srgb = ExportProfile::Srgb.icc().unwrap();
+        let p3 = ExportProfile::DisplayP3.icc().unwrap();
+        assert_ne!(srgb, p3);
+        let mut pixels = [[1.0, 0.0, 0.0, 1.0]];
+        let profile = color::parse_icc(&p3).unwrap();
+        color::interpret_pixels(&mut pixels, false, Some(&profile), false).unwrap();
+        // Display P3 and Rec.2020 both use D65. The matrix-only red conversion
+        // from their published chromaticities is approximately this triplet.
+        for (actual, expected) in pixels[0].into_iter().zip([0.75383, 0.04574, -0.00121, 1.0]) {
+            assert!((actual - expected).abs() < 0.0005, "{actual} vs {expected}");
+        }
+        let raster = Raster {
+            width: 1,
+            height: 1,
+            pixels: pixels.to_vec(),
+        };
+        let encoded =
+            color_samples(&raster, &ExportProfile::DisplayP3, &p3, false, |rgb, _| rgb).unwrap();
+        assert!(encoded[0][0] > 0.9999);
+        assert!(encoded[0][1] < 0.0002);
+        assert!(encoded[0][2] < 0.0002);
+    }
+
+    #[test]
+    fn tiff_metadata_read_and_verification_do_not_read_the_full_file() {
+        use std::io::{self, Read, SeekFrom};
+
+        struct ReadBudget<R> {
+            reader: R,
+            remaining: usize,
+        }
+
+        impl<R: Read> Read for ReadBudget<R> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.remaining == 0 && !buf.is_empty() {
+                    return Err(io::Error::other("metadata read exceeded its byte budget"));
+                }
+                let amount = buf.len().min(self.remaining);
+                let read = self.reader.read(&mut buf[..amount])?;
+                self.remaining -= read;
+                Ok(read)
+            }
+        }
+
+        impl<R: Seek> Seek for ReadBudget<R> {
+            fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+                self.reader.seek(pos)
+            }
+        }
+
+        let raster = Raster {
+            width: 2,
+            height: 2,
+            pixels: vec![[0.1, 0.2, 0.3, 1.0]; 4],
+        };
+        let camera = Metadata(vec![
+            Field {
+                tag: Tag::Make,
+                ifd_num: In::PRIMARY,
+                value: Value::Ascii(vec![b"Camera maker".to_vec()]),
+            },
+            Field {
+                tag: Tag::ExposureTime,
+                ifd_num: In::PRIMARY,
+                value: Value::Rational(vec![exif::Rational { num: 1, denom: 160 }]),
+            },
+        ]);
+        let stripped = Metadata::default();
+        for expected in [&camera, &stripped] {
+            let mut file = tempfile::tempfile().unwrap();
+            encode(
+                &raster,
+                OutputFormat::Tiff,
+                90,
+                &ExportOptions::default(),
+                expected,
+                &ExportProfile::Srgb.icc().unwrap(),
+                &mut file,
+            )
+            .unwrap();
+            // A sparse tail makes an eager read exceed the budget without writing a large fixture.
+            file.set_len(128 * 1024 * 1024).unwrap();
+            let limited_reader = || {
+                file.try_clone()
+                    .and_then(|mut reader| {
+                        reader.rewind()?;
+                        Ok(BufReader::new(ReadBudget {
+                            reader,
+                            remaining: 64 * 1024,
+                        }))
+                    })
+                    .unwrap()
+            };
+            let selected =
+                Metadata::from_reader(&mut limited_reader(), &MetadataPolicy::Camera).unwrap();
+            let tags = expected.verify_reader(&mut limited_reader()).unwrap();
+            assert_eq!(selected.verify_reader(&mut limited_reader()).unwrap(), tags);
+            assert_eq!(tags.len(), expected.0.len());
+            if !expected.0.is_empty() {
+                assert_eq!(
+                    stripped
+                        .verify_reader(&mut limited_reader())
+                        .unwrap_err()
+                        .message,
+                    "export contains unrequested metadata"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn exports_reopen_with_verified_gps_policy_metadata_dimensions_and_profiles() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.png");
+        let r = |num| exif::Rational { num, denom: 1 };
+        let field = |tag, value| Field {
+            tag,
+            ifd_num: In::PRIMARY,
+            value,
+        };
+        let metadata = Metadata(vec![
+            field(
+                Tag::Artist,
+                Value::Ascii(vec![b"Copyright author".to_vec()]),
+            ),
+            field(
+                Tag::Copyright,
+                Value::Ascii(vec![
+                    b"Photographer credit".to_vec(),
+                    b"Editor credit".to_vec(),
+                ]),
+            ),
+            field(Tag::Orientation, Value::Short(vec![6])),
+            field(
+                Tag::DateTimeOriginal,
+                Value::Ascii(vec![b"2020:01:02 12:34:56".to_vec()]),
+            ),
+            field(
+                Tag::ExposureTime,
+                Value::Rational(vec![exif::Rational { num: 1, denom: 160 }]),
+            ),
+            field(Tag::PhotographicSensitivity, Value::SLong(vec![100])),
+            field(Tag::GPSLatitude, Value::Rational(vec![r(1), r(2), r(3)])),
+            field(Tag::GPSLatitudeRef, Value::Ascii(vec![b"N".to_vec()])),
+            field(Tag::MakerNote, Value::Undefined(vec![1, 2, 3], 0)),
+        ]);
+        let raster = Raster {
+            width: 3,
+            height: 2,
+            pixels: vec![[0.12, 0.19, 0.3, 0.9]; 6],
+        };
+        let icc = ExportProfile::Srgb.icc().unwrap();
+        encode(
+            &raster,
+            OutputFormat::Png,
+            90,
+            &ExportOptions::default(),
+            &metadata,
+            &icc,
+            &mut File::create(&source).unwrap(),
+        )
+        .unwrap();
+        let cases = [
+            (
+                "out.jpg",
+                OutputFormat::Jpeg,
+                8,
+                ExportProfile::Srgb,
+                MetadataPolicy::Camera,
+                vec![
+                    "Artist",
+                    "Copyright",
+                    "DateTimeOriginal",
+                    "ExposureTime",
+                    "PhotographicSensitivity",
+                ],
+            ),
+            (
+                "out.png",
+                OutputFormat::Png,
+                8,
+                ExportProfile::AdobeRgb,
+                MetadataPolicy::Copyright,
+                vec!["Artist", "Copyright"],
+            ),
+            (
+                "out.tiff",
+                OutputFormat::Tiff,
+                16,
+                ExportProfile::ProPhotoRgb,
+                MetadataPolicy::Custom {
+                    fields: vec![MetadataField::Copyright, MetadataField::Gps],
+                    tags: vec!["DateTimeOriginal".into(), "PhotographicSensitivity".into()],
+                },
+                vec![
+                    "Artist",
+                    "Copyright",
+                    "DateTimeOriginal",
+                    "GPSLatitude",
+                    "GPSLatitudeRef",
+                    "PhotographicSensitivity",
+                ],
+            ),
+        ];
+        for (name, format, bits, profile, metadata, expected) in cases {
+            let options = ExportOptions {
+                profile,
+                bits: Some(bits),
+                metadata,
+            };
+            let metadata =
+                Metadata::from_file(&mut File::open(&source).unwrap(), &options.metadata).unwrap();
+            let profile = options.profile.icc().unwrap();
+            let path = dir.path().join(name);
+            encode(
+                &raster,
+                format,
+                95,
+                &options,
+                &metadata,
+                &profile,
+                &mut File::create(&path).unwrap(),
+            )
+            .unwrap();
+            verify(&path, format, (3, 2), bits, &profile).unwrap();
+            assert_eq!(metadata.verify(&path).unwrap(), expected);
+            let exif = exif::Reader::new()
+                .read_from_container(&mut BufReader::new(File::open(path).unwrap()))
+                .unwrap();
+            if expected.contains(&"PhotographicSensitivity") {
+                assert!(
+                    matches!(exif.get_field(Tag::PhotographicSensitivity, In::PRIMARY).unwrap().value,
+                    Value::Short(ref values) if values == &[100])
+                );
+            }
+            assert!(matches!(
+                &exif.get_field(Tag::Copyright, In::PRIMARY).unwrap().value,
+                Value::Ascii(strings) if strings == &[b"Photographer credit".to_vec(), b"Editor credit".to_vec()]
+            ));
+            assert!(exif.get_field(Tag::MakerNote, In::PRIMARY).is_none());
+            assert!(exif.get_field(Tag::Orientation, In::PRIMARY).is_none());
+        }
+    }
+}

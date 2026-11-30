@@ -1,22 +1,15 @@
 use std::{
-    fs::{self, File, OpenOptions},
-    io::{self, BufReader, BufWriter, Read, Write},
+    fs::{self, OpenOptions},
+    io,
     path::{Path, PathBuf},
 };
 
-use font8x8::UnicodeFonts;
-use image::{
-    ExtendedColorType, ImageDecoder, ImageEncoder, ImageFormat, ImageReader,
-    codecs::{jpeg::JpegEncoder, png::PngEncoder},
-};
-use rayon::prelude::*;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
-use tempfile::NamedTempFile;
 use uuid::Uuid;
 
 use crate::{
-    color::{self, Pixel, Raster, linear_to_srgb},
-    model::{Geometry, Stage, stages},
+    color,
+    pipeline::check_size,
     project::{
         hash_file, hash_path, now, path_text, receipt, revision_in, save_receipt, signature,
         sync_dir, validate_page,
@@ -30,265 +23,13 @@ pub fn doctor() -> Diagnostics {
         sqlite: rusqlite::version().into(),
         little_cms: lcms2::version().to_string(),
         render_threads: rayon::current_num_threads(),
+        libheif: heif::version(),
+        memory_budget_mib: resource::budget().ok().map(|bytes| bytes / 1024 / 1024),
     }
 }
 
 fn error(code: ErrorCode, text: impl Into<String>) -> Error {
     Error::new(code, text)
-}
-
-fn check_size(width: u32, height: u32) -> Result<()> {
-    if width == 0
-        || height == 0
-        || width > MAX_DIMENSION
-        || height > MAX_DIMENSION
-        || u64::from(width) * u64::from(height) > MAX_PIXELS
-    {
-        return Err(error(
-            ErrorCode::InvalidArgument,
-            format!("image must fit {MAX_DIMENSION} pixels per side and {MAX_PIXELS} total pixels"),
-        ));
-    }
-    Ok(())
-}
-
-fn cache_digest(stage: &Stage, bytes: &[u8]) -> blake3::Hash {
-    let mut hash = blake3::Hasher::new();
-    hash.update(stage.key.as_bytes());
-    hash.update(bytes);
-    hash.finalize()
-}
-
-fn cached(directory: &Path, stage: &Stage) -> Option<Raster> {
-    let mut file = File::open(directory.join(&stage.key)).ok()?;
-    let Geometry { width, height, .. } = stage.geometry;
-    let count = width as usize * height as usize;
-    if file.metadata().ok()?.len() != (32 + count * std::mem::size_of::<Pixel>()) as u64 {
-        return None;
-    }
-    let mut digest = [0_u8; 32];
-    file.read_exact(&mut digest).ok()?;
-    let mut pixels = Vec::new();
-    pixels.try_reserve_exact(count).ok()?;
-    pixels.resize(count, [0.0; 4]);
-    let bytes = bytemuck::cast_slice_mut(&mut pixels);
-    file.read_exact(bytes).ok()?;
-    if cache_digest(stage, bytes).as_bytes() != &digest {
-        return None;
-    }
-    Some(Raster {
-        width,
-        height,
-        pixels,
-    })
-}
-
-fn cache_stage(directory: &Path, stage: &Stage, raster: &Raster) {
-    // Caches are disposable. An unavailable or interrupted cache write cannot block a correct render.
-    let write = || -> io::Result<()> {
-        fs::create_dir_all(directory)?;
-        let mut staged = NamedTempFile::new_in(directory)?;
-        let bytes = bytemuck::cast_slice(&raster.pixels);
-        staged.write_all(cache_digest(stage, bytes).as_bytes())?;
-        staged.write_all(bytes)?;
-        staged.persist(directory.join(&stage.key))?;
-        Ok(())
-    };
-    let _ = write();
-}
-
-fn region(raster: &Raster, roi: PixelRegion) -> Raster {
-    let mut pixels = Vec::with_capacity(roi.width as usize * roi.height as usize);
-    for y in roi.y..roi.y + roi.height {
-        let start = y as usize * raster.width as usize + roi.x as usize;
-        pixels.extend_from_slice(&raster.pixels[start..start + roi.width as usize]);
-    }
-    Raster {
-        width: roi.width,
-        height: roi.height,
-        pixels,
-    }
-}
-
-fn window(raster: Raster, bounds: Rect, rect: Rect, width: u32, height: u32) -> Raster {
-    if bounds == rect && raster.width == width && raster.height == height {
-        return raster;
-    }
-    let left = (rect.x - bounds.x) * f64::from(raster.width) / bounds.width;
-    let top = (rect.y - bounds.y) * f64::from(raster.height) / bounds.height;
-    let step_x = rect.width / f64::from(width) * f64::from(raster.width) / bounds.width;
-    let step_y = rect.height / f64::from(height) * f64::from(raster.height) / bounds.height;
-    if step_x == 1.0 && step_y == 1.0 && left.fract() == 0.0 && top.fract() == 0.0 {
-        return region(
-            &raster,
-            PixelRegion {
-                x: left as u32,
-                y: top as u32,
-                width,
-                height,
-            },
-        );
-    }
-    let x_samples: Vec<_> = (0..width)
-        .map(|x| sample(left, step_x, x, raster.width))
-        .collect();
-    let mut pixels = vec![[0.0; 4]; width as usize * height as usize];
-    pixels
-        .par_chunks_mut(width as usize)
-        .enumerate()
-        .for_each(|(y, row)| {
-            let (y0, y1, dy) = sample(top, step_y, y as u32, raster.height);
-            let offset0 = y0 * raster.width as usize;
-            let offset1 = y1 * raster.width as usize;
-            for (pixel, &(x0, x1, dx)) in row.iter_mut().zip(&x_samples) {
-                let p00 = raster.pixels[offset0 + x0];
-                let p10 = raster.pixels[offset0 + x1];
-                let p01 = raster.pixels[offset1 + x0];
-                let p11 = raster.pixels[offset1 + x1];
-                for c in 0..4 {
-                    let a = p00[c] * (1.0 - dx) + p10[c] * dx;
-                    let b = p01[c] * (1.0 - dx) + p11[c] * dx;
-                    pixel[c] = a * (1.0 - dy) + b * dy;
-                }
-            }
-        });
-    Raster {
-        width,
-        height,
-        pixels,
-    }
-}
-
-fn sample(offset: f64, step: f64, pixel: u32, size: u32) -> (usize, usize, f32) {
-    let value = (offset + (f64::from(pixel) + 0.5) * step - 0.5).clamp(0.0, f64::from(size - 1));
-    let index = value as usize;
-    (
-        index,
-        (index + 1).min(size as usize - 1),
-        value.fract() as f32,
-    )
-}
-
-fn resize(raster: Raster, max_edge: u32) -> Raster {
-    let edge = raster.width.max(raster.height);
-    if edge <= max_edge {
-        return raster;
-    }
-    let shape = Rect::image(raster.width, raster.height);
-    let scale = f64::from(max_edge) / f64::from(edge);
-    let width = (shape.width * scale).round().max(1.0) as u32;
-    let height = (shape.height * scale).round().max(1.0) as u32;
-    window(raster, shape, shape, width, height)
-}
-
-fn canvas(width: u32, height: u32) -> Result<Raster> {
-    check_size(width, height)?;
-    Ok(Raster {
-        width,
-        height,
-        pixels: vec![[0.025, 0.025, 0.025, 1.0]; width as usize * height as usize],
-    })
-}
-
-fn blit(canvas: &mut Raster, raster: &Raster, x: u32, y: u32) {
-    for (i, row) in raster
-        .pixels
-        .chunks_exact(raster.width as usize)
-        .enumerate()
-    {
-        let start = (i + y as usize) * canvas.width as usize + x as usize;
-        canvas.pixels[start..start + row.len()].copy_from_slice(row);
-    }
-}
-
-fn label(canvas: &mut Raster, label: &str, x: u32, y: u32) {
-    for (n, ch) in label.chars().enumerate() {
-        if let Some(glyph) = font8x8::BASIC_FONTS.get(ch) {
-            for (row, bits) in glyph.into_iter().enumerate() {
-                for col in 0..8 {
-                    if bits & (1 << col) != 0 {
-                        let index =
-                            (y as usize + row) * canvas.width as usize + x as usize + n * 8 + col;
-                        canvas.pixels[index] = [0.94, 0.94, 0.94, 1.0];
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn encode(
-    raster: &Raster,
-    format: OutputFormat,
-    quality: u8,
-    icc: &[u8],
-    file: &mut File,
-) -> Result<()> {
-    if raster
-        .pixels
-        .par_iter()
-        .any(|p| p.iter().any(|value| !value.is_finite()))
-    {
-        return Err(error(
-            ErrorCode::InvalidImage,
-            "render contains a non-finite sample",
-        ));
-    }
-    let mut writer = BufWriter::new(file);
-    match format {
-        OutputFormat::Png => {
-            let samples: Vec<[u16; 4]> = raster
-                .pixels
-                .par_iter()
-                .map(|&[r, g, b, a]| {
-                    let a = a.clamp(0.0, 1.0);
-                    let sample = |v| {
-                        if a > 0.0 {
-                            (linear_to_srgb(v / a) * 65535.0).round() as u16
-                        } else {
-                            0
-                        }
-                    };
-                    [
-                        sample(r),
-                        sample(g),
-                        sample(b),
-                        (a * 65535.0).round() as u16,
-                    ]
-                })
-                .collect();
-            let mut encoder = PngEncoder::new(&mut writer);
-            encoder
-                .set_icc_profile(icc.to_vec())
-                .map_err(image::ImageError::Unsupported)?;
-            encoder.write_image(
-                bytemuck::cast_slice(&samples),
-                raster.width,
-                raster.height,
-                ExtendedColorType::Rgba16,
-            )?;
-        }
-        OutputFormat::Jpeg => {
-            // Premultiplied input composites directly over linear black.
-            let samples: Vec<[u8; 3]> = raster
-                .pixels
-                .par_iter()
-                .map(|&[r, g, b, _]| [r, g, b].map(|v| (linear_to_srgb(v) * 255.0).round() as u8))
-                .collect();
-            let mut encoder = JpegEncoder::new_with_quality(&mut writer, quality);
-            encoder
-                .set_icc_profile(icc.to_vec())
-                .map_err(image::ImageError::Unsupported)?;
-            encoder.write_image(
-                bytemuck::cast_slice(&samples),
-                raster.width,
-                raster.height,
-                ExtendedColorType::Rgb8,
-            )?;
-        }
-    }
-    writer.flush()?;
-    Ok(())
 }
 
 fn job_in(db: &Connection, id: Uuid) -> Result<Job> {
@@ -364,156 +105,6 @@ fn replay_job(job: Job) -> Result<Job> {
 }
 
 impl Project {
-    fn target(&self, photo: &str, selection: &Selection) -> Result<RenderTarget> {
-        let revision = self.revision(photo, selection)?;
-        Ok(RenderTarget {
-            photo_id: revision.photo_id,
-            revision_id: revision.id,
-        })
-    }
-
-    fn render_target(
-        &self,
-        target: &RenderTarget,
-        roi: Option<PixelRegion>,
-        max_edge: Option<u32>,
-    ) -> Result<(Raster, Mapping)> {
-        let photo = self.photo(&target.photo_id.to_string())?;
-        let revision = revision_in(&self.db, photo.id, target.revision_id)?;
-        let stages = stages(&photo, &revision.graph)?;
-        let final_stage = &stages[stages.len() - 1];
-        let Geometry {
-            window: source_window,
-            width,
-            height,
-        } = final_stage.geometry;
-        let artifact = Rect::image(width, height);
-        if roi.is_some_and(|roi| !Rect::from(roi).fits(artifact)) {
-            return Err(error(
-                ErrorCode::InvalidArgument,
-                "ROI must fit the native revision pixel grid",
-            ));
-        }
-        let mut mapping = Mapping {
-            coordinate_system: CoordinateSystem::SourceOriented,
-            photo_id: photo.id,
-            revision_id: revision.id,
-            artifact,
-            source: source_window,
-            transform_id: final_stage.transform_id.clone(),
-        };
-        let mut source = self.open_verified_source(&photo)?;
-        let cache = self.root.join("cache-v1");
-        let checkpoint = stages
-            .iter()
-            .enumerate()
-            .rev()
-            .find_map(|(i, stage)| cached(&cache, stage).map(|raster| (i, raster)));
-        let (offset, mut raster) = match checkpoint {
-            Some(checkpoint) => checkpoint,
-            None => {
-                let (_, raster) = color::decode(&mut source)?;
-                if hash_file(&mut source)? != photo.asset_hash {
-                    return Err(error(
-                        ErrorCode::SourceModified,
-                        "source changed during rendering",
-                    ));
-                }
-                cache_stage(&cache, &stages[0], &raster);
-                (0, raster)
-            }
-        };
-        for (index, op) in revision.graph.operations.iter().enumerate().skip(offset) {
-            let previous = &stages[index];
-            let next = &stages[index + 1];
-            if previous.key == next.key {
-                continue;
-            }
-            match op.adjustment {
-                Adjustment::Exposure { ev } => {
-                    let factor = (ev * op.strength).exp2() as f32;
-                    raster.pixels.par_iter_mut().for_each(|pixel| {
-                        pixel[..3].iter_mut().for_each(|channel| *channel *= factor);
-                    });
-                }
-                Adjustment::Crop { .. } => {
-                    raster = window(
-                        raster,
-                        previous.geometry.window,
-                        next.geometry.window,
-                        next.geometry.width,
-                        next.geometry.height,
-                    );
-                }
-            }
-            cache_stage(&cache, next, &raster);
-        }
-        if let Some(roi) = roi {
-            mapping.source = mapping.source_region(roi.into())?;
-            raster = region(&raster, roi);
-        }
-        if let Some(edge) = max_edge {
-            raster = resize(raster, edge);
-        }
-        mapping.artifact = Rect::image(raster.width, raster.height);
-        Ok((raster, mapping))
-    }
-
-    fn raster(&self, kind: &RenderKind) -> Result<(Raster, Vec<Mapping>)> {
-        match kind {
-            RenderKind::Single {
-                target,
-                roi,
-                max_edge,
-            } => {
-                let (raster, mapping) = self.render_target(target, *roi, *max_edge)?;
-                Ok((raster, vec![mapping]))
-            }
-            RenderKind::Compare {
-                before,
-                after,
-                max_edge,
-            } => {
-                let (before, bmap) = self.render_target(before, None, Some(*max_edge))?;
-                let (after, mut amap) = self.render_target(after, None, Some(*max_edge))?;
-                let mut result = canvas(
-                    before.width + 4 + after.width,
-                    before.height.max(after.height),
-                )?;
-                blit(&mut result, &before, 0, 0);
-                blit(&mut result, &after, before.width + 4, 0);
-                amap.artifact.x = f64::from(before.width + 4);
-                Ok((result, vec![bmap, amap]))
-            }
-            RenderKind::Contact {
-                targets,
-                columns,
-                cell,
-            } => {
-                let row_height = cell + 20;
-                let mut result = canvas(
-                    cell * columns,
-                    (targets.len() as u32).div_ceil(*columns) * row_height,
-                )?;
-                let mut mappings = Vec::with_capacity(targets.len());
-                for (index, target) in targets.iter().enumerate() {
-                    let (thumb, mut mapping) = self.render_target(target, None, Some(*cell - 8))?;
-                    let x = index as u32 % columns * cell;
-                    let y = index as u32 / columns * row_height;
-                    let left = x + (cell - thumb.width) / 2;
-                    let top = y + (cell - thumb.height) / 2;
-                    blit(&mut result, &thumb, left, top);
-                    let photo = self.photo(&target.photo_id.to_string())?;
-                    label(&mut result, &photo.short_id, x + 6, y + cell + 5);
-                    mapping.artifact.x = f64::from(left);
-                    mapping.artifact.y = f64::from(top);
-                    mappings.push(mapping);
-                }
-                Ok((result, mappings))
-            }
-        }
-    }
-
     fn plan(&self, request: &RenderRequest) -> Result<RenderPlan> {
         let check_edge = |edge: u32| check_size(edge, 1);
         let kind = match &request.input {
@@ -538,6 +129,46 @@ impl Project {
                     max_edge: *max_edge,
                 }
             }
+            RenderInput::OperationComparison {
+                photo,
+                selection,
+                operation,
+                max_edge,
+            } => {
+                check_edge(*max_edge)?;
+                let after = self.target(photo, selection)?;
+                let revision = revision_in(&self.db, after.photo_id, after.revision_id)?;
+                if !revision
+                    .graph
+                    .operations
+                    .iter()
+                    .any(|op| op.id == *operation)
+                {
+                    return Err(error(
+                        ErrorCode::NotFound,
+                        format!("operation {operation} was not found"),
+                    ));
+                }
+                RenderKind::Compare {
+                    before: RenderTarget {
+                        bypass_operation: Some(*operation),
+                        ..after.clone()
+                    },
+                    after,
+                    max_edge: *max_edge,
+                }
+            }
+            RenderInput::Clipping {
+                photo,
+                selection,
+                max_edge,
+            } => {
+                check_edge(*max_edge)?;
+                RenderKind::Clipping {
+                    target: self.target(photo, selection)?,
+                    max_edge: *max_edge,
+                }
+            }
             RenderInput::Compare {
                 photo,
                 before,
@@ -553,6 +184,8 @@ impl Project {
             }
             RenderInput::Contact {
                 photos,
+                sort,
+                descending,
                 selection,
                 columns,
                 cell,
@@ -566,6 +199,13 @@ impl Project {
                         "contact sheet requires 1–200 photos, 1–20 columns and cell edge 128–1024 pixels",
                     ));
                 }
+                let sorted;
+                let photos = if let Some(sort) = sort {
+                    sorted = self.sort_selection(photos, *sort, *descending)?;
+                    &sorted
+                } else {
+                    photos
+                };
                 RenderKind::Contact {
                     targets: photos
                         .iter()
@@ -581,6 +221,7 @@ impl Project {
             path: request.path.clone(),
             format: request.format,
             quality: request.quality,
+            options: request.options.clone(),
         })
     }
 
@@ -601,6 +242,7 @@ impl Project {
                 "output must be outside the project directory",
             ));
         }
+        request.options.bits(request.format)?;
         if !(1..=100).contains(&request.quality) {
             return Err(error(
                 ErrorCode::InvalidArgument,
@@ -644,6 +286,23 @@ impl Project {
         save_receipt(&tx, request_id, &key, &id)?;
         tx.commit()?;
         self.run_job(job).map_err(|e| with_job(e, id))
+    }
+
+    pub fn verified_artifact(&self, id: Uuid) -> Result<Artifact> {
+        let job = job_in(&self.db, id)?;
+        if !matches!(job.status, JobStatus::Succeeded) {
+            return Err(error(
+                ErrorCode::JobConflict,
+                "artifact requires a succeeded job",
+            ));
+        }
+        verify_artifact(&job)?;
+        job.artifact.ok_or_else(|| {
+            error(
+                ErrorCode::InvalidProject,
+                "successful job is missing its artifact",
+            )
+        })
     }
 
     pub fn job(&self, id: Uuid) -> Result<Job> {
@@ -809,38 +468,52 @@ impl Project {
             .write(true)
             .open(&path)?;
         let result = (|| {
-            let icc = color::srgb_profile()?;
-            encode(&raster, job.plan.format, job.plan.quality, &icc, &mut file)?;
-            drop(raster);
-            let reader =
-                ImageReader::new(BufReader::new(File::open(&path)?)).with_guessed_format()?;
-            let (expected_format, expected_color, bits_per_sample, color_interpretation) =
-                match job.plan.format {
-                    OutputFormat::Png => (
-                        ImageFormat::Png,
-                        image::ColorType::Rgba16,
-                        16,
-                        "embedded sRGB ICC; straight alpha",
-                    ),
-                    OutputFormat::Jpeg => (
-                        ImageFormat::Jpeg,
-                        image::ColorType::Rgb8,
-                        8,
-                        "embedded sRGB ICC; composited over black",
-                    ),
-                };
-            let actual_format = reader.format();
-            let mut decoder = reader.into_decoder()?;
-            if actual_format != Some(expected_format)
-                || decoder.dimensions() != (width, height)
-                || decoder.color_type() != expected_color
-                || decoder.icc_profile()?.as_deref() != Some(icc.as_slice())
-            {
+            let options = &job.plan.options;
+            let icc = options.profile.icc()?;
+            let profile_name = if options.profile == ExportProfile::Srgb {
+                "sRGB".into()
+            } else {
+                color::profile_description(&color::parse_icc(&icc)?).unwrap_or_else(|| "RGB".into())
+            };
+            let bits_per_sample = options.bits(job.plan.format)?;
+            let color_interpretation = if job.plan.format == OutputFormat::Jpeg {
+                format!("embedded {profile_name} ICC; composited over black")
+            } else {
+                format!("embedded {profile_name} ICC; straight alpha")
+            };
+            let metadata = if options.metadata == MetadataPolicy::Strip {
+                export::Metadata::default()
+            } else if let RenderKind::Single { target, .. } = &job.plan.kind {
+                let photo = self.photo(&target.photo_id.to_string())?;
+                let mut original = self.open_verified_source(&photo)?;
+                self.read_photo_source(&photo, &mut original, photo.development(None), |file| {
+                    export::Metadata::from_file(file, &options.metadata)
+                })?
+            } else {
                 return Err(error(
-                    ErrorCode::InvalidImage,
-                    "encoded output failed format, dimensions, sample depth or ICC validation",
+                    ErrorCode::InvalidArgument,
+                    "metadata preservation requires a single photo",
                 ));
-            }
+            };
+            export::encode(
+                &raster,
+                job.plan.format,
+                job.plan.quality,
+                options,
+                &metadata,
+                &icc,
+                &mut file,
+            )?;
+            drop(raster);
+            export::verify(
+                &path,
+                job.plan.format,
+                (width, height),
+                bits_per_sample,
+                &icc,
+            )?;
+            let metadata_fields = metadata.verify(&path)?;
+            let icc_blake3 = Some(blake3::hash(&icc).to_hex().to_string());
             file.sync_all()?;
             sync_dir(path.parent().expect("staging path is absolute"))?;
             let blake3 = hash_file(&mut file)?;
@@ -850,7 +523,10 @@ impl Project {
                 height,
                 format: job.plan.format,
                 bits_per_sample,
-                color_interpretation: color_interpretation.into(),
+                draft_thumbnail: matches!(job.plan.kind, RenderKind::Contact { .. }),
+                color_interpretation,
+                icc_blake3,
+                metadata_fields,
                 mappings,
                 blake3,
             })
@@ -923,7 +599,7 @@ fn same_file(_a: &Path, _b: &Path) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::project::hash_path;
+    use crate::{model::stages, pipeline::cached, project::hash_path};
     use tempfile::TempDir;
 
     fn fixture() -> (TempDir, Project, Photo) {
@@ -942,10 +618,11 @@ mod tests {
         (dir, project, photo)
     }
 
-    fn target(photo: &Photo, revision_id: Uuid) -> RenderTarget {
+    pub(crate) fn target(photo: &Photo, revision_id: Uuid) -> RenderTarget {
         RenderTarget {
             photo_id: photo.id,
             revision_id,
+            bypass_operation: None,
         }
     }
 
@@ -970,6 +647,7 @@ mod tests {
                 path,
                 format: OutputFormat::Png,
                 quality: 90,
+                options: ExportOptions::default(),
                 kind: RenderKind::Single {
                     target: target(photo, photo.initial_revision),
                     roi: None,
@@ -1102,11 +780,14 @@ mod tests {
             .unwrap()
             .0;
         assert_eq!(rendered.pixels[0][0], 2.0 * before.pixels[0][0]);
-        fs::copy(
-            cache.join(&old_stages[2].key),
-            cache.join(&new_stages[2].key),
-        )
-        .unwrap();
+        let replace_with_wrong_checkpoint = || {
+            fs::copy(
+                cache.join(&old_stages[2].key),
+                cache.join(&new_stages[2].key),
+            )
+            .unwrap();
+        };
+        replace_with_wrong_checkpoint();
         assert!(cached(&cache, &new_stages[2]).is_none());
         assert_eq!(
             project
@@ -1117,6 +798,123 @@ mod tests {
             rendered.pixels
         );
         assert!(cached(&cache, &new_stages[2]).is_some());
+
+        replace_with_wrong_checkpoint();
+        let roi = PixelRegion {
+            x: 2,
+            y: 1,
+            width: 1,
+            height: 1,
+        };
+        let cropped = project
+            .render_target(&target(&photo, revised.id), Some(roi), None)
+            .unwrap()
+            .0;
+        assert_eq!(
+            cropped.pixels,
+            [rendered.pixels[(roi.y * rendered.width + roi.x) as usize]]
+        );
+        assert!(cached(&cache, &new_stages[2]).is_some());
+    }
+
+    fn rotate(rotate_degrees: f64) -> Edit {
+        Edit::Add {
+            adjustment: Adjustment::Geometry {
+                version: 1,
+                parameters: Composition {
+                    canvas: Canvas::Expand,
+                    rotate_degrees,
+                    ..Composition::default()
+                },
+            },
+            strength: 1.0,
+            index: None,
+        }
+    }
+
+    #[test]
+    fn fused_transforms_ignore_an_older_individually_resampled_prefix() {
+        let (_dir, mut project, photo) = fixture();
+        let first = project
+            .edit(&photo.short_id, rotate(17.0), None, None)
+            .unwrap();
+        let first_raster = project
+            .render_target(&target(&photo, first.id), None, None)
+            .unwrap()
+            .0;
+        let second = project
+            .edit(&photo.short_id, rotate(-11.0), Some(first.id), None)
+            .unwrap();
+        let stages = stages(&photo, &second.graph).unwrap();
+        let cache = project.root.join("cache-v1");
+        assert!(cached(&cache, &stages[1]).is_some());
+        let final_stage = &stages[2];
+        let resampled_twice = geometry::warp(
+            first_raster,
+            final_stage.step.unwrap(),
+            final_stage.geometry.width,
+            final_stage.geometry.height,
+            Resample::Bilinear,
+        )
+        .unwrap();
+        let with_prefix = project
+            .render_target(&target(&photo, second.id), None, None)
+            .unwrap()
+            .0;
+        fs::remove_dir_all(cache).unwrap();
+        let cold = project
+            .render_target(&target(&photo, second.id), None, None)
+            .unwrap()
+            .0;
+        assert_eq!(with_prefix.pixels, cold.pixels);
+        assert_ne!(resampled_twice.pixels, cold.pixels);
+    }
+
+    #[test]
+    fn disabled_and_neutral_edits_preserve_fused_pixels_on_cold_and_warm_renders() {
+        let (_dir, mut project, photo) = fixture();
+        let id = &photo.short_id;
+        project.edit(id, rotate(17.0), None, None).unwrap();
+        let fused = project.edit(id, rotate(-11.0), None, None).unwrap();
+        let expected = project
+            .render_target(&target(&photo, fused.id), None, None)
+            .unwrap()
+            .0
+            .pixels;
+        let insert_exposure = |ev| Edit::Add {
+            adjustment: Adjustment::Exposure { ev },
+            strength: 1.0,
+            index: Some(1),
+        };
+        let neutral = project.edit(id, insert_exposure(0.0), None, None).unwrap();
+        let active = project.edit(id, insert_exposure(0.5), None, None).unwrap();
+        let disabled = project
+            .edit(
+                id,
+                Edit::Update {
+                    id: active.graph.operations[1].id,
+                    adjustment: None,
+                    enabled: Some(false),
+                    strength: None,
+                },
+                None,
+                None,
+            )
+            .unwrap();
+        let cache = project.root.join("cache-v1");
+        let render = |revision| {
+            project
+                .render_target(&target(&photo, revision), None, None)
+                .unwrap()
+                .0
+                .pixels
+        };
+        for revision in [neutral.id, disabled.id] {
+            assert_eq!(render(revision), expected);
+            fs::remove_dir_all(&cache).unwrap();
+            assert_eq!(render(revision), expected);
+            assert_eq!(render(fused.id), expected);
+        }
     }
 
     #[test]
