@@ -1,4 +1,5 @@
 mod detection;
+pub(crate) use detection::texture_amplitude;
 mod evidence;
 
 use std::{
@@ -362,6 +363,24 @@ impl<'a> OperationReview<'a> {
         Ok(Some(result))
     }
 
+    fn pinned_mask_ids(&self, op: &Operation) -> Result<Vec<Uuid>> {
+        let Adjustment::Retouch { parameters, .. } = &op.adjustment else {
+            return Ok(vec![]);
+        };
+        let Some(source) = parameters.texture().and_then(|s| s.recovery_source) else {
+            return Ok(vec![]);
+        };
+        let pinned = crate::project::revision_in(&self.project.db, self.photo.id, source.revision)?;
+        Ok(pinned
+            .graph
+            .operations
+            .iter()
+            .take_while(|op| op.id != source.operation)
+            .filter(|op| op.enabled && pinned.graph.operation_strength(op) > 0.0)
+            .flat_map(operation_mask_ids)
+            .collect())
+    }
+
     fn verify_dependencies(
         &self,
         operations: Range<usize>,
@@ -377,6 +396,7 @@ impl<'a> OperationReview<'a> {
             self.project
                 .check_operation_dependencies(self.photo, op, &self.stages[..=index])?;
             masks.extend(operation_mask_ids(op));
+            masks.extend(self.pinned_mask_ids(op)?);
         }
         masks.sort_unstable();
         masks.dedup();
@@ -690,8 +710,9 @@ impl Project {
                     item.reused = true;
                     scan
                 } else {
-                    // A cached input raster can bypass upstream mask reads.
-                    review.verify_dependencies(0..index, &[], &mut verified_masks)?;
+                    // A cached raster can bypass mask reads for both input prefixes.
+                    let pinned_masks = review.pinned_mask_ids(op)?;
+                    review.verify_dependencies(0..index, &pinned_masks, &mut verified_masks)?;
                     let scan = detection::scan(&review, intent)?;
                     let _ = write_cache(&cache, &scan);
                     scan

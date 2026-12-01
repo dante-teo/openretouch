@@ -25,7 +25,9 @@ pub(super) fn tonal_mask(op: &Operation) -> bool {
         Adjustment::Localized { .. }
             | Adjustment::Photographic { mask: Some(_), .. }
             | Adjustment::Retouch {
-                parameters: Retouch::Skin { .. } | Retouch::Frequency { .. },
+                parameters: Retouch::Skin { .. }
+                    | Retouch::Frequency { .. }
+                    | Retouch::FrequencyV2 { .. },
                 ..
             }
     )
@@ -47,7 +49,7 @@ fn issues(op: &Operation) -> &'static [ReviewIssue] {
         ],
         Adjustment::Retouch { parameters, .. } => match parameters {
             Retouch::Liquify { .. } => &[ProtectionViolation, GeometricDeformation],
-            Retouch::Skin { .. } | Retouch::Frequency { .. } => &[
+            Retouch::Skin { .. } | Retouch::Frequency { .. } | Retouch::FrequencyV2 { .. } => &[
                 ProtectionViolation,
                 OutsideMaskChange,
                 MaskBoundaryLeakage,
@@ -972,32 +974,28 @@ fn boundary_checks(
     edge
 }
 
-fn high_frequency(frame: &Frame, x: u32, y: u32, after: bool) -> f32 {
-    let get = |x, y| {
-        adjustment::luminance(rgb(if after {
-            frame.output_at(x, y)
-        } else {
-            frame.input_at(x, y)
-        }))
-    };
-    let center = get(x, y);
-    (center - (get(x - 1, y) + get(x + 1, y) + get(x, y - 1) + get(x, y + 1)) * 0.25).abs()
+pub(crate) fn texture_amplitude(x: u32, y: u32, get: impl Fn(u32, u32) -> f32) -> f32 {
+    let mut sum = 0.0;
+    for v in y - 2..=y + 2 {
+        for u in x - 2..=x + 2 {
+            let center = get(u, v);
+            sum += (center
+                - (get(u - 1, v) + get(u + 1, v) + get(u, v - 1) + get(u, v + 1)) * 0.25)
+                .abs();
+        }
+    }
+    sum / 25.0
 }
 
 fn texture_check(samples: &mut Observations, frame: &Frame, x: u32, y: u32) {
     if x < 3 || y < 3 || x + 3 >= frame.input.width || y + 3 >= frame.input.height {
         return;
     }
-    let mut old = 0.0;
-    let mut new = 0.0;
-    for v in y - 2..=y + 2 {
-        for u in x - 2..=x + 2 {
-            old += high_frequency(frame, u, v, false);
-            new += high_frequency(frame, u, v, true);
-        }
-    }
+    let luma = |p| adjustment::luminance(rgb(p));
+    let old = texture_amplitude(x, y, |x, y| luma(frame.input_at(x, y)));
+    let new = texture_amplitude(x, y, |x, y| luma(frame.output_at(x, y)));
     // R7's mean absolute four-neighbor Laplacian, divided by four.
-    if old > 25.0 * 0.008 && new < old * 0.72 {
+    if old > 0.008 && new < old * 0.72 {
         samples.record(
             TextureLoss,
             Uncertain,
@@ -1005,8 +1003,8 @@ fn texture_check(samples: &mut Observations, frame: &Frame, x: u32, y: u32) {
             y,
             1.0 - new / old,
             &[
-                ("input_mean_abs_laplacian_over_four", f64::from(old / 25.0)),
-                ("output_mean_abs_laplacian_over_four", f64::from(new / 25.0)),
+                ("input_mean_abs_laplacian_over_four", f64::from(old)),
+                ("output_mean_abs_laplacian_over_four", f64::from(new)),
             ],
         );
     }

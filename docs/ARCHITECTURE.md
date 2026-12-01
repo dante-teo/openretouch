@@ -560,3 +560,51 @@ The workspace passed 80 Rust tests and 17 Python benchmark tests, including regr
 The full R7 replay verified all 34 fixture checksums. It passed 31 of 36 cases and reproduced the five [documented quality misses](#verification-after-the-r8-review-fixes). The historical v0.3.0 comparison flagged 11 vision timing measurements, all of which were also above the historical tolerances when replayed with the installed v0.7.0 CLI.
 
 The matched v0.7.0 comparison flagged landmark and total worker time on the red-flyaway case. Across three alternating pairs using the same fixture, worker and settings, median landmark time was 762 ms on v0.7.0 and 760 ms on the fixed build. Median total worker time was 2,269 ms and 2,265 ms respectively. Replay this comparison with the [R7 benchmark runner](#run-and-compare) and `--case mask-red-flyaway-boundary`, using a fresh output directory for each run.
+
+
+## R12 adaptive skin texture
+
+`frequency_v2` and `skin.refine_texture_v2` share the native-grid retouch pass and its effective coverage. The explicit operation tags identify the new algorithm in history and render cache keys. The existing frequency, skin and exposure tags retain their renderer. Texture operations use the same semantic mask and style-strength plumbing as spatial skin harmonization.
+
+The edge-aware, undecimated filter uses increasing sparse steps guided by the original OKLab values. Each horizontal and vertical step checks the length of an unbroken path through the reviewed mask and guides. A stride cannot skip across a zero-coverage pixel, transparent pixel or strong edge. Tiled processing includes a halo large enough for the dependency radius and inward transition. The resulting bands at one pixel, the separation radius, the intermediate radius and the broad radius share the same sampling rules. The signed high band is the original minus the separation base. Before display encoding, the low and high bands recombine within `2 × f32::EPSILON × max(1, abs(input), abs(low))` per linear RGB channel. Neutral operations return the source pixels exactly.
+
+Automatic radii use the short sides of the reviewed target and oriented image. Narrow support, local structure, lighting and detail change the contribution of each band. Smoothing and micro dodge and burn work on local luminance differences. Fine residual attenuation has a separate control. Contrast and recovery favor detail that survives the first filter and reduce the weight of isolated spikes and strong marks. The finest residual is a proxy for noise. A single exposure cannot reliably identify the source of every small feature, particularly JPEG ringing and lightly marked skin. Use reviewed protections for detail that must remain exact. The local EV cap and the existing skin-gamut limiter bound the correction. The normal texture edit preserves working RGB ratios at each pixel. An explicit low-band Oklab offset applies any authored color change.
+
+Pinned recovery resolves the historical operation's input stage on the same photograph. The grid and deformation must match. Both texture recovery and historical clone or heal donors reject source prefixes that would render another historical revision. The engine compares normalized high-band luminance and adds eligible missing detail to the current input, with the current RGB proportions. The operation can render one additional historical raster. A current-revision-only package retains the source revision. R9 review checks the pinned prefix’s masks before scanning it or reusing an earlier scan. Proposal PNG and TIFF alpha store correction in units of the configured EV cap and can be imported through the existing mask tools. The texture-loss and over-retouch views share the R9 local texture measurement.
+
+The design follows the practical separation of tone from texture used in [Adobe's frequency-separation workflow](https://www.adobe.com/products/photoshop/frequency-separation.html), [Capture One's dedicated smoothing and texture controls](https://support.captureone.com/hc/en-us/articles/27336176639133-Retouch-Face-Skin-tool), and [Retouch4me's localized dodge and burn](https://retouch4.me/docs/arams/en/retouching/natural-portrait/). The filter uses an edge-aware à trous decomposition in the spirit of [Hanika, Dammertz and Lensch](https://cg.ivd.kit.edu/publications/pubhanika/2011_atrous.pdf).
+
+### Replay the native photo comparison
+
+Build the current CLI in release mode. Use the checksummed R7 fixture originals and v0.3.0 binary from the [R7 instructions](#r7-photographic-quality-benchmark), plus the v0.8.0 release binary for the pre-R12 comparison.
+
+```sh
+"$benchmark_python" spikes/benchmark/validate_texture.py \
+  --baseline /path/to/v0.3.0/openretouch --previous /path/to/v0.8.0/openretouch \
+  --cli target/release/openretouch --fixtures target/r7-fixtures \
+  --vision-config target/r8-vision.json --output target/r12-texture-validation
+```
+
+The R12 replay keeps the published masks and texture bounds for the two R7 smoothing cases and the frequency case. It adds a local forehead spot, close freckles, a directional chest and shoulder, heavy makeup and jewelry, a grainy mixed-light image, a 45 MP studio portrait with beard stubble, and a visually polished control. The known retouch history of the published control is unavailable. Native PNG crops preserve the 16-bit exports. The 1:1 contact strips show four versions at matched coordinates. Measurements include fine-band energy, a single-pixel residual, spot contrast, the broad lighting envelope, boundary step, normalized chroma, exact protected and outside-mask equality, time, and peak RSS. Band ratios are diagnostic and require comparison with the actual crops. The timing covers the first edited native crop after the input stage is warmed, including CLI and PNG encoding. The optional style run exercises two verified R8 mask bindings with the R11 color slot in place and confirms that strength changes and reapplication use the stored masks with the vision worker offline.
+
+
+### Photographic results
+
+The 11 paired cases used the same oriented originals and masks with v0.3.0, the pre-R12 v0.8.0 release, and R12. Both older releases produced identical native exports for the matched recipes. All three R12 replacements met the existing R7 frequency and texture bounds. The texture indicator is the four-neighbor luminance Laplacian relative to the input. The boundary value is the 95th percentile of the change in the linear-luminance step across target and protection edges.
+
+| Case | Texture ratio, legacy → R12 | Boundary step, legacy → R12 |
+| --- | ---: | ---: |
+| Cheek pores | 1.0682 → 0.9927 | 0.002948 → 0.000140 |
+| Makeup and jewelry | 1.0630 → 0.9892 | 0.001176 → 0.000055 |
+| Frequency separation | 1.0312 → 1.0105 | 0.001541 → 0.000082 |
+| Grainy mixed light | 1.0341 → 0.9963 | 0.002757 → 0.000102 |
+
+The forehead spot's local contrast fell 35%, from 0.0423 to 0.0277 in linear luminance. Legacy tone-even reached 0.0269 on the same spot and raised the fine-texture indicator by 10.0%. R12 raised it by 2.9%. On the red-haired cheek, the local tonal-band energy was 86% of the input, compared with 97% in the legacy render. The visible result was subtle. The native crops retained visible pores, freckles, makeup, stubble, and directional shadows. In the grainy portrait, the single-pixel residual was 99.7% of the input, down from 102.2% in the legacy render. The polished control showed little visible movement.
+
+Across the 11 cases, every sampled hard-protected pixel (1,751,125) and every sampled pixel outside the masks (22,849,568) matched at 16 bits. The new renders introduced zero clipped highlights. Exposure-normalized chroma drift stayed below 0.000004 OKLab. In the recovery proof, the fine-band amplitude went up 50% from the deliberately softened and separately graded input. It reached 93% of the grade-only reference, with normalized chroma drift of 0.000003 OKLab.
+
+The median warm-input native crop took 3.3% less wall time than the v0.8.0 release. The largest peak RSS increase was 20.0 MiB. The chest case used about 193 MiB less peak RSS. The measurements are single warm-input crop samples including CLI and PNG encoding, on an Apple M1 Max running macOS 27.0.1.
+
+The unchanged R7 replay ran all 36 cases and verified all 34 originals. It reproduced the five existing misses and found no new quality or correctness failures. Eleven vision timing checks exceeded the immutable baseline tolerance. All eleven also exceeded it on the pre-R12 release with the same vision worker and models.
+
+The two-photo R8 style run applied separate saved regional masks with the R11 harmonization slot still active. Halving the shared style halved the measured luminance correction on both photos. With the vision worker offline, reapplication retained both revisions and a photo-local texture override. At zero strength the native renders matched the originals exactly. R9 review reported zero protected or outside-mask violations for the texture slots. The workspace passed all 85 Rust tests and all 17 Python benchmark tests.

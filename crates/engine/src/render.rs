@@ -227,6 +227,14 @@ impl Project {
                         format!("retouch operation {operation} was not found"),
                     ));
                 }
+                if request.format == OutputFormat::Jpeg
+                    && matches!(view, RetouchView::DodgeProposal | RetouchView::BurnProposal)
+                {
+                    return Err(error(
+                        ErrorCode::InvalidArgument,
+                        "dodge and burn proposals require PNG or TIFF to preserve mask alpha",
+                    ));
+                }
                 RenderKind::RetouchEvidence {
                     target,
                     operation: *operation,

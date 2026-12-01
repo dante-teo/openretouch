@@ -74,6 +74,9 @@ impl PresetCategory {
 }
 
 fn portable_retouch(value: &Retouch) -> bool {
+    if let Some(settings) = value.texture() {
+        return settings.recovery_source.is_none();
+    }
     match value {
         Retouch::Skin {
             correction: SkinCorrection::ChromaMatch { reference, .. },
@@ -95,6 +98,14 @@ fn portable_retouch(value: &Retouch) -> bool {
 }
 
 fn scale_retouch(value: &mut Retouch, scale: f32) {
+    if let Retouch::FrequencyV2 { settings }
+    | Retouch::Skin {
+        correction: SkinCorrection::RefineTextureV2 { settings },
+    } = value
+    {
+        settings.scale_preset(scale);
+        return;
+    }
     if let Retouch::Skin {
         correction: SkinCorrection::HarmonizeV2 { settings },
     } = value

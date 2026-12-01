@@ -239,7 +239,7 @@ def contact_sheet(root, names, native):
     image.save(root/f"{name}.jpg", quality=93)
 
 
-def verify_style(args, root):
+def verify_style(args, root, adaptive_texture=False):
     """Exercise R8 boundaries and R10 strength on two independently bound portraits."""
     root.mkdir(parents=True)
     cli = CLI(args.cli.resolve(), root/"styles.orp", dict(os.environ))
@@ -296,7 +296,7 @@ def verify_style(args, root):
                              roi=case["roi"], intent=target, initial=imported["initial_revision"])
 
     style = str(uuid4())
-    cli.request("import-preset", ("presets", "import"), {
+    preset = {
         "version":1, "edition":1, "id":style, "name":"R11 portrait validation",
         "items":[{
             "slot_id":str(uuid4()), "enabled":True, "strength":.66,
@@ -310,13 +310,25 @@ def verify_style(args, root):
                 ]}
             }}},
         }],
-    })
+    }
+    if adaptive_texture:
+        preset["items"].append({
+            "slot_id": str(uuid4()), "enabled": True, "strength": .64,
+            "semantic": preset["items"][0]["semantic"],
+            "adjustment": {"type":"retouch", "parameters":{"tool":"skin","correction":{
+                "type":"refine_texture_v2","settings":{
+                    "smoothing":.36, "texture_preservation":.85, "micro_tone":.25,
+                }
+            }}},
+        })
+    cli.request("import-preset", ("presets", "import"), preset)
     ids = ",".join(photos)
     applied = cli.run("apply-style", "styles", "apply", style, ids)
     for photo, result in zip(photos, applied):
         assert not result["issues"], result["issues"]
         item = photos[photo]
-        op, = result["revision"]["graph"]["operations"]
+        op, *extra = result["revision"]["graph"]["operations"]
+        assert len(extra) == int(adaptive_texture)
         assert op["adjustment"]["masks"]["target"] == item["target"]
         bound = op["adjustment"]["parameters"]["correction"]["settings"]["references"][0]["source"]
         assert bound["masks"]["target"] == item["reference"]
@@ -340,6 +352,17 @@ def verify_style(args, root):
                                "--intent", intent, "--context", 28, "--artifacts-dir", root/"findings")
             item["review_evidence"] = evidence["artifact"]["path"]
 
+        if adaptive_texture:
+            texture, = extra
+            assert texture["adjustment"]["masks"] == op["adjustment"]["masks"]
+            item["texture_op"] = texture["id"]
+            item["texture_full"] = cli.run("texture-full", "retouch", "report", photo, texture["id"])
+            assert item["texture_full"]["changed_pixels"] > 0
+            item["texture_review"] = cli.run("texture-review", "review", "batch", "--photo", photo,
+                                              "--operation", texture["id"], "--limit", 20)
+            assert not any(entry["issue"] in ("protection_violation", "outside_mask_change")
+                           for entry in item["texture_review"]["findings"])
+
     worker.rename(root/"validation-worker.offline")
     cli.run("half-strength", "styles", "set", style, "--strength", ".5")
     for photo, item in photos.items():
@@ -347,8 +370,14 @@ def verify_style(args, root):
         assert abs(half["harmonization"]["effective_operation_strength"] - .33) < 1e-6
         assert half["mean_oklab_chroma_delta"] < item["full_strength"]["mean_oklab_chroma_delta"]
         item["half_strength"] = half
+        if adaptive_texture:
+            texture_half = cli.run("texture-half", "retouch", "report", photo, item["texture_op"])
+            assert abs(texture_half["texture"]["effective_operation_strength"] - .32) < 1e-6
+            assert texture_half["mean_absolute_luminance_delta"] < item["texture_full"]["mean_absolute_luminance_delta"]
+            item["texture_half"] = texture_half
     first = next(iter(photos))
-    cli.run("override-operation", "op", "update", first, photos[first]["op"], "--strength", ".4")
+    override = photos[first]["texture_op"] if adaptive_texture else photos[first]["op"]
+    cli.run("override-operation", "op", "update", first, override, "--strength", ".4")
     before = [cli.run("before-resync", "history", "show", photo) for photo in photos]
     again = cli.run("reapply", "styles", "apply", style, ids)
     assert [row["revision"] for row in again] == before

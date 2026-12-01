@@ -589,7 +589,7 @@ fn inset(coverage: &Coverage, radius: u32) -> Vec<u16> {
     distance
 }
 
-fn gamut_fraction(original: [f32; 3], candidate: [f32; 3]) -> f32 {
+pub(super) fn gamut_fraction(original: [f32; 3], candidate: [f32; 3]) -> f32 {
     rec2020_to_srgb_linear(original)
         .into_iter()
         .zip(rec2020_to_srgb_linear(candidate))

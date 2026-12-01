@@ -70,6 +70,12 @@ impl Reachable {
                     {
                         self.add(Kind::Revision, *revision_id);
                     }
+                    if let Some(source) = parameters
+                        .texture()
+                        .and_then(|settings| settings.recovery_source)
+                    {
+                        self.add(Kind::Revision, source.revision);
+                    }
                     match parameters {
                         Retouch::Liquify {
                             anatomy: Some(anatomy),

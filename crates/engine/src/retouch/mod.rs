@@ -7,6 +7,7 @@ pub(crate) mod harmonize;
 mod inpaint;
 mod repair;
 mod reshape;
+mod texture;
 mod tone;
 mod warp;
 
@@ -35,6 +36,7 @@ pub use repair::{Donor, DonorSource, RepairStroke};
 pub use reshape::{
     AnatomyGeometry, AnatomyMeasurement, ArmGeometry, ArmMeasurement, BodySide, UpperArmReshape,
 };
+pub use texture::{TextureRefinement, TextureReport, TextureSource};
 pub use tone::{Frequency, SkinCorrection, SkinReference};
 pub use warp::{LiquifyMode, LiquifyStroke};
 
@@ -65,6 +67,9 @@ pub enum Retouch {
     Frequency {
         settings: Frequency,
     },
+    FrequencyV2 {
+        settings: TextureRefinement,
+    },
     Skin {
         correction: SkinCorrection,
     },
@@ -84,10 +89,24 @@ impl Retouch {
         }
     }
 
+    pub(crate) fn texture(&self) -> Option<&TextureRefinement> {
+        match self {
+            Self::FrequencyV2 { settings }
+            | Self::Skin {
+                correction: SkinCorrection::RefineTextureV2 { settings },
+            } => Some(settings),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn uses_style_strength(&self) -> bool {
+        self.harmonization().is_some() || self.texture().is_some()
+    }
+
     fn render_strength(&self, op: &crate::Operation, effective_strength: f64) -> f64 {
         if !op.enabled {
             0.0
-        } else if self.harmonization().is_some() {
+        } else if self.uses_style_strength() {
             effective_strength
         } else {
             op.strength
@@ -150,6 +169,7 @@ impl Retouch {
                 validate_strokes(strokes.iter())?;
             }
             Self::Frequency { settings } => settings.validate(masks)?,
+            Self::FrequencyV2 { settings } => settings.validate(masks)?,
             Self::Skin { correction } => correction.validate(masks)?,
             Self::Liquify {
                 strokes,
@@ -182,7 +202,9 @@ impl Retouch {
             | Self::Dodge { strokes, .. }
             | Self::Burn { strokes, .. } => Box::new(strokes.iter()),
             Self::Liquify { strokes, .. } => Box::new(strokes.iter().map(|stroke| &stroke.stroke)),
-            Self::Frequency { .. } | Self::Skin { .. } => Box::new(std::iter::empty()),
+            Self::Frequency { .. } | Self::FrequencyV2 { .. } | Self::Skin { .. } => {
+                Box::new(std::iter::empty())
+            }
         }
     }
 
@@ -548,6 +570,8 @@ pub struct RetouchReport {
     pub warp: Option<WarpDiagnostics>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harmonization: Option<HarmonizationReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub texture: Option<TextureReport>,
 }
 
 struct Patch {
@@ -556,6 +580,7 @@ struct Patch {
     ink: Vec<f32>,
     field: Option<Vec<[f32; 2]>>,
     harmonization: Option<HarmonizationReport>,
+    recovery_input_stage_key: Option<String>,
 }
 
 impl Patch {
@@ -573,6 +598,7 @@ impl Patch {
             ink: vec![0.0; area.len()],
             field: None,
             harmonization: None,
+            recovery_input_stage_key: None,
         }
     }
 
@@ -705,6 +731,9 @@ pub(crate) fn check_dependencies(
     };
     let input = stages.last().expect("a photo has a base stage");
     checked_input(op, input)?;
+    if let Some(source) = parameters.texture().and_then(|s| s.recovery_source) {
+        texture::check_source(project, photo, input, source)?;
+    }
     if let Some(masks) = masks {
         check_masks(&project.db, photo, masks, stages)?;
     }
@@ -755,6 +784,9 @@ pub(crate) fn validate_refs(
     photo: &crate::Photo,
     parameters: &Retouch,
 ) -> Result<()> {
+    if let Some(source) = parameters.texture().and_then(|s| s.recovery_source) {
+        texture::validate_source(db, photo, source)?;
+    }
     if let Retouch::Liquify {
         anatomy: Some(anatomy),
         ..
@@ -840,6 +872,16 @@ pub(crate) fn validate_refs(
     Ok(())
 }
 
+fn has_historical_retouch(graph: &crate::Graph, prefix: usize) -> bool {
+    graph.operations[..prefix].iter().any(|op| {
+        op.enabled
+            && graph.operation_strength(op) > 0.0
+            && matches!(&op.adjustment, crate::Adjustment::Retouch { parameters, .. }
+                if matches!(parameters.donor_source(), Some(DonorSource::Revision { .. }))
+                    || parameters.texture().is_some_and(|settings| settings.recovery_source.is_some()))
+    })
+}
+
 fn donor(
     project: &Project,
     photo: &crate::Photo,
@@ -869,9 +911,14 @@ fn donor(
             let count = revision.graph.operations.len();
             // Avoid unbounded recursive full-sized donor rasters. A flat donor version
             // may contain edits using its own operation input.
+            if has_historical_retouch(&revision.graph, count) {
+                return Err(review(
+                    "a historical donor cannot depend on another historical donor or pinned texture recovery",
+                ));
+            }
             if revision.graph.operations.iter().any(|op| op.enabled && matches!(
                 &op.adjustment, crate::Adjustment::Retouch { parameters, .. }
-                if parameters.donor_source().is_some_and(|donor| !matches!(donor,DonorSource::Input))
+                if parameters.donor_source().is_some_and(|donor| !matches!(donor, DonorSource::Input))
             )) {
                 return Err(review("historical donors cannot themselves depend on an external or original donor; pin a reference asset if needed"));
             }
@@ -996,6 +1043,21 @@ fn make_patch(
     let mut donors = vec![];
     let mut warp = None;
     match parameters {
+        Retouch::FrequencyV2 { settings }
+        | Retouch::Skin {
+            correction: SkinCorrection::RefineTextureV2 { settings },
+        } => {
+            let donor =
+                texture::recovery_input(project, photo, input, &coverage, &mut patch, settings)?;
+            texture::apply(
+                input,
+                &mut patch,
+                &coverage,
+                settings,
+                strength,
+                donor.as_ref(),
+            )?;
+        }
         Retouch::Clone { strokes, .. } | Retouch::Heal { strokes, .. } => {
             let earlier = if strokes
                 .iter()
@@ -1134,6 +1196,7 @@ impl Project {
         let crate::Adjustment::Retouch {
             version,
             parameters,
+            masks,
             ..
         } = &op.adjustment
         else {
@@ -1145,6 +1208,14 @@ impl Project {
         let harmonization = parameters.harmonization();
         let effective_strength = revision.graph.operation_strength(op);
         let strength = parameters.render_strength(op, effective_strength);
+        let size = stages[index].geometry.source_size;
+        let texture = parameters
+            .texture()
+            .map(|settings| {
+                let area = support(self, parameters, masks.as_ref(), size)?;
+                Ok::<_, Error>(TextureReport::new(settings, strength as f32, area, size))
+            })
+            .transpose()?;
         let mut report = RetouchReport {
             photo_id: photo.id,
             revision_id: revision.id,
@@ -1163,6 +1234,7 @@ impl Project {
             warp: None,
             harmonization: harmonization
                 .map(|settings| HarmonizationReport::empty(settings, strength as f32)),
+            texture,
         };
         if strength == 0.0 {
             return Ok(report);
@@ -1174,6 +1246,9 @@ impl Project {
         report.warp = warp;
         if let Some(patch) = patch {
             report.harmonization = patch.harmonization;
+            if let Some(texture) = &mut report.texture {
+                texture.recovery_input_stage_key = patch.recovery_input_stage_key;
+            }
             report.support = Some(patch.area.into());
             let mut affected = None;
             let mut chroma = 0.0;

@@ -4852,3 +4852,391 @@ fn cached_review_rechecks_harmonization_reference_mask_assets() {
         assert_eq!(review()["reused"], true);
     }
 }
+
+#[test]
+fn adaptive_texture_exports_proposals_and_keeps_pinned_recovery_in_a_current_package() {
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let project = root.join("texture.orp");
+    let source = root.join("portrait.png");
+    image::RgbImage::from_fn(116, 88, |x, y| {
+        let spot = ((x as f32 - 58.0).hypot(y as f32 - 44.0) / 10.0).powi(2);
+        let detail = (5.0 * (x as f32 * 0.85).cos() * (y as f32 * 0.64).sin()) as i32;
+        let level = (x / 12) as i32 - (14.0 * (-spot).exp()) as i32 + detail;
+        image::Rgb([(168 + level) as u8, (122 + level) as u8, (93 + level) as u8])
+    })
+    .save(&source)
+    .unwrap();
+    ok(&project, &["project", "create"]);
+    let imported = ok(&project, &["import", as_path(&source)]);
+    let photo = as_str(&imported[0]["short_id"]);
+    let request = root.join("request.json");
+    let rect_mask = |x, y, width, height| {
+        json_file(
+            &request,
+            json!({"definition":{"type":"rectangle",
+            "rect":{"x":x,"y":y,"width":width,"height":height}}}),
+        );
+        ok(&project, &["masks", "resolve", photo, as_path(&request)])["mask"]["id"].clone()
+    };
+    let target = rect_mask(10, 8, 96, 72);
+    let hard = rect_mask(26, 22, 15, 10);
+    let masks = json!({"target":target,
+        "protections":[{"mask":hard,"mode":"hard","strength":1.0}]});
+    let add = |tool: Value| {
+        json_file(
+            &request,
+            json!({"type":"retouch","masks":masks,"parameters":tool}),
+        );
+        ok(
+            &project,
+            &["op", "add", photo, "--parameters", as_path(&request)],
+        )
+    };
+    let softened = add(json!({"tool":"frequency_v2","settings":{
+        "smoothing":0.9,"micro_tone":0.4,"texture_preservation":0.0,
+        "separation_radius":4,"smoothing_radius":23,"transition":4
+    }}));
+    let edited = as_str(&softened["id"]);
+    let smoothing = as_str(&softened["graph"]["operations"][0]["id"]);
+    let report = ok(&project, &["retouch", "report", photo, smoothing]);
+    assert_eq!(report["texture"]["algorithm_version"], 2);
+    assert_eq!(report["texture"]["effective_smoothing_radius"], 23);
+    assert!(report["changed_pixels"].as_u64().unwrap() > 1000);
+
+    for view in [
+        "low-frequency",
+        "high-frequency",
+        "smoothing-mask",
+        "texture-loss",
+        "over-retouch",
+        "luminance-difference",
+        "dodge-proposal",
+        "burn-proposal",
+    ] {
+        let path = root.join(format!("{view}.png"));
+        ok(
+            &project,
+            &[
+                "retouch",
+                "inspect",
+                photo,
+                smoothing,
+                "--view",
+                view,
+                "--roi",
+                "0,0,116,88",
+                "-o",
+                as_path(&path),
+            ],
+        );
+        let pixels = image::open(&path).unwrap().to_rgba16();
+        if view.ends_with("proposal") {
+            assert_eq!(pixels.get_pixel(30, 24)[3], 0);
+            assert_eq!(pixels.get_pixel(0, 0)[3], 0);
+            assert!(pixels.pixels().any(|p| p[3] > 0));
+        }
+    }
+    let proposal = root.join("dodge-proposal.png");
+    json_file(
+        &request,
+        json!({"definition":{"type":"import","path":as_path(&proposal),
+        "channel":"alpha"}}),
+    );
+    let mask = ok(&project, &["masks", "resolve", photo, as_path(&request)]);
+    assert!(mask["mask"]["bounds"].is_object());
+
+    ok(&project, &["op", "exposure", photo, "--ev", "0.25"]);
+    let recovered = add(
+        json!({"tool":"skin","correction":{"type":"refine_texture_v2",
+        "settings":{"texture_recovery":1.0,"separation_radius":4,
+            "recovery_source":{"revision":edited,"operation":smoothing}}}}),
+    );
+    let recovery = as_str(&recovered["graph"]["operations"][2]["id"]);
+    let report_after = ok(&project, &["retouch", "report", photo, recovery]);
+    assert_eq!(
+        report_after["texture"]["recovery_input_stage_key"],
+        report["input_stage_key"]
+    );
+    assert!(report_after["changed_pixels"].as_u64().unwrap() > 100);
+    assert!(
+        report_after["mean_absolute_luminance_delta"]
+            .as_f64()
+            .unwrap()
+            < 0.003
+    );
+
+    let local_package = root.join("portable");
+    ok(
+        &project,
+        &[
+            "project",
+            "package",
+            as_path(&local_package),
+            "--current-revision-only",
+        ],
+    );
+    let restored = root.join("restored.orp");
+    ok(&restored, &["project", "restore", as_path(&local_package)]);
+    assert_eq!(
+        ok(&restored, &["retouch", "report", photo, recovery]),
+        report_after
+    );
+    let render = |project: &Path, filename: &str| {
+        let path = root.join(filename);
+        ok(project, &["inspect", "image", photo, "-o", as_path(&path)]);
+        image::open(path).unwrap().to_rgba16()
+    };
+    assert_eq!(
+        render(&project, "master.png"),
+        render(&restored, "restored.png")
+    );
+    let before = render(&project, "edited.png");
+    ok(
+        &project,
+        &["op", "update", photo, recovery, "--strength", "0"],
+    );
+    let after = render(&project, "bypassed.png");
+    for (x, y) in [(0, 0), (30, 24), (110, 82)] {
+        assert_eq!(before.get_pixel(x, y), after.get_pixel(x, y));
+    }
+}
+
+fn texture_regression_project(root: &Path) -> (std::path::PathBuf, Value) {
+    let project = root.join("texture.orp");
+    let source = root.join("portrait.png");
+    image::RgbImage::from_fn(96, 72, |x, y| {
+        let spot = 28 * i32::from(x.abs_diff(46) < 5 && y.abs_diff(34) < 5);
+        let level = x as i32 / 6 + ((x + y) % 4) as i32 - spot;
+        image::Rgb([(168 + level) as u8, (122 + level) as u8, (93 + level) as u8])
+    })
+    .save(&source)
+    .unwrap();
+    ok(&project, &["project", "create"]);
+    let imported = ok(&project, &["import", as_path(&source)]);
+    (project, imported[0].clone())
+}
+
+fn texture_regression_mask(project: &Path, photo: &str, request: &Path, x: u32) -> Value {
+    json_file(
+        request,
+        serde_json::json!({"definition":{"type":"rectangle",
+            "rect":{"x":x,"y":6,"width":70,"height":60}}}),
+    );
+    ok(project, &["masks", "resolve", photo, as_path(request)])["mask"].clone()
+}
+
+#[test]
+fn historical_clone_and_texture_sources_reject_mixed_nesting() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let (project, imported) = texture_regression_project(dir.path());
+    let photo = as_str(&imported["short_id"]);
+    let request = dir.path().join("edit.json");
+    let mask = texture_regression_mask(&project, photo, &request, 8);
+    let add = |parameters: Value| {
+        json_file(
+            &request,
+            json!({"type":"retouch", "masks":{"target":mask["id"]}, "parameters":parameters}),
+        );
+        ok(
+            &project,
+            &["op", "add", photo, "--parameters", as_path(&request)],
+        )
+    };
+    let marker = || add(json!({"tool":"frequency", "settings":{"radius":5}}));
+    let recovery = |revision: &Value, operation: &Value| {
+        json!({"tool":"frequency_v2", "settings":{"texture_recovery":1.0,
+            "recovery_source":{"revision":revision["id"],"operation":operation}}})
+    };
+    let clone_from = |revision: &Value| {
+        add(json!({"tool":"clone",
+        "source":{"type":"revision","photo_id":imported["id"],"revision_id":revision["id"]},
+        "strokes":[{
+            "stroke":{"id":"00000000-0000-4000-8000-000000000001",
+                "path":[{"x":32.5,"y":26.5}],"brush":{"radius":4.0}},
+            "donor":{"type":"point","point":{"x":52.5,"y":26.5}}
+        }]}))
+    };
+
+    let flat = marker();
+    let pinned = add(recovery(&flat, &flat["graph"]["operations"][0]["id"]));
+    assert!(
+        ok(
+            &project,
+            &[
+                "retouch",
+                "report",
+                photo,
+                as_str(&pinned["graph"]["operations"][1]["id"])
+            ]
+        )["texture"]["recovery_input_stage_key"]
+            .is_string()
+    );
+    let nested_clone = clone_from(&pinned);
+    let clone_id = as_str(&nested_clone["graph"]["operations"][2]["id"]);
+    let error = invoke(&project, &["retouch", "report", photo, clone_id], 4);
+    assert_eq!(error["error"]["code"], "retouch_needs_review");
+    assert!(as_str(&error["error"]["message"]).contains("pinned texture recovery"));
+
+    for _ in 0..2 {
+        ok(&project, &["history", "undo", photo]);
+    }
+    let flat_clone = clone_from(&flat);
+    let clone_id = as_str(&flat_clone["graph"]["operations"][1]["id"]);
+    ok(&project, &["retouch", "report", photo, clone_id]);
+    let after_clone = marker();
+    json_file(
+        &request,
+        json!({"type":"retouch","masks":{"target":mask["id"]},
+            "parameters":recovery(&after_clone, &after_clone["graph"]["operations"][2]["id"])}),
+    );
+    let error = invoke(
+        &project,
+        &["op", "add", photo, "--parameters", as_path(&request)],
+        2,
+    );
+    assert_eq!(error["error"]["code"], "invalid_graph");
+    assert!(as_str(&error["error"]["message"]).contains("earlier historical donor"));
+    assert_eq!(
+        ok(&project, &["history", "show", photo])["id"],
+        after_clone["id"]
+    );
+}
+
+#[test]
+fn first_texture_review_checks_pinned_masks_even_when_the_donor_raster_is_cached() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (project, imported) = texture_regression_project(root);
+    let photo = as_str(&imported["short_id"]);
+    let request = root.join("edit.json");
+    let donor_mask = texture_regression_mask(&project, photo, &request, 5);
+    let target = texture_regression_mask(&project, photo, &request, 13);
+    let run = |args: &[&str]| {
+        decode(
+            command(&project)
+                .env("OPENRETOUCH_CACHE_MIB", "64")
+                .args(args)
+                .output()
+                .unwrap(),
+            0,
+        )["result"]["data"]
+            .clone()
+    };
+    let add = |mask: &Value, parameters: Value| {
+        json_file(
+            &request,
+            json!({"type":"retouch","masks":{"target":mask["id"]},"parameters":parameters}),
+        );
+        run(&["op", "add", photo, "--parameters", as_path(&request)])
+    };
+    add(&donor_mask, json!({"tool":"dodge","ev":0.2,"strokes":[]}));
+    let pinned = add(&target, json!({"tool":"frequency","settings":{"radius":5}}));
+    let operation = &pinned["graph"]["operations"][1]["id"];
+    let report = run(&["retouch", "report", photo, as_str(operation)]);
+    let cached_stage = project
+        .join("cache-v1")
+        .join(as_str(&report["input_stage_key"]));
+    assert!(cached_stage.is_file());
+
+    for _ in 0..2 {
+        run(&["history", "undo", photo]);
+    }
+    let edited = add(
+        &target,
+        json!({"tool":"frequency_v2","settings":{
+            "texture_recovery":1.0,"recovery_source":{"revision":pinned["id"],"operation":operation}
+        }}),
+    );
+    let recovery = as_str(&edited["graph"]["operations"][0]["id"]);
+    let review = || {
+        run(&["review", "batch", "--photo", photo, "--operation", recovery])
+            ["photos"][0]["operations"][0].clone()
+    };
+    let path = project
+        .join("masks-v1")
+        .join(as_str(&donor_mask["asset_blake3"]));
+    let original = fs::read(&path).unwrap();
+    fs::remove_file(&path).unwrap();
+    let first = review();
+    assert_eq!(first["reused"], false, "{first}");
+    assert_eq!(first["error"]["code"], "invalid_project", "{first}");
+
+    fs::write(&path, original).unwrap();
+    let first_valid = review();
+    assert!(first_valid["error"].is_null(), "{first_valid}");
+    assert_eq!(first_valid["reused"], false);
+    assert_eq!(review()["reused"], true);
+    fs::remove_file(&path).unwrap();
+    let cached = review();
+    assert_eq!(cached["reused"], false, "{cached}");
+    assert_eq!(cached["error"]["code"], "invalid_project", "{cached}");
+}
+
+#[test]
+fn dodge_and_burn_proposals_require_an_alpha_preserving_format() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (project, imported) = texture_regression_project(root);
+    let photo = as_str(&imported["short_id"]);
+    let request = root.join("edit.json");
+    let mask = texture_regression_mask(&project, photo, &request, 8);
+    json_file(
+        &request,
+        json!({"type":"retouch","masks":{"target":mask["id"]},
+            "parameters":{"tool":"frequency_v2","settings":{"micro_tone":1.0}}}),
+    );
+    let edit = ok(
+        &project,
+        &["op", "add", photo, "--parameters", as_path(&request)],
+    );
+    let operation = as_str(&edit["graph"]["operations"][0]["id"]);
+    for view in ["dodge-proposal", "burn-proposal"] {
+        let jpeg = root.join(format!("{view}.jpg"));
+        let error = invoke(
+            &project,
+            &[
+                "retouch",
+                "inspect",
+                photo,
+                operation,
+                "--view",
+                view,
+                "-o",
+                as_path(&jpeg),
+            ],
+            2,
+        );
+        assert_eq!(error["error"]["code"], "invalid_argument");
+        assert!(!jpeg.exists());
+
+        let tiff = root.join(format!("{view}.tiff"));
+        ok(
+            &project,
+            &[
+                "retouch",
+                "inspect",
+                photo,
+                operation,
+                "--view",
+                view,
+                "-o",
+                as_path(&tiff),
+            ],
+        );
+        let image = image::open(tiff).unwrap();
+        assert!(image.color().has_alpha());
+        assert!(image.to_rgba16().pixels().any(|pixel| pixel[3] > 0));
+    }
+    let jpeg = root.join("compare.jpg");
+    ok(
+        &project,
+        &["retouch", "inspect", photo, operation, "-o", as_path(&jpeg)],
+    );
+    assert!(jpeg.is_file());
+}

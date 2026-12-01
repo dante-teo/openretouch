@@ -182,10 +182,10 @@ fn validate_adjustment(adjustment: &Adjustment) -> Result<()> {
         Adjustment::Exposure { .. }
         | Adjustment::Photographic { .. }
         | Adjustment::Localized { .. } => Ok(()),
-        Adjustment::Retouch { parameters, .. } if parameters.harmonization().is_some() => Ok(()),
+        Adjustment::Retouch { parameters, .. } if parameters.uses_style_strength() => Ok(()),
         _ => Err(Error::new(
             ErrorCode::Unsupported,
-            "style strength supports exposure, photographic adjustments and spatial skin harmonization",
+            "style strength supports exposure, photographic adjustments, spatial skin harmonization and adaptive texture",
         )),
     }
 }
@@ -462,7 +462,7 @@ impl Project {
                     Adjustment::Retouch { .. } => {
                         return Err(Error::new(
                             ErrorCode::Unsupported,
-                            "author harmonization with semantic targets and references in a preset, then use styles apply",
+                            "author retouch settings with semantic targets in a preset, then use styles apply",
                         ));
                     }
                     Adjustment::Localized { version, parameters, .. }

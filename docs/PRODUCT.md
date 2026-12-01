@@ -106,7 +106,7 @@ Use `styles create NAME PHOTO --operations OP_A,OP_B --expect-revision REV` to g
 
 First registration requires both the requested preset edition and the latest edition to support style strength. For example, if the latest edition adds a composition adjustment, `styles apply STYLE PHOTO --edition 1` can reject the registration with `unsupported`. You can still apply that composition edition through `presets apply`. Use a separate preset UUID to keep that recipe and register a photographic style alongside it.
 
-A style supports exposure, tone, curves, white balance, levels, color, grading, reference matching, detail, masked photographic operations, and semantic skin harmonization. For harmonization, import a preset with per-photo target and reference regions, then apply it as a style. Geometry, lens corrections and other retouch tools stay individually editable in the same graph. A style has its own enabled state. Its strength is a fraction from `0` (bypass) to `1` (authored appearance). A photo override wins over its saved shared setting. An active operation then uses its own strength times the effective group strength. Exposure blends in stops, detail scales the filter amount, and the other photographic operators blend their computed color result. Curve points, temperatures, filter radii, and mask geometry keep their authored values.
+A style supports exposure, tone, curves, white balance, levels, color, grading, reference matching, detail, masked photographic operations, semantic skin harmonization, and adaptive texture. Import a semantic preset with per-photo target regions and any reference regions, then apply it as a style. Geometry, lens corrections and other retouch tools stay individually editable in the same graph. A style has its own enabled state. Its strength is a fraction from `0` (bypass) to `1` (authored appearance). A photo override wins over its saved shared setting. An active operation then uses its own strength times the effective group strength. Exposure blends in stops, detail scales the filter amount, and the other photographic operators blend their computed color result. Curve points, temperatures, filter radii, and mask geometry keep their authored values.
 
 Resolve and verify one subject role per photo before synchronizing localized slots. A preset can specify `"semantic":{"target":{"role":"portrait","region":"person"}}` on a photographic item. For `background` or `foreground`, set `"accept_proposals":true` to use scene segmentation from the analysis associated with that role. Review the resulting masks on every photo. To reuse a masked edit captured from a source photo, pass `--slots FILE` to `styles create` with entries from `schema style-capture`. Each entry names an `operation` and can supply a `semantic` binding for other photographs. The source keeps its existing photo-specific mask when shared parameters change. A captured masked slot without a portable binding needs that saved local mask. Add a binding in a new edition before applying that slot elsewhere.
 
@@ -370,6 +370,8 @@ Resolve a subject and the intended skin region, then review its mask. Supply `ma
 | `skin` | Supply `correction` with `type` such as `harmonize_v2`, `chroma_match`, `redness_reduce`, `tone_even`, `texture_recover`, `smooth`, `brighten` or `saturation`. For chroma matching, use a local `region` reference mask, a `named_sample` (from any supported photo or reference asset), or explicit `oklab` statistics. This control limits the chroma shift and holds linear luminance. Give each independently lit skin region its own mask and strength. |
 | `liquify` | Ordered `strokes` contain a `mode` and `stroke`. Push uses a path or a single point with an explicit forward `vector`. Pinch and bulge can use points or paths. Restore and smooth edit the preceding field within this operation. Set `max_displacement` in pixels and review the field. A footprint outside influence, excessive stretching or an invalid Jacobian returns `retouch_needs_review`. |
 
+For a revision-backed clone or heal, choose a donor revision on the native grid. Active clone and heal edits in that revision must draw from their own input. Its texture recovery can use detail from the same operation. If the donor uses an original, reference, or saved revision for a repair, or uses pinned recovery, export the desired donor revision at native resolution. Import the export with `references import FILE` and use the returned reference UUID as the donor.
+
 To detect blemishes, give `retouch detect PHOTO FILE` a verified `masks` object, `max_radius` (2–32 px), `threshold` (0.003–0.2 Oklab local contrast), `limit` (1–200) and optional native `roi`. Read the proposed coordinates and UUIDs via `retouch candidates SET`. Use `retouch candidate-overlay SET --roi X,Y,W,H -o candidates.png` to inspect them on the exact detector input. Amber, green and red indicate unreviewed, accepted and rejected respectively. The detector reports local redness and dark or bright spots, including some normal marks. After checking the source crop, record decisions with `retouch review SET FILE`, where the file contains an array of `{"candidate":"UUID","status":"accepted"}` or rejected entries and an optional group UUID. Run `retouch repair SET FILE --expect-revision REV` with an array of explicitly accepted candidate IDs and donor choices. This adds a revisioned heal operation whose stroke IDs are the candidate IDs.
 
 ```sh
@@ -379,6 +381,68 @@ openretouch --json --project session.orp retouch inspect PHOTO OP --revision REV
 ```
 
 For a qualified arm contour, use `schema upper-arm-reshape` and `retouch upper-arm PHOTO FILE --expect-revision REV`. Confirm the subject's anatomical side and verify the visible contour at native resolution. Supply the subject UUID, side, one to five confirmed contour points, inward distance in source pixels, brush radius, and a reviewed transition mask. Protect attachments, straps, jewelry, nearby people and background lines. Choose a different contour or stop when a landmark is occluded, when another subject overlaps the influence, or when the exposed background would need hidden detail. The command records standard editable push strokes, runs the same deformation checks as manual liquify, and reports actual contour movement and joint motion. Use `--view landmarks` to see authored contour points in red and their measured positions in green.
+
+### Refine skin texture
+
+Use `correction.type:"refine_texture_v2"` on a reviewed skin mask, or choose `tool:"frequency_v2"` for a frequency-separation slot with the same controls. Both are explicit upgrades. Saved `frequency`, `smooth`, `tone_even`, `texture_recover`, `dodge`, and `burn` recipes continue to use their original algorithms. Use `schema retouch` and `schema retouch-report` for the JSON contracts.
+
+```json
+{
+  "type": "retouch",
+  "masks": {
+    "target": "SKIN_MASK_UUID",
+    "protections": [
+      {"mask": "FEATURES_AND_MARKS_MASK_UUID", "mode": "hard", "strength": 1}
+    ]
+  },
+  "parameters": {
+    "tool": "skin",
+    "correction": {
+      "type": "refine_texture_v2",
+      "settings": {
+        "smoothing": 0.35,
+        "texture_preservation": 0.9,
+        "micro_tone": 0.15,
+        "max_correction_ev": 0.12,
+        "edge_protection": 0.8,
+        "transition": 4
+      }
+    }
+  }
+}
+```
+
+| Setting | Effect |
+| --- | --- |
+| `op add --strength` or `op update --strength` | Multiplies the edit from 0 to 1. A style factor multiplies it again. |
+| `separation_radius`, `smoothing_radius` | Optional native pixel settings for detail separation (1–64) and the broad tonal band (2–192). The broad radius must exceed the separation radius. Omit them to size the bands from the photo and target mask. The micro-tone radius is halfway between them, rounded up. If the radii differ by one pixel, micro tone and smoothing use the same radius. |
+| `smoothing`, `micro_tone` | Independent 0–1 controls for broad smoothing and correction of smaller light and dark patches. Both default to 0. |
+| `texture_preservation`, `texture_contrast` | Preservation (0–1, default 1) controls how much fine residual can be attenuated during smoothing. Contrast (0.5–1.5, default 1) changes the contrast of eligible detail. Small spikes and pronounced marks receive less boost. |
+| `texture_recovery`, `recovery_source` | Recovery (0–1, default 0) restores part of the fine residual softened by the same operation. Supply `recovery_source` to recover eligible luminance detail from an earlier input while keeping the current color ratios and broad color grade. |
+| `max_correction_ev`, `edge_protection`, `transition` | The local luminance cap is 0–0.5 stops (default 0.12). Edge protection (0–1, default 0.8) guards strong edges. Transition (0–32 native pixels, default 4) tapers the effect inward at mask holes and strong edges. |
+| `low_oklab` | Optional explicit low-band color offset, up to ±0.25 per channel. Default is zero. Use the separate harmonization operation for skin color matching. |
+
+Use R8-refined masks, manual mask edits and hard protection for eyes, lashes, brows, makeup, lips, hair, natural marks, jewelry, clothing and other subjects. For adjacent areas that need different strengths, give the masks soft overlapping transitions or use one combined target where the same treatment applies. For a portable recipe, bind mask roles per photo and leave out the photo-specific recovery source. Presets scale explicitly authored radii and transition by the existing target-size convention. Omitted radii still use automatic sizing at render time. Use separate overrides for photo-specific treatment, including pinned recovery.
+
+For pinned recovery, set `recovery_source` to `{"revision":"REV_UUID","operation":"OP_UUID"}`. Choose the saved revision containing the earlier retouch operation on this photo. OpenRetouch samples the stage immediately before that operation. It must share the current input’s native grid and deformation. If that stage already uses a historical clone or heal donor or pinned recovery, choose an earlier compatible operation.
+
+Run `retouch report PHOTO OP --revision REV` for `texture.algorithm_version`, requested settings, effective strength, the three native radii, the transition width and the recovery input stage key. Use `retouch inspect PHOTO OP --revision REV --roi X,Y,W,H --view VIEW -o NEW.png` for these views.
+
+| View | What to inspect |
+| --- | --- |
+| `compare`, `low-frequency`, `high-frequency` | Native input and output and the input bands. The high-frequency PNG is a signed preview centered at 0.18 linear with 2× gain. Band PNGs are display artifacts. The working bands recombine within `2 × f32::EPSILON × max(1, abs(input), abs(low))` per linear RGB channel. A neutral edit is bit-exact. |
+| `effect`, `smoothing-mask`, `luminance-difference` | Effective edit coverage, the applied smoothing weight, and signed luminance change. Red is brighter and blue is darker. |
+| `texture-loss`, `over-retouch` | Local fine-detail loss and locations with a substantial loss under the same 5 × 5 test used by R9 review. Compare the marked regions with the native input to distinguish pores, noise and makeup. |
+| `dodge-proposal`, `burn-proposal` | Separate candidate masks stored in alpha. Choose PNG or TIFF. Each mask uses the maximum correction in stops as full coverage and is available with `micro_tone:0`. Proposals are derived from the input and operation strength. |
+
+Render the proposal at 16 bits after setting the operation to the intended strength.
+
+```sh
+openretouch --json --project session.orp retouch inspect PHOTO OP --revision REV \
+  --view dodge-proposal --bits 16 -o dodge.png
+```
+
+Use `masks resolve` with `type:"import"` and `channel:"alpha"` for a full native image. For a crop, use `type:"patch"` with the mapped source ROI and an empty base mask. Review, refine or narrow the coverage. Apply it through a separate existing `dodge` or `burn` operation with a small EV value and the same hard protections. Avoid applying both a micro-tone correction and its proposal over the same spots unless that is intentional. Use `review batch` on the edited revision and check native crops before export.
 
 ### Harmonize skin color
 
@@ -512,7 +576,9 @@ A masked tone, skin or frequency operation can inherit coverage intent from a re
 
 Evidence PNGs show the original, operation input, effective weight with hard protection marked in red, immediate operation output, amplified difference and final revision. Each panel covers the same area. Batch evidence fits panels within 360 pixels by default. Use `--native` for batch evidence or `review inspect` for a native crop of one finding. `--context` adds surrounding native pixels. Use the panel mappings to relate an annotated pixel to the orientation-corrected source. A final crop with integer translation preserves exact pixels. Rotated or perspective-corrected views can be resampled onto the operation grid. A nonlinear retouch warp can make original or final correspondence unavailable. A missing dependency in a later edit, such as a patch asset, can make the final panel unavailable while the operation panels are still usable. See the artifact's `limitations` before comparing panels.
 
-Review reads the saved edits and can write disposable measurements and requested PNG evidence. Open an older project with the current `project open` first if its schema requires an upgrade. It leaves revision pointers, job records and catalog acceptance unchanged. Use the same intent file when inspecting a finding from an explicit-intent batch. After an edit, re-run review at the new revision with `--photo PHOTO --operation OP --roi X,Y,W,H` to focus the result on that source region. The ROI returns findings with a verified source region that intersects the crop. Omit it to see findings that lack a reliable source mapping, such as those after Liquify. The detector can recheck a broader operation when dependency changes affect the whole input. Review verifies the saved dependencies before reusing measurements. If a photo or operation reports a missing or corrupt mask, restore its original asset from a verified project backup or resolve a replacement and update the operation or intent. A prior finding can still be inspected from the saved revision that produced it. Use the existing mask, operation and external patch commands to make corrections.
+Review reads the saved edits and can write disposable measurements and requested PNG evidence. Open an older project with the current `project open` first if its schema requires an upgrade. It leaves revision pointers, job records and catalog acceptance unchanged. Use the same intent file when inspecting a finding from an explicit-intent batch. After an edit, re-run review at the new revision with `--photo PHOTO --operation OP --roi X,Y,W,H` to focus the result on that source region. The ROI returns findings with a verified source region that intersects the crop. Omit it to see findings that lack a reliable source mapping, such as those after Liquify. The detector can recheck a broader operation when dependency changes affect the whole input.
+
+Review checks pinned texture source masks when it first scans the operation and when it reuses measurements. A missing or corrupt mask can appear as `invalid_project` in `photos[].operations[].error.code`. Restore the original mask asset from a verified project backup. To use a replacement in a pinned source, save a new source revision with the replacement and update `recovery_source` to point to that revision and operation. For a mask used directly by the reviewed operation or intent, update that operation or intent. A prior finding can still be inspected from the saved revision that produced it. Use the existing mask, operation and external patch commands to make corrections.
 
 `schema review-intent`, `schema review-report` and `schema review-finding` describe the JSON. The controlled cases and timings are in the [R9 validation](ARCHITECTURE.md#r9-batch-visual-review).
 

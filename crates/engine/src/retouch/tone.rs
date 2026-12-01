@@ -65,6 +65,9 @@ pub enum SkinCorrection {
         #[serde(default)]
         settings: super::Harmonization,
     },
+    RefineTextureV2 {
+        settings: super::TextureRefinement,
+    },
     ChromaMatch {
         reference: SkinReference,
         #[serde(default = "chroma_limit")]
@@ -119,6 +122,7 @@ impl SkinCorrection {
         }
         let valid = match self {
             Self::HarmonizeV2 { settings } => return settings.validate(),
+            Self::RefineTextureV2 { settings } => return settings.validate(masks),
             Self::ChromaMatch { reference, limit } => {
                 (0.0..=0.15).contains(limit)
                     && match reference {

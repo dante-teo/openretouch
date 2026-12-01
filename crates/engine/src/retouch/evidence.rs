@@ -12,7 +12,8 @@ use crate::{
 };
 
 use super::{
-    Area, Retouch, SkinCorrection, check_dependencies, make_patch, pixel, rgb, tone, weights,
+    Area, Retouch, SkinCorrection, check_dependencies, make_patch, pixel, rgb, support, texture,
+    tone, weights,
 };
 
 #[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Eq, Serialize)]
@@ -29,6 +30,11 @@ pub enum RetouchView {
     HighFrequency,
     ChromaDifference,
     LuminanceDifference,
+    SmoothingMask,
+    TextureLoss,
+    OverRetouch,
+    DodgeProposal,
+    BurnProposal,
 }
 
 impl Project {
@@ -70,8 +76,23 @@ impl Project {
         let bounds = Rect::image(size.0, size.1);
         let mut donor_points = vec![];
         let mut geometry = None;
+        let texture_view = texture::EvidenceView::from_retouch(view);
+        let adaptive = match (parameters.texture(), texture_view) {
+            (Some(settings), Some(view)) => Some((settings, view)),
+            (None, Some(view)) if !view.is_frequency() => {
+                return Err(super::invalid(
+                    "this view requires an adaptive texture operation",
+                ));
+            }
+            _ => None,
+        };
+        let adaptive_support = if adaptive.is_some() {
+            support(self, parameters, masks.as_ref(), size)?
+        } else {
+            None
+        };
         let bands = match view {
-            RetouchView::LowFrequency | RetouchView::HighFrequency => {
+            RetouchView::LowFrequency | RetouchView::HighFrequency if adaptive.is_none() => {
                 let radius = match parameters {
                     Retouch::Frequency { settings } => settings.radius,
                     Retouch::Skin {
@@ -99,7 +120,7 @@ impl Project {
                 "deformation views require liquify",
             ));
         }
-        let patch = if bands.is_none() {
+        let patch = if bands.is_none() && adaptive.is_none() {
             let (patch, candidates, warp) = make_patch(
                 self,
                 &photo,
@@ -153,7 +174,9 @@ impl Project {
                 if view == RetouchView::Donors {
                     return None;
                 }
-                patch.as_ref().map(|p| p.area.grow(12, size).into())
+                adaptive_support
+                    .or_else(|| patch.as_ref().map(|p| p.area))
+                    .map(|area| area.grow(12, size).into())
             })
             .unwrap_or(PixelRegion {
                 x: 0,
@@ -168,6 +191,26 @@ impl Project {
             ));
         }
         let area = Area::from(region);
+        mapping.artifact = Rect::image(area.width, area.height);
+        mapping.source = region.into();
+        mapping.set_artifact_transform_id();
+        if let Some((settings, view)) = adaptive {
+            let scales = texture::Scales::new(settings, adaptive_support.unwrap_or(area), size);
+            let coverage = weights(self, masks.as_ref(), area.grow(scales.halo(), size), size)?;
+            let strength =
+                parameters.render_strength(op, revision.graph.operation_strength(op)) as f32;
+            let pixels = texture::render_evidence(
+                &input, &coverage, settings, strength, scales, area, view,
+            )?;
+            return Ok((
+                Raster {
+                    width: area.width,
+                    height: area.height,
+                    pixels,
+                },
+                vec![mapping],
+            ));
+        }
         let memory = if bands.is_some() {
             64
         } else if view == RetouchView::Compare {
@@ -231,6 +274,37 @@ impl Project {
                             * 12.0;
                         [delta.clamp(0.0, 1.0), 0.0, (-delta).clamp(0.0, 1.0), 1.0]
                     }
+                    RetouchView::TextureLoss | RetouchView::OverRetouch => {
+                        if entry.is_none_or(|(p, i)| p.ink[i] == 0.0)
+                            || x < 3
+                            || y < 3
+                            || x + 3 >= size.0
+                            || y + 3 >= size.1
+                        {
+                            return grayscale(0.0);
+                        }
+                        let luma = |p| crate::adjustment::luminance(rgb(p));
+                        let old = crate::review::texture_amplitude(x, y, |x, y| {
+                            luma(pixel(&input, x, y))
+                        });
+                        let new = crate::review::texture_amplitude(x, y, |x, y| {
+                            patch
+                                .as_ref()
+                                .and_then(|p| p.area.index(x, y).map(|i| p.pixels[i]))
+                                .map_or_else(|| luma(pixel(&input, x, y)), luma)
+                        });
+                        let loss = ((old - new) / old.max(1e-6)).clamp(0.0, 1.0);
+                        if view == RetouchView::TextureLoss {
+                            grayscale(loss * super::smooth(old / 0.008))
+                        } else if old > 0.008 && loss > 0.28 {
+                            [loss, loss * 0.22, 0.0, 1.0]
+                        } else {
+                            grayscale(0.0)
+                        }
+                    }
+                    RetouchView::SmoothingMask
+                    | RetouchView::DodgeProposal
+                    | RetouchView::BurnProposal => unreachable!("adaptive evidence returned above"),
                     RetouchView::Displacement => {
                         let scale = match parameters {
                             Retouch::Liquify {
@@ -303,9 +377,6 @@ impl Project {
             height: area.height,
             pixels: output_pixels,
         };
-        mapping.artifact = Rect::image(area.width, area.height);
-        mapping.source = region.into();
-        mapping.set_artifact_transform_id();
         if view == RetouchView::Compare {
             let width = 2 * area.width + 4;
             let mut pair = canvas(width, area.height)?;

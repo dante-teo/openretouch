@@ -1231,6 +1231,11 @@ enum RetouchViewArg {
     HighFrequency,
     ChromaDifference,
     LuminanceDifference,
+    SmoothingMask,
+    TextureLoss,
+    OverRetouch,
+    DodgeProposal,
+    BurnProposal,
 }
 
 impl From<RetouchViewArg> for RetouchView {
@@ -1247,6 +1252,11 @@ impl From<RetouchViewArg> for RetouchView {
             RetouchViewArg::HighFrequency => Self::HighFrequency,
             RetouchViewArg::ChromaDifference => Self::ChromaDifference,
             RetouchViewArg::LuminanceDifference => Self::LuminanceDifference,
+            RetouchViewArg::SmoothingMask => Self::SmoothingMask,
+            RetouchViewArg::TextureLoss => Self::TextureLoss,
+            RetouchViewArg::OverRetouch => Self::OverRetouch,
+            RetouchViewArg::DodgeProposal => Self::DodgeProposal,
+            RetouchViewArg::BurnProposal => Self::BurnProposal,
         }
     }
 }
