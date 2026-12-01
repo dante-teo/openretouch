@@ -68,6 +68,11 @@ enum Command {
         #[command(subcommand)]
         command: InspectCommand,
     },
+    /// Rank suspicious edited regions and inspect aligned photographic evidence.
+    Review {
+        #[command(subcommand)]
+        command: ReviewCommand,
+    },
     /// Map between an artifact panel and the original, orientation-corrected photo.
     Coords {
         #[command(subcommand)]
@@ -223,6 +228,9 @@ enum SchemaName {
     CollectionSelection,
     CollectionMetadata,
     BatchRequest,
+    ReviewIntent,
+    ReviewReport,
+    ReviewFinding,
 }
 
 #[derive(Args, Clone, Copy)]
@@ -636,6 +644,115 @@ fn select_profile(profile: ProfileArg, icc_file: Option<PathBuf>) -> Result<Expo
         }
     };
     Ok(profile)
+}
+
+#[derive(Args)]
+struct ReviewFilters {
+    /// Only inspect these operation UUIDs.
+    #[arg(long = "operation", value_delimiter = ',')]
+    operations: Vec<Uuid>,
+    /// Only inspect these retouch group or preset UUIDs.
+    #[arg(long = "group", value_delimiter = ',')]
+    groups: Vec<Uuid>,
+    /// JSON array of operation-specific expected and excluded reference mask UUIDs.
+    #[arg(long)]
+    intent: Option<PathBuf>,
+    /// Only return findings intersecting this orientation-corrected source ROI.
+    #[arg(long, value_parser = parse_roi)]
+    roi: Option<PixelRegion>,
+}
+
+impl ReviewFilters {
+    fn scope(self, targets: Vec<ReviewTarget>) -> Result<ReviewScope> {
+        Ok(ReviewScope {
+            targets,
+            operations: self.operations,
+            groups: self.groups,
+            intent: self
+                .intent
+                .as_deref()
+                .map(read_json)
+                .transpose()?
+                .unwrap_or_default(),
+            roi: self.roi,
+        })
+    }
+}
+
+#[derive(Subcommand)]
+enum ReviewCommand {
+    /// Review all current photos, or select photos and exact revisions.
+    Batch {
+        /// Photo UUID or short ID, repeatable or comma-separated.
+        #[arg(long = "photo", value_delimiter = ',', conflicts_with = "targets")]
+        photos: Vec<String>,
+        /// Explicit PHOTO=current, PHOTO=original or PHOTO=REVISION_UUID, repeatable.
+        #[arg(long = "target", value_parser = parse_review_target)]
+        targets: Vec<ReviewTarget>,
+        #[arg(long, default_value = "current", conflicts_with = "targets")]
+        revision: Selection,
+        #[command(flatten)]
+        filters: ReviewFilters,
+        /// Issue category, repeatable or comma-separated. Use the JSON issue names.
+        #[arg(long = "issue", value_delimiter = ',', value_parser = parse_review_issue)]
+        issues: Vec<ReviewIssue>,
+        /// Lowest included priority, one of low, medium or high.
+        #[arg(long, default_value = "low", value_parser = parse_review_priority)]
+        min_priority: ReviewPriority,
+        #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u32).range(0..=10000))]
+        limit: u32,
+        /// Write comparison PNGs for the highest ranked findings to this directory.
+        #[arg(long)]
+        artifacts_dir: Option<PathBuf>,
+        #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u32).range(0..=24))]
+        artifact_limit: u32,
+        /// Add this many surrounding native pixels on each side.
+        #[arg(long, default_value_t = 24, value_parser = clap::value_parser!(u32).range(0..=1024))]
+        context: u32,
+        /// Keep one pixel per operation-grid pixel in the evidence panels.
+        #[arg(long, requires = "artifacts_dir")]
+        native: bool,
+        /// Also write a labeled contact sheet of those findings.
+        #[arg(long, requires = "artifacts_dir")]
+        contact_sheet: bool,
+    },
+    /// Regenerate evidence for one finding from its pinned photo and revision.
+    Inspect {
+        #[command(flatten)]
+        target: Target,
+        finding: String,
+        #[command(flatten)]
+        filters: ReviewFilters,
+        /// Output directory, defaulting to the project's review artifact directory.
+        #[arg(long)]
+        artifacts_dir: Option<PathBuf>,
+        #[arg(long, default_value_t = 24, value_parser = clap::value_parser!(u32).range(0..=1024))]
+        context: u32,
+        /// Fit the evidence panels inside 360 pixels instead of retaining native scale.
+        #[arg(long)]
+        preview: bool,
+    },
+}
+
+fn parse_review_target(value: &str) -> std::result::Result<ReviewTarget, &'static str> {
+    let (photo, revision) = value.split_once('=').ok_or("use PHOTO=REVISION")?;
+    if photo.is_empty() {
+        return Err("provide the photo UUID or short ID");
+    }
+    Ok(ReviewTarget {
+        photo: photo.into(),
+        revision: revision
+            .parse()
+            .map_err(|_| "use current, original, or a revision UUID")?,
+    })
+}
+
+fn parse_review_issue(value: &str) -> std::result::Result<ReviewIssue, String> {
+    serde_json::from_value(Value::String(value.replace('-', "_"))).map_err(|e| e.to_string())
+}
+
+fn parse_review_priority(value: &str) -> std::result::Result<ReviewPriority, String> {
+    serde_json::from_value(Value::String(value.into())).map_err(|e| e.to_string())
 }
 
 #[derive(Subcommand)]
@@ -1402,6 +1519,7 @@ fn capabilities() -> Capabilities {
             "roi",
             "comparison",
             "contact_sheet",
+            "batch_visual_review",
             "history",
             "jobs",
             "export_verification",
@@ -1494,6 +1612,8 @@ enum Response {
     ExternalCandidate(ExternalCandidate),
     ExternalComparison(ExternalComparison),
     PatchDependency(PatchDependency),
+    ReviewReport(ReviewReport),
+    ReviewFinding(ReviewFinding),
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -1556,6 +1676,9 @@ fn schema(name: SchemaName) -> Result<Response> {
         SchemaName::CollectionSelection => schema_for!(CollectionSelection),
         SchemaName::CollectionMetadata => schema_for!(CollectionMetadata),
         SchemaName::BatchRequest => schema_for!(BatchRequest),
+        SchemaName::ReviewIntent => schema_for!(Vec<ReviewIntent>),
+        SchemaName::ReviewReport => schema_for!(ReviewReport),
+        SchemaName::ReviewFinding => schema_for!(ReviewFinding),
     })?))
 }
 
@@ -1905,6 +2028,72 @@ fn run(cli: Cli) -> Result<Response> {
                 request,
             )?)),
         },
+        Command::Review { command } => {
+            let project = Project::open_for_review(path()?)?;
+            match command {
+                ReviewCommand::Batch {
+                    photos,
+                    mut targets,
+                    revision,
+                    filters,
+                    issues,
+                    min_priority,
+                    limit,
+                    artifacts_dir,
+                    artifact_limit,
+                    context,
+                    native,
+                    contact_sheet,
+                } => {
+                    targets.extend(photos.into_iter().map(|photo| ReviewTarget {
+                        photo,
+                        revision: revision.clone(),
+                    }));
+                    let scope = filters.scope(targets)?;
+                    let output = artifacts_dir.map(|directory| ReviewOutput {
+                        directory,
+                        limit: artifact_limit as usize,
+                        context,
+                        native,
+                        contact_sheet,
+                    });
+                    Ok(Response::ReviewReport(project.review_batch(
+                        &ReviewOptions {
+                            scope,
+                            revision,
+                            issues,
+                            min_priority,
+                            limit: limit as usize,
+                            output,
+                        },
+                    )?))
+                }
+                ReviewCommand::Inspect {
+                    target,
+                    finding,
+                    filters,
+                    artifacts_dir,
+                    context,
+                    preview,
+                } => {
+                    let scope = filters.scope(vec![ReviewTarget {
+                        photo: target.photo,
+                        revision: target.revision,
+                    }])?;
+                    let output = ReviewOutput {
+                        directory: artifacts_dir
+                            .unwrap_or_else(|| project.review_artifact_directory()),
+                        limit: 1,
+                        context,
+                        native: !preview,
+                        contact_sheet: false,
+                    };
+                    Ok(Response::ReviewFinding(
+                        project.review_finding(&scope, &finding, &output)?,
+                    ))
+                }
+            }
+        }
         Command::Inspect { command } => match command {
             InspectCommand::Image {
                 target,

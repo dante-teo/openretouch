@@ -1,0 +1,1173 @@
+use std::collections::VecDeque;
+
+use crate::{
+    adjustment,
+    color::{Pixel, Raster},
+    model::Geometry,
+    retouch::DonorCandidate,
+};
+
+use super::{
+    ReviewAssessment::{Confirmed, Suspected, Uncertain},
+    ReviewCheckStatus::{Evaluated, Unevaluated, Unsupported},
+    ReviewIssue::*,
+    *,
+};
+
+const COLOR_DELTA: f32 = 0.025;
+const SEAM_DELTA: f32 = 0.045;
+const SHIFT_RADIUS: i32 = 4;
+const MASK_EPSILON: f32 = 1e-6;
+
+pub(super) fn tonal_mask(op: &Operation) -> bool {
+    matches!(
+        &op.adjustment,
+        Adjustment::Localized { .. }
+            | Adjustment::Photographic { mask: Some(_), .. }
+            | Adjustment::Retouch {
+                parameters: Retouch::Skin { .. } | Retouch::Frequency { .. },
+                ..
+            }
+    )
+}
+
+fn issues(op: &Operation) -> &'static [ReviewIssue] {
+    match &op.adjustment {
+        Adjustment::Localized { .. } | Adjustment::Photographic { mask: Some(_), .. } => &[
+            ProtectionViolation,
+            OutsideMaskChange,
+            MaskBoundaryLeakage,
+            IncompleteCoverage,
+        ],
+        Adjustment::ExternalPatch { .. } => &[
+            ProtectionViolation,
+            OutsideMaskChange,
+            ExternalPatchSeam,
+            ExternalPatchMisalignment,
+        ],
+        Adjustment::Retouch { parameters, .. } => match parameters {
+            Retouch::Liquify { .. } => &[ProtectionViolation, GeometricDeformation],
+            Retouch::Skin { .. } | Retouch::Frequency { .. } => &[
+                ProtectionViolation,
+                OutsideMaskChange,
+                MaskBoundaryLeakage,
+                IncompleteCoverage,
+                TextureLoss,
+            ],
+            Retouch::Clone { .. } | Retouch::Heal { .. } | Retouch::Inpaint { .. } => {
+                &[ProtectionViolation, HealingArtifact]
+            }
+            _ => &[ProtectionViolation],
+        },
+        _ => &[],
+    }
+}
+
+fn checks(op: &Operation, status: ReviewCheckStatus, detail: &str) -> Vec<ReviewCheck> {
+    issues(op)
+        .iter()
+        .map(|&issue| ReviewCheck {
+            issue,
+            status,
+            detail: Some(detail.into()),
+        })
+        .collect()
+}
+
+pub(super) fn supported(op: &Operation) -> bool {
+    !issues(op).is_empty()
+}
+
+pub(super) fn failed_checks(op: &Operation) -> Vec<ReviewCheck> {
+    checks(
+        op,
+        Unevaluated,
+        "The operation input or dependency could not be evaluated.",
+    )
+}
+
+pub(super) fn inactive_checks(op: &Operation) -> Vec<ReviewCheck> {
+    checks(
+        op,
+        Unevaluated,
+        "The operation is disabled or has no effective change.",
+    )
+}
+
+pub(super) fn unsupported_checks() -> Vec<ReviewCheck> {
+    [
+        MaskBoundaryLeakage,
+        IncompleteCoverage,
+        ExternalPatchSeam,
+        ExternalPatchMisalignment,
+        TextureLoss,
+        HealingArtifact,
+        GeometricDeformation,
+    ]
+    .into_iter()
+    .map(|issue| ReviewCheck {
+        issue,
+        status: Unsupported,
+        detail: Some("This operation type has no batch review diagnostic.".into()),
+    })
+    .collect()
+}
+
+pub(super) fn evidence_floor(issue: ReviewIssue) -> f64 {
+    match issue {
+        ProtectionViolation | OutsideMaskChange | MaskBoundaryLeakage => f64::from(COLOR_DELTA),
+        ExternalPatchSeam | HealingArtifact => f64::from(SEAM_DELTA),
+        IncompleteCoverage => 0.4,
+        ExternalPatchMisalignment => 0.38,
+        TextureLoss => 0.28,
+        GeometricDeformation => 0.5,
+    }
+}
+
+struct SourceMask {
+    width: u32,
+    height: u32,
+    values: Vec<f32>,
+    bounds: Option<PixelRegion>,
+}
+
+impl SourceMask {
+    fn load(review: &OperationReview<'_>, record: &ResolvedMask) -> Result<Self> {
+        selection::check_photo(record, review.photo)?;
+        Ok(Self {
+            width: record.width,
+            height: record.height,
+            values: selection::load(review.project, record)?,
+            bounds: record.bounds,
+        })
+    }
+
+    fn read(review: &OperationReview<'_>, id: Uuid) -> Result<Self> {
+        Self::load(review, &selection::mask_in(&review.project.db, id)?)
+    }
+
+    fn at(&self, point: Point) -> f32 {
+        selection::sample(&self.values, self.width, self.height, point)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Protections {
+    exclusions: Vec<SourceMask>,
+    rules: Vec<(SourceMask, Protection)>,
+}
+
+impl Protections {
+    fn read(review: &OperationReview<'_>, for_coverage: bool) -> Result<Self> {
+        let Some(mask) = review.masks else {
+            return Ok(Self::default());
+        };
+        Ok(Self {
+            exclusions: if for_coverage {
+                mask.exclusions
+                    .iter()
+                    .map(|&id| SourceMask::read(review, id))
+                    .collect::<Result<_>>()?
+            } else {
+                vec![]
+            },
+            rules: mask
+                .protections
+                .iter()
+                .filter(|rule| for_coverage || rule.mode == ProtectionMode::Hard)
+                .map(|&rule| Ok((SourceMask::read(review, rule.mask)?, rule)))
+                .collect::<Result<_>>()?,
+        })
+    }
+
+    pub(super) fn hard(&self, point: Point) -> bool {
+        self.rules
+            .iter()
+            .any(|(mask, rule)| rule.mode == ProtectionMode::Hard && mask.at(point) >= 0.5)
+    }
+
+    fn excluded(&self, point: Point) -> bool {
+        self.exclusions.iter().any(|mask| mask.at(point) > 0.05)
+            || self.rules.iter().any(|(mask, rule)| {
+                rule.mode == ProtectionMode::Soft && mask.at(point) * rule.strength > 0.05
+            })
+            || self.hard(point)
+    }
+}
+
+struct Intent {
+    expected: Option<SourceMask>,
+    excluded: Vec<SourceMask>,
+    explicit: bool,
+    unavailable: bool,
+}
+
+fn load_intent(review: &OperationReview<'_>, masks: IntentMasks<'_>) -> Result<Intent> {
+    let mut unavailable = false;
+    let mut load = |id| -> Result<Option<SourceMask>> {
+        let mask = selection::mask_in(&review.project.db, id)?;
+        let fresh = mask
+            .color_dependencies
+            .iter()
+            .chain(&mask.semantic_dependencies)
+            .all(|dep| {
+                review.stages[..=review.index].iter().any(|stage| {
+                    stage.key == dep.stage_key && stage.transform_id == dep.transform_id
+                })
+            });
+        if !fresh || mask.status != MaskStatus::Ready || review.stage().deformation_key.is_some() {
+            unavailable = true;
+            return Ok(None);
+        }
+        SourceMask::load(review, &mask).map(Some)
+    };
+    let expected = masks.expected.map(&mut load).transpose()?.flatten();
+    let mut excluded = Vec::new();
+    for &id in masks.excluded {
+        excluded.extend(load(id)?);
+    }
+    Ok(Intent {
+        expected,
+        excluded,
+        explicit: masks.explicit,
+        unavailable,
+    })
+}
+
+pub(super) struct Frame {
+    pub input: Raster,
+    pub patch: Option<ReviewPatch>,
+    pub protections: Protections,
+    donors: Vec<DonorCandidate>,
+    warp: Option<WarpDiagnostics>,
+}
+
+impl Frame {
+    pub(super) fn input_at(&self, x: u32, y: u32) -> Pixel {
+        self.input.pixels[(y * self.input.width + x) as usize]
+    }
+
+    pub(super) fn output_at(&self, x: u32, y: u32) -> Pixel {
+        self.patch_at(x, y)
+            .map_or_else(|| self.input_at(x, y), |(patch, i)| patch.output.pixels[i])
+    }
+
+    pub(super) fn weight_at(&self, x: u32, y: u32) -> f32 {
+        self.patch_at(x, y)
+            .map_or(0.0, |(patch, i)| patch.weights[i])
+    }
+
+    fn patch_at(&self, x: u32, y: u32) -> Option<(&ReviewPatch, usize)> {
+        let patch = self.patch.as_ref()?;
+        let area = patch.area;
+        if x < area.x || y < area.y || x >= area.x + area.width || y >= area.y + area.height {
+            return None;
+        }
+        Some((patch, ((y - area.y) * area.width + x - area.x) as usize))
+    }
+}
+
+pub(super) fn frame(
+    review: &OperationReview<'_>,
+    intent: Option<IntentMasks<'_>>,
+) -> Result<Frame> {
+    let stage = review.stage();
+    review.project.check_operation_dependencies(
+        review.photo,
+        review.op,
+        &review.stages[..=review.index],
+    )?;
+    let (input, _) = review.project.render_prefix_scaled(
+        review.photo,
+        review.revision.clone(),
+        review.index,
+        None,
+    )?;
+    let mut donors = vec![];
+    let mut warp = None;
+    let patch = match &review.op.adjustment {
+        Adjustment::Localized {
+            masks, parameters, ..
+        } => {
+            let weights = selection::sample_local(review.project, &input, stage.geometry, masks)?;
+            Some(adjusted_frame(&input, review.op, parameters, weights)?)
+        }
+        Adjustment::Photographic {
+            parameters,
+            mask: Some(mask),
+            ..
+        } => {
+            let weights = crate::pipeline::photographic_mask_weights(mask, &input, stage.geometry)?;
+            Some(adjusted_frame(&input, review.op, parameters, weights)?)
+        }
+        Adjustment::ExternalPatch { parameters, .. } => Some(crate::external::patch::review_patch(
+            review.project,
+            &input,
+            stage,
+            review.op,
+            parameters,
+        )?),
+        Adjustment::Retouch { .. } => {
+            let (patch, measured_donors, measured_warp) =
+                crate::retouch::review_patch(review.project, review.photo, &input, review.op)?;
+            donors = measured_donors;
+            warp = measured_warp;
+            patch
+        }
+        _ => unreachable!("only supported operations have a review frame"),
+    };
+    let source_pixels =
+        u64::from(review.photo.source.width) * u64::from(review.photo.source.height);
+    let operation_pixels = input.pixels.len() as u64;
+    let patch_pixels = patch.as_ref().map_or(0, |p| p.weights.len()) as u64;
+    let coverage = intent.is_some();
+    let protected = review.masks.map_or(0, |m| {
+        if coverage {
+            m.exclusions.len() + m.protections.len()
+        } else {
+            m.protections
+                .iter()
+                .filter(|p| p.mode == ProtectionMode::Hard)
+                .count()
+        }
+    });
+    let references =
+        protected + intent.map_or(0, |m| usize::from(m.expected.is_some()) + m.excluded.len());
+    crate::resource::check_bytes(
+        16 * operation_pixels + 20 * patch_pixels + 4 * source_pixels * references as u64,
+    )?;
+    let protections = Protections::read(review, coverage)?;
+    Ok(Frame {
+        input,
+        patch,
+        protections,
+        donors,
+        warp,
+    })
+}
+
+pub(super) fn frame_bytes_per_pixel(op: &Operation) -> u64 {
+    match &op.adjustment {
+        Adjustment::Localized {
+            parameters: Photographic::Detail { .. },
+            ..
+        }
+        | Adjustment::Photographic {
+            parameters: Photographic::Detail { .. },
+            ..
+        } => 52,
+        _ => 36,
+    }
+}
+
+fn adjusted_frame(
+    input: &Raster,
+    op: &Operation,
+    settings: &Photographic,
+    mut weights: Vec<f32>,
+) -> Result<ReviewPatch> {
+    crate::resource::check_pixels(input.width, input.height, frame_bytes_per_pixel(op))?;
+    let strength = op.strength as f32;
+    let mut output = Raster {
+        pixels: input.pixels.clone(),
+        width: input.width,
+        height: input.height,
+    };
+    adjustment::apply(&mut output, settings, strength, Some(&weights));
+    weights.iter_mut().for_each(|weight| *weight *= strength);
+    Ok(ReviewPatch {
+        area: bounds(input),
+        output,
+        weights,
+    })
+}
+
+fn bounds(raster: &Raster) -> PixelRegion {
+    PixelRegion {
+        x: 0,
+        y: 0,
+        width: raster.width,
+        height: raster.height,
+    }
+}
+
+pub(super) fn expand(area: PixelRegion, context: u32, bounds: PixelRegion) -> PixelRegion {
+    let x = area.x.saturating_sub(context);
+    let y = area.y.saturating_sub(context);
+    PixelRegion {
+        x,
+        y,
+        width: (area.x + area.width + context).min(bounds.width) - x,
+        height: (area.y + area.height + context).min(bounds.height) - y,
+    }
+}
+
+pub(super) fn map_point(geometry: Geometry, transform: Homography, point: Point) -> Result<Point> {
+    let point = transform.map(point)?;
+    geometry.lens.map_or(Ok(point), |lens| lens.distort(point))
+}
+
+fn rgb(pixel: Pixel) -> [f32; 3] {
+    [pixel[0], pixel[1], pixel[2]]
+}
+
+fn delta(a: Pixel, b: Pixel) -> [f32; 3] {
+    std::array::from_fn(|i| (b[i] - a[i]).abs())
+}
+
+fn magnitude(a: Pixel, b: Pixel) -> f32 {
+    delta(a, b).into_iter().fold(0.0, f32::max)
+}
+
+fn discontinuity(a: Pixel, b: Pixel, c: Pixel, d: Pixel) -> f32 {
+    (0..3)
+        .map(|i| ((d[i] - c[i]) - (b[i] - a[i])).abs())
+        .fold(0.0, f32::max)
+}
+
+fn point(x: u32, y: u32) -> Point {
+    Point {
+        x: f64::from(x) + 0.5,
+        y: f64::from(y) + 0.5,
+    }
+}
+
+#[derive(Default)]
+struct Cell {
+    region: Option<PixelRegion>,
+    samples: u64,
+    sum: f64,
+    peak: f32,
+    details: BTreeMap<&'static str, f64>,
+}
+
+fn union(a: PixelRegion, b: PixelRegion) -> PixelRegion {
+    let x = a.x.min(b.x);
+    let y = a.y.min(b.y);
+    PixelRegion {
+        x,
+        y,
+        width: (a.x + a.width).max(b.x + b.width) - x,
+        height: (a.y + a.height).max(b.y + b.height) - y,
+    }
+}
+
+impl Cell {
+    fn add(&mut self, region: PixelRegion, value: f32, details: &[(&'static str, f64)]) {
+        self.region = Some(self.region.map_or(region, |bounds| union(bounds, region)));
+        self.samples += 1;
+        self.sum += f64::from(value);
+        self.peak = self.peak.max(value);
+        for &(name, value) in details {
+            *self.details.entry(name).or_default() += value;
+        }
+    }
+
+    fn merge(&mut self, other: Self) {
+        if let Some(region) = other.region {
+            self.region = Some(self.region.map_or(region, |bounds| union(bounds, region)));
+        }
+        self.samples += other.samples;
+        self.sum += other.sum;
+        self.peak = self.peak.max(other.peak);
+        for (name, value) in other.details {
+            *self.details.entry(name).or_default() += value;
+        }
+    }
+
+    fn candidate(
+        self,
+        issue: ReviewIssue,
+        assessment: ReviewAssessment,
+        stride: u32,
+        unit: &str,
+    ) -> Option<Candidate> {
+        Some(Candidate {
+            issue,
+            assessment,
+            region: self.region?,
+            measurement: ReviewMeasurement {
+                samples: self.samples,
+                sample_stride: stride,
+                mean_magnitude: self.sum / self.samples as f64,
+                peak_magnitude: self.peak,
+                magnitude_unit: unit.into(),
+                details: self
+                    .details
+                    .into_iter()
+                    .map(|(k, v)| (k.to_owned(), v / self.samples as f64))
+                    .collect(),
+            },
+        })
+    }
+}
+
+// Connect nearby marked tiles but keep each finding small enough for practical native inspection.
+struct Observations {
+    cells: BTreeMap<(ReviewIssue, ReviewAssessment, u32, u32), Cell>,
+    stride: u32,
+    tile: u32,
+}
+
+impl Observations {
+    fn record(
+        &mut self,
+        issue: ReviewIssue,
+        assessment: ReviewAssessment,
+        x: u32,
+        y: u32,
+        value: f32,
+        details: &[(&'static str, f64)],
+    ) {
+        self.cells
+            .entry((issue, assessment, x / self.tile, y / self.tile))
+            .or_default()
+            .add(
+                PixelRegion {
+                    x,
+                    y,
+                    width: 1,
+                    height: 1,
+                },
+                value,
+                details,
+            );
+    }
+
+    fn regions(mut self) -> Vec<Candidate> {
+        let mut output = Vec::new();
+        while let Some(((issue, assessment, x, y), mut cell)) = self.cells.pop_first() {
+            let max_edge = (self.tile * 4).max(192);
+            let mut queue = VecDeque::from([(x, y)]);
+            while let Some((x, y)) = queue.pop_front() {
+                for v in y.saturating_sub(1)..=y + 1 {
+                    for u in x.saturating_sub(1)..=x + 1 {
+                        let key = (issue, assessment, u, v);
+                        if let Some(next) = self.cells.get(&key)
+                            && let (Some(current), Some(neighbor)) = (cell.region, next.region)
+                        {
+                            let combined = union(current, neighbor);
+                            if combined.width <= max_edge && combined.height <= max_edge {
+                                cell.merge(self.cells.remove(&key).expect("observed tile exists"));
+                                queue.push_back((u, v));
+                            }
+                        }
+                    }
+                }
+            }
+            let minimum = match (issue, assessment) {
+                (_, Confirmed) => 1,
+                (IncompleteCoverage, _) => 12,
+                (TextureLoss, _) => 16,
+                (_, Uncertain) => 8,
+                _ => 5,
+            };
+            if cell.samples >= minimum {
+                let unit = match issue {
+                    IncompleteCoverage => "coverage_weight_gap",
+                    TextureLoss => "relative_high_frequency_energy_loss",
+                    _ => "linear_rec2020_channel_delta",
+                };
+                output.extend(cell.candidate(issue, assessment, self.stride, unit));
+            }
+        }
+        output
+    }
+}
+
+fn scan_stride(area: PixelRegion) -> u32 {
+    let pixels = f64::from(area.width) * f64::from(area.height);
+    (pixels / 900_000.0).sqrt().ceil().max(1.0) as u32
+}
+
+pub(super) fn scan(review: &OperationReview<'_>, intent: Option<IntentMasks<'_>>) -> Result<Scan> {
+    let mut result = Scan::default();
+    let frame = frame(review, intent)?;
+    let intent = intent.map(|masks| load_intent(review, masks)).transpose()?;
+    for &issue in issues(review.op) {
+        let (status, detail) = match issue {
+            IncompleteCoverage if intent.as_ref().is_none_or(|i| i.expected.is_none()) => (
+                Unevaluated,
+                Some("Coverage requires a usable expected mask or a resolved semantic parent."),
+            ),
+            MaskBoundaryLeakage if intent.as_ref().is_some_and(|i| i.unavailable) => (
+                Evaluated,
+                Some(
+                    "The saved reference was stale, empty or needed review. Only usable references and photographic edge evidence were evaluated.",
+                ),
+            ),
+            MaskBoundaryLeakage
+                if intent
+                    .as_ref()
+                    .is_none_or(|i| i.expected.is_none() && i.excluded.is_empty()) =>
+            {
+                (
+                    Evaluated,
+                    Some(
+                        "Only photographic edge evidence was evaluated. There is no independent selection intent.",
+                    ),
+                )
+            }
+            ExternalPatchMisalignment => (
+                Evaluated,
+                Some(
+                    "Tests local translations of up to four native pixels on stable, textured boundary details.",
+                ),
+            ),
+            _ => (Evaluated, None),
+        };
+        result.check(issue, status, detail);
+    }
+    let Some(patch) = &frame.patch else {
+        return Ok(result);
+    };
+    let expected_bounds = intent
+        .as_ref()
+        .and_then(|i| i.expected.as_ref())
+        .and_then(|mask| mask.bounds);
+    // R4 skin and frequency operations render only the target support on the source grid.
+    // Compare the expected mask too, including parts lying entirely outside that support.
+    let area = if matches!(&review.op.adjustment, Adjustment::Retouch { .. }) {
+        expected_bounds.map_or(patch.area, |expected| union(patch.area, expected))
+    } else {
+        patch.area
+    };
+    let stride = scan_stride(area);
+    let tile = (stride * 16).clamp(24, 128);
+    let mut samples = Observations {
+        cells: BTreeMap::new(),
+        stride,
+        tile,
+    };
+    let mut covered = 0_u64;
+    let geom = review.stage().geometry;
+    let transform = geom.pixels_to_source()?;
+    let checks = issues(review.op);
+    let check_locality = checks.contains(&OutsideMaskChange);
+    let check_texture = checks.contains(&TextureLoss);
+    let boundary_issue = checks
+        .iter()
+        .copied()
+        .find(|issue| matches!(issue, ExternalPatchSeam | HealingArtifact));
+    let strength = review.op.strength as f32;
+    let broad_boundary = match &review.op.adjustment {
+        Adjustment::ExternalPatch { parameters, .. } if parameters.blend.feather_pixels >= 12.0 => {
+            Some(
+                (parameters.blend.feather_pixels / 3.0)
+                    .round()
+                    .clamp(5.0, 24.0) as i32,
+            )
+        }
+        _ => None,
+    };
+    let mut alignment = BTreeMap::<(u32, u32), Alignment>::new();
+    let start = (area.x + stride / 2, area.y + stride / 2);
+
+    for y in (start.1.min(area.y + area.height - 1)..area.y + area.height).step_by(stride as usize)
+    {
+        for x in
+            (start.0.min(area.x + area.width - 1)..area.x + area.width).step_by(stride as usize)
+        {
+            let before = frame.input_at(x, y);
+            let after = frame.output_at(x, y);
+            let change = magnitude(before, after);
+            let weight = frame.weight_at(x, y);
+            let source = map_point(geom, transform, point(x, y)).ok();
+            if before != after {
+                if source.is_some_and(|p| frame.protections.hard(p)) {
+                    samples.record(ProtectionViolation, Confirmed, x, y, change, &[]);
+                } else if check_locality && weight <= 0.0 {
+                    samples.record(OutsideMaskChange, Confirmed, x, y, change, &[]);
+                }
+            }
+            if let Some(intent) = &intent {
+                covered += u64::from(local_checks(
+                    &mut samples,
+                    &frame,
+                    intent,
+                    (x, y),
+                    source,
+                    (weight / strength, change),
+                    strength,
+                ));
+            }
+            if let Some(issue) = boundary_issue {
+                let edge =
+                    boundary_checks(&mut samples, &frame, (x, y), issue, stride, broad_boundary);
+                if issue == ExternalPatchSeam && edge && weight >= 0.28 && x % (stride * 2) < stride
+                {
+                    alignment
+                        .entry((x / (tile * 2), y / (tile * 2)))
+                        .or_default()
+                        .observe(&frame, x, y);
+                }
+            } else if check_texture && weight >= 0.15 {
+                texture_check(&mut samples, &frame, x, y);
+            }
+        }
+    }
+
+    result.candidates = samples.regions();
+    if covered < 10 {
+        result.candidates.retain(|f| f.issue != IncompleteCoverage);
+        if intent.as_ref().is_some_and(|i| i.expected.is_some()) {
+            for check in &mut result.checks {
+                if check.issue == IncompleteCoverage {
+                    check.status = Unevaluated;
+                    check.detail = Some("Too few visibly adjusted samples inside the expected region to compare coverage.".into());
+                }
+            }
+        }
+    } else {
+        for item in result
+            .candidates
+            .iter_mut()
+            .filter(|f| f.issue == IncompleteCoverage)
+        {
+            item.measurement
+                .details
+                .insert("comparable_treated_samples".into(), covered as f64);
+        }
+    }
+
+    let tested_alignment = alignment.values().map(|tile| tile.samples).sum::<u64>();
+    result.candidates.extend(merge_alignment(alignment, stride));
+    if tested_alignment < 12
+        && let Some(check) = result
+            .checks
+            .iter_mut()
+            .find(|c| c.issue == ExternalPatchMisalignment)
+    {
+        check.status = Unevaluated;
+        check.detail = Some(
+            "Insufficient intact texture at the patch boundary to compare local translations."
+                .into(),
+        );
+    }
+
+    let donors = frame
+        .donors
+        .iter()
+        .filter(|d| d.score.is_finite())
+        .collect::<Vec<_>>();
+    for repair in result
+        .candidates
+        .iter_mut()
+        .filter(|f| f.issue == HealingArtifact)
+    {
+        if let Some(donor) = donors.iter().min_by(|a, b| a.score.total_cmp(&b.score)) {
+            repair
+                .measurement
+                .details
+                .insert("best_automatic_donor_score".into(), f64::from(donor.score));
+        }
+    }
+    if let Some(warp) = frame.warp {
+        let compression = 1.0 - warp.min_jacobian;
+        let expansion = warp.max_jacobian - 1.0;
+        let severity = compression.max(expansion);
+        if warp.displaced_pixels > 0 && (warp.min_jacobian < 0.45 || warp.max_jacobian > 1.65) {
+            result.candidates.push(Candidate {
+                issue: GeometricDeformation,
+                assessment: Uncertain,
+                region: area,
+                measurement: ReviewMeasurement {
+                    samples: warp.displaced_pixels,
+                    sample_stride: 1,
+                    mean_magnitude: f64::from(severity),
+                    peak_magnitude: severity,
+                    magnitude_unit: "maximum_jacobian_deviation_from_one".into(),
+                    details: BTreeMap::from([
+                        ("minimum_jacobian".into(), f64::from(warp.min_jacobian)),
+                        ("maximum_jacobian".into(), f64::from(warp.max_jacobian)),
+                        (
+                            "maximum_displacement_pixels".into(),
+                            f64::from(warp.maximum_displacement),
+                        ),
+                    ]),
+                },
+            });
+        }
+    }
+    Ok(result)
+}
+
+fn local_checks(
+    observations: &mut Observations,
+    frame: &Frame,
+    intent: &Intent,
+    (x, y): (u32, u32),
+    source: Option<Point>,
+    (weight, change): (f32, f32),
+    strength: f32,
+) -> bool {
+    let reference = source.and_then(|p| intent.expected.as_ref().map(|mask| mask.at(p)));
+    let protected = source.is_some_and(|p| frame.protections.excluded(p));
+    let forbidden = source.is_some_and(|p| intent.excluded.iter().any(|mask| mask.at(p) >= 0.85));
+    if !protected && weight >= 0.12 && change >= COLOR_DELTA {
+        if forbidden || reference.is_some_and(|v| v < 0.12) {
+            observations.record(
+                MaskBoundaryLeakage,
+                if intent.explicit {
+                    Suspected
+                } else {
+                    Uncertain
+                },
+                x,
+                y,
+                change,
+                &[
+                    ("mean_effective_coverage_before_strength", f64::from(weight)),
+                    (
+                        "mean_expected_coverage",
+                        f64::from(reference.unwrap_or(0.0)),
+                    ),
+                    ("excluded_reference_hit_fraction", f64::from(forbidden)),
+                ],
+            );
+        } else if reference.is_none() && weight <= 0.85 {
+            let base = frame.input_at(x, y);
+            let edited = frame.output_at(x, y);
+            let width = frame.input.width as i32;
+            let height = frame.input.height as i32;
+            let span = (observations.stride + 2) as i32;
+            let edges = [(-span, 0), (span, 0), (0, -span), (0, span)];
+            let strongest = edges
+                .into_iter()
+                .filter_map(|(dx, dy)| {
+                    let (u, v) = (x as i32 + dx, y as i32 + dy);
+                    if !(0..width).contains(&u) || !(0..height).contains(&v) {
+                        return None;
+                    }
+                    let (u, v) = (u as u32, v as u32);
+                    let other = frame.input_at(u, v);
+                    let neighbor_weight = frame.weight_at(u, v) / strength;
+                    let weight_step = neighbor_weight - weight;
+                    let input_edge = magnitude(base, other);
+                    let changed_edge = discontinuity(base, other, edited, frame.output_at(u, v));
+                    (weight_step >= 0.05 && input_edge >= 0.14 && changed_edge >= 0.018)
+                        .then_some((changed_edge, input_edge, weight_step))
+                })
+                .max_by(|a, b| a.0.total_cmp(&b.0));
+            if let Some((changed_edge, input_edge, weight_step)) = strongest {
+                observations.record(
+                    MaskBoundaryLeakage,
+                    Uncertain,
+                    x,
+                    y,
+                    change,
+                    &[
+                        ("strong_input_edge_delta", f64::from(input_edge)),
+                        ("mean_edge_change", f64::from(changed_edge)),
+                        ("mean_weight_step_across_edge", f64::from(weight_step)),
+                    ],
+                );
+            }
+        }
+    }
+    if !protected && !forbidden && reference.is_some_and(|v| v >= 0.80) {
+        if weight < 0.18 && change < COLOR_DELTA / 2.0 {
+            observations.record(
+                IncompleteCoverage,
+                if intent.explicit {
+                    Suspected
+                } else {
+                    Uncertain
+                },
+                x,
+                y,
+                reference.unwrap_or_default() - weight,
+                &[
+                    ("mean_relative_effective_weight", f64::from(weight)),
+                    ("mean_pixel_change", f64::from(change)),
+                ],
+            );
+        }
+        return weight >= 0.55 && change >= COLOR_DELTA;
+    }
+    false
+}
+
+fn boundary_checks(
+    observations: &mut Observations,
+    frame: &Frame,
+    (x, y): (u32, u32),
+    issue: ReviewIssue,
+    stride: u32,
+    broad_boundary: Option<i32>,
+) -> bool {
+    let weight = frame.weight_at(x, y);
+    if weight <= MASK_EPSILON {
+        return false;
+    }
+    let base = frame.input_at(x, y);
+    let edited = frame.output_at(x, y);
+    if magnitude(base, edited) < COLOR_DELTA / 2.0 {
+        return false;
+    }
+    let mut strongest = 0.0_f32;
+    let mut input_edge = 0.0_f32;
+    let mut measured_span = 0;
+    let mut luma_jump = 0.0;
+    let mut edge = false;
+    let native_span = stride.max(3) as i32;
+    for span in std::iter::once(native_span)
+        .chain(broad_boundary.filter(|&s| s > native_span && weight < 0.9))
+    {
+        let floor = if span == native_span {
+            SEAM_DELTA
+        } else {
+            SEAM_DELTA * 1.7
+        };
+        for (dx, dy) in [(-span, 0), (span, 0), (0, -span), (0, span)] {
+            let (u, v) = (x as i32 + dx, y as i32 + dy);
+            if !(0..frame.input.width as i32).contains(&u)
+                || !(0..frame.input.height as i32).contains(&v)
+            {
+                continue;
+            }
+            let (u, v) = (u as u32, v as u32);
+            let other_weight = frame.weight_at(u, v);
+            if weight - other_weight < 0.18 {
+                continue;
+            }
+            edge = true;
+            let original = frame.input_at(u, v);
+            let outcome = frame.output_at(u, v);
+            let jump = discontinuity(base, original, edited, outcome);
+            if jump >= floor && jump > strongest {
+                strongest = jump;
+                input_edge = magnitude(base, original);
+                measured_span = span;
+                let luma = |p| adjustment::luminance(rgb(p));
+                luma_jump = ((luma(outcome) - luma(edited)) - (luma(original) - luma(base))).abs();
+            }
+        }
+    }
+    if measured_span > 0 {
+        observations.record(
+            issue,
+            Suspected,
+            x,
+            y,
+            strongest,
+            &[
+                ("mean_preexisting_edge_delta", f64::from(input_edge)),
+                ("mean_effective_weight", f64::from(weight)),
+                ("mean_luminance_step_delta", f64::from(luma_jump)),
+                ("comparison_span_pixels", f64::from(measured_span)),
+            ],
+        );
+    }
+    edge
+}
+
+fn high_frequency(frame: &Frame, x: u32, y: u32, after: bool) -> f32 {
+    let get = |x, y| {
+        adjustment::luminance(rgb(if after {
+            frame.output_at(x, y)
+        } else {
+            frame.input_at(x, y)
+        }))
+    };
+    let center = get(x, y);
+    (center - (get(x - 1, y) + get(x + 1, y) + get(x, y - 1) + get(x, y + 1)) * 0.25).abs()
+}
+
+fn texture_check(samples: &mut Observations, frame: &Frame, x: u32, y: u32) {
+    if x < 3 || y < 3 || x + 3 >= frame.input.width || y + 3 >= frame.input.height {
+        return;
+    }
+    let mut old = 0.0;
+    let mut new = 0.0;
+    for v in y - 2..=y + 2 {
+        for u in x - 2..=x + 2 {
+            old += high_frequency(frame, u, v, false);
+            new += high_frequency(frame, u, v, true);
+        }
+    }
+    // R7's mean absolute four-neighbor Laplacian, divided by four.
+    if old > 25.0 * 0.008 && new < old * 0.72 {
+        samples.record(
+            TextureLoss,
+            Uncertain,
+            x,
+            y,
+            1.0 - new / old,
+            &[
+                ("input_mean_abs_laplacian_over_four", f64::from(old / 25.0)),
+                ("output_mean_abs_laplacian_over_four", f64::from(new / 25.0)),
+            ],
+        );
+    }
+}
+
+fn merge_alignment(alignment: BTreeMap<(u32, u32), Alignment>, stride: u32) -> Vec<Candidate> {
+    let mut tiles: BTreeMap<_, _> = alignment
+        .into_iter()
+        .filter_map(|(coordinate, tile)| {
+            tile.finish(stride).map(|candidate| (coordinate, candidate))
+        })
+        .collect();
+    let same_offset = |a: &Candidate, b: &Candidate| {
+        ["reference_offset_x_pixels", "reference_offset_y_pixels"]
+            .iter()
+            .all(|key| a.measurement.details[*key] == b.measurement.details[*key])
+    };
+    let mut regions = Vec::new();
+    while let Some((coordinate, mut item)) = tiles.pop_first() {
+        let mut queue = VecDeque::from([coordinate]);
+        let mut agreeing_tiles = 1;
+        while let Some((x, y)) = queue.pop_front() {
+            for row in y.saturating_sub(1)..=y + 1 {
+                for column in x.saturating_sub(1)..=x + 1 {
+                    let key = (column, row);
+                    if let Some(tile) = tiles.get(&key) {
+                        let bounds = union(item.region, tile.region);
+                        if bounds.width > 512 || bounds.height > 512 || !same_offset(&item, tile) {
+                            continue;
+                        }
+                        let tile = tiles.remove(&key).expect("alignment tile exists");
+                        let a = &mut item.measurement;
+                        let b = tile.measurement;
+                        let total = a.samples + b.samples;
+                        for metric in [
+                            "mean_zero_offset_gradient_error",
+                            "mean_translated_gradient_error",
+                        ] {
+                            let mean = (a.details[metric] * a.samples as f64
+                                + b.details[metric] * b.samples as f64)
+                                / total as f64;
+                            a.details.insert(metric.into(), mean);
+                        }
+                        a.samples = total;
+                        a.mean_magnitude = 1.0
+                            - a.details["mean_translated_gradient_error"]
+                                / a.details["mean_zero_offset_gradient_error"];
+                        a.peak_magnitude = a.peak_magnitude.max(b.peak_magnitude);
+                        item.region = bounds;
+                        agreeing_tiles += 1;
+                        queue.push_back(key);
+                    }
+                }
+            }
+        }
+        item.measurement.details.insert(
+            "consistent_boundary_tiles".into(),
+            f64::from(agreeing_tiles),
+        );
+        regions.push(item);
+    }
+    regions
+}
+
+const SHIFT_COUNT: usize = ((SHIFT_RADIUS * 2 + 1) * (SHIFT_RADIUS * 2 + 1)) as usize;
+
+struct Alignment {
+    error: [f64; SHIFT_COUNT],
+    region: Option<PixelRegion>,
+    samples: u64,
+}
+
+impl Default for Alignment {
+    fn default() -> Self {
+        Self {
+            error: [0.0; SHIFT_COUNT],
+            region: None,
+            samples: 0,
+        }
+    }
+}
+
+fn gradient(frame: &Frame, x: u32, y: u32, edited: bool) -> [f32; 2] {
+    let at = |x, y| {
+        adjustment::luminance(rgb(if edited {
+            frame.output_at(x, y)
+        } else {
+            frame.input_at(x, y)
+        }))
+    };
+    [at(x + 1, y) - at(x - 1, y), at(x, y + 1) - at(x, y - 1)]
+}
+
+impl Alignment {
+    fn observe(&mut self, frame: &Frame, x: u32, y: u32) {
+        let radius = SHIFT_RADIUS as u32 + 1;
+        if x < radius
+            || y < radius
+            || x + radius >= frame.input.width
+            || y + radius >= frame.input.height
+        {
+            return;
+        }
+        let baseline = gradient(frame, x, y, false);
+        let edited = gradient(frame, x, y, true);
+        if baseline[0].hypot(baseline[1]) < 0.035 || edited[0].hypot(edited[1]) < 0.022 {
+            return;
+        }
+        // Gradients remove first-order color offsets. Compare the same native texture to translations.
+        let mut n = 0;
+        for dy in -SHIFT_RADIUS..=SHIFT_RADIUS {
+            for dx in -SHIFT_RADIUS..=SHIFT_RADIUS {
+                let g = gradient(frame, (x as i32 + dx) as u32, (y as i32 + dy) as u32, false);
+                self.error[n] += f64::from((g[0] - edited[0]).hypot(g[1] - edited[1]).min(0.35));
+                n += 1;
+            }
+        }
+        let pixel = PixelRegion {
+            x,
+            y,
+            width: 1,
+            height: 1,
+        };
+        self.region = Some(self.region.map_or(pixel, |r| union(r, pixel)));
+        self.samples += 1;
+    }
+
+    fn finish(self, stride: u32) -> Option<Candidate> {
+        let zero = self.error[SHIFT_COUNT / 2];
+        if self.samples < 12 || zero / (self.samples as f64) < 0.035 {
+            return None;
+        }
+        let (best, error) = self
+            .error
+            .into_iter()
+            .enumerate()
+            .min_by(|a, b| a.1.total_cmp(&b.1))?;
+        let improvement = 1.0 - error / zero;
+        if improvement < 0.38 {
+            return None;
+        }
+        let diameter = (2 * SHIFT_RADIUS + 1) as usize;
+        Some(Candidate {
+            issue: ExternalPatchMisalignment,
+            assessment: Suspected,
+            region: self.region?,
+            measurement: ReviewMeasurement {
+                samples: self.samples,
+                sample_stride: stride,
+                mean_magnitude: improvement,
+                peak_magnitude: improvement as f32,
+                magnitude_unit: "relative_gradient_error_reduction".into(),
+                details: BTreeMap::from([
+                    (
+                        "reference_offset_x_pixels".into(),
+                        (best % diameter) as f64 - f64::from(SHIFT_RADIUS),
+                    ),
+                    (
+                        "reference_offset_y_pixels".into(),
+                        (best / diameter) as f64 - f64::from(SHIFT_RADIUS),
+                    ),
+                    (
+                        "mean_zero_offset_gradient_error".into(),
+                        zero / self.samples as f64,
+                    ),
+                    (
+                        "mean_translated_gradient_error".into(),
+                        error / self.samples as f64,
+                    ),
+                ]),
+            },
+        })
+    }
+}

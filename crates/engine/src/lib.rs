@@ -21,6 +21,7 @@ mod raw;
 mod render;
 mod resource;
 mod retouch;
+mod review;
 mod sampling;
 mod selection;
 mod vision;
@@ -56,6 +57,7 @@ pub use raw::{
 };
 pub use render::doctor;
 pub use retouch::*;
+pub use review::*;
 pub use sampling::{
     ColorStatistics, Distribution, Mask, MatchProvenance, MatchSettings, NamedSample,
     ReferenceImage, SampleInput, SampleRegion, SampleSpace,

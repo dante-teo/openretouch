@@ -11,8 +11,8 @@ use uuid::Uuid;
 use crate::{CoordinateSystem, Error, ErrorCode, PixelRegion, Point, Rect, Result, Selection};
 
 pub(crate) use storage::{
-    boundary_signal, check_local, check_photo, load, mask_in, mask_mapping, sample, sample_local,
-    statistics, validate_local_refs,
+    boundary_signal, check_local, check_photo, load, mask_in, mask_mapping, recipe_in, sample,
+    sample_local, statistics, validate_local_refs, verify_asset,
 };
 
 #[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]

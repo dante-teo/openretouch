@@ -436,3 +436,54 @@ To check a follow-up for regressions, compare two R8 runs made with the same cas
 "$benchmark_python" "$benchmark" compare target/r8-current/results.json \
   --baseline target/r8-previous/results.json --output target/r8-regression-comparison.json
 ```
+
+
+## R9 batch visual review
+
+Review pins the visible revision of each selected photo. Its SQLite connection is read-only and creates no render jobs. The existing stage renderer supplies the native input. The photographic edit, retouch patch and external compositor use the same kernels as an ordinary render. External weights include feathering, opacity, candidate alpha and restoration. Retouch coverage is the existing effect view's recorded ink. Finding regions use the input grid and map back to orientation-corrected source pixels wherever the mapping is available.
+
+For local edits, review compares changes with the effective weight and independent region references. When an intent reference is unavailable, it looks for a change across a strong input edge along a fractional mask transition. Those hints have low priority. It measures missed coverage against declared intent only after finding visibly treated samples within that intent. Protection and exclusion masks suppress intentional coverage gaps. Patch seams use excess channel step across the blend boundary, adapting the R7 boundary measurement to detect local changes. Small translations compare native luminance gradients over the patch boundary and report signed source offsets. Neighborhoods with too little usable texture are unevaluated. Texture loss uses R7's four-neighbor luminance Laplacian. Repair diagnostics combine existing donor information with the boundary measurement. Geometric deformation uses the renderer's warp diagnostics.
+
+The native scan uses a deterministic stride for larger areas. It reports the number of observed samples and the stride. Findings group neighboring observations and keep large regions in bounded sections for inspection. Priority combines magnitude, sampled extent and context such as an excluded surface or a consistent gradient match. Review emits no confidence percentages. It can miss small effects, light makeup and hair details, long-range structural misalignment, and problems that arise from several individually plausible operations. The patch shift search covers up to four native pixels per axis.
+
+Checksums protect disposable records under `review-cache-v1/`. Keys include the diagnostic version, photo, operation UUID, input and output stage keys, and declared mask asset digests. Revisions with the same operation and prefix can share measurements. An edited prefix invalidates its downstream scans. A source ROI filters findings after analysis and requires a mapped intersection. The scan can still check the operation's full support. Artifacts add the original and final stage keys and evidence configuration to their cache identity. Review verifies persisted pins and streams mask assets for checksum verification before reusing measurements. Evidence also verifies dependencies of later edits before reusing the final panel. Deleting disposable records can force a repeat scan. Review artifacts created by `review inspect` default to `review-artifacts-v1/`.
+
+Masked detail review budgets the live input, output, weights and blur buffer at 52 bytes per operation-grid pixel. Evidence also budgets space for the comparison sheet and native crops.
+
+Artifact panels share the operation grid. Native evidence preserves operation pixels. The original and final panels use exact native crops when the grids differ only by integer translation. Supported projective and lens mappings align the original where possible. Rotation or perspective after the operation can require resampling the final panel. If a nonlinear retouch warp prevents verified correspondence, review identifies the unavailable mapping or panel. Every generated file has a checksum, and crop panels include pixel bounds even when source mapping is unavailable.
+
+### Controlled validation
+
+Use the [R7 fixture setup](#r7-photographic-quality-benchmark) and the existing checksummed corpus.
+
+```sh
+cargo build --release --workspace --locked
+python3 spikes/benchmark/review.py --cli target/release/openretouch \
+  --fixtures target/r7-fixtures --output target/r9-review
+```
+
+Pass `--r7-replay TARGET/results.json` to also review the edited revisions pinned by a completed R7 or R8 benchmark run. The replay records check status and findings for those edits.
+
+The production photos from the original defect reports were unavailable. The controlled cases use Bject's Marina portraits for a shoulder next to a bright post and an incomplete neck correction, and Eddy Van 3000's red-haired portrait for boundary seams and a deliberate shift. The clean controls use comparable edits on the same sources. The fixture manifest records each license, attribution and original URL. [R7 corpus and licenses](../spikes/benchmark/corpus.json)
+
+The eight-photo review-v2 run on an Apple M1 Max found all five inserted defects in the first 12 results. The shifted patch's secondary seam appeared at rank 13. All six expected issue labels were localized, and the three clean controls produced zero findings. The wall leak included pixels with full effective coverage. The patch check found a reference offset of −3 pixels horizontally and +2 vertically, consistent with the injected shift. The top 12 source regions covered 396,665 of 131,808,174 source pixels across the batch, or 0.30%. This uses crop area as a proxy for search effort. No human review time was measured.
+
+| Inspection on the controlled batch | Wall time | PNG volume |
+| --- | ---: | ---: |
+| Eight full previews at 1,200 pixels | 6.25 s | 16.80 MB |
+| Ordinary eight-photo contact sheet | 1.60 s | 1.47 MB |
+| Review measurements with warm render cache | 2.91 s | 0 MB |
+| Verify inputs and reuse cached measurements | 1.10 s | 0 MB |
+| Twelve native comparisons and the review contact sheet with cached measurements | 3.07 s | 11.66 MB |
+| Verify inputs and reuse measurements, comparisons and contact sheet | 1.11 s | 0 MB new |
+| Recheck after correcting the shoulder | 1.46 s | 0 MB |
+
+The recheck discarded the obsolete shoulder findings, recomputed its changed operation and reused all seven other scans. R9 also reviewed 35 pinned revisions from the photographic corpus and returned three suspected findings, 186 low-priority uncertain hints and zero confirmed violations. The controlled cases supply the ground truth for detection and false-positive measurements.
+
+### Verification after the R9 fixes
+
+The full replay with R8 settings verified all 34 fixture checksums and completed all 36 cases. All 600 quality and correctness measurements matched the pre-fix replay, along with the pixels of all 438 PNGs. The same five cases missed their existing thresholds. Both automatic hair-boundary cases missed the boundary F floor. The two smoothing cases missed texture retention, and the boundary flyaway case missed strand contrast.
+
+The full comparison flagged one sharpening render at 1.177 s against the saved 0.927 s baseline. Five alternating pairs on the same fixture produced median times of 1.160 s with an archived pre-fix R9 binary and 1.128 s with the fixed binary. The targeted measurements stayed within the benchmark's timing tolerance.
+
+The CLI regressions cover cached scans with missing or corrupt masks, a final evidence panel with a missing later patch, masked detail at the memory limit, overlapping intent references, and source ROI filtering after Liquify. The workspace tests, benchmark tests, R3 vision validator and six documented workflows also passed.

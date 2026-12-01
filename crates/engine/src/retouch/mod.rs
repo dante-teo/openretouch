@@ -1022,6 +1022,32 @@ pub(crate) fn apply(
     Ok(())
 }
 
+pub(crate) fn review_patch(
+    project: &Project,
+    photo: &crate::Photo,
+    input: &Raster,
+    op: &crate::Operation,
+) -> Result<(
+    Option<crate::review::ReviewPatch>,
+    Vec<DonorCandidate>,
+    Option<WarpDiagnostics>,
+)> {
+    let (patch, donors, warp) = make_patch(project, photo, input, op)?;
+    let patch = patch.map(|p| {
+        let area = p.area.into();
+        crate::review::ReviewPatch {
+            area,
+            output: Raster {
+                width: area.width,
+                height: area.height,
+                pixels: p.pixels,
+            },
+            weights: p.ink,
+        }
+    });
+    Ok((patch, donors, warp))
+}
+
 impl Project {
     pub fn retouch_report(
         &self,

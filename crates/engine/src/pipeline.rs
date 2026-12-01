@@ -220,7 +220,7 @@ fn sample(offset: f64, step: f64, pixel: u32, size: u32) -> (usize, usize, f32) 
     )
 }
 
-fn resize(raster: Raster, max_edge: u32) -> Result<Raster> {
+pub(crate) fn resize(raster: Raster, max_edge: u32) -> Result<Raster> {
     let edge = raster.width.max(raster.height);
     if edge <= max_edge {
         return Ok(raster);
@@ -299,6 +299,22 @@ pub(crate) fn crop_mapping(
     }
     mapping.artifact = Rect::image(roi.width, roi.height);
     Ok(())
+}
+
+pub(crate) fn photographic_mask_weights(
+    mask: &Mask,
+    raster: &Raster,
+    geometry: Geometry,
+) -> Result<Vec<f32>> {
+    let transform = geometry.pixels_to_source()?;
+    mask.weights(
+        raster,
+        Rect::image(geometry.source_size.0, geometry.source_size.1),
+        |point| {
+            let point = transform.map(point)?;
+            geometry.lens.map_or(Ok(point), |lens| lens.distort(point))
+        },
+    )
 }
 
 fn mask_pixel(pixel: &mut Pixel, weight: f32, transparent: bool) {
@@ -430,23 +446,30 @@ impl Project {
             .map(|(raster, _)| raster)
     }
 
+    pub(crate) fn check_operation_dependencies(
+        &self,
+        photo: &Photo,
+        op: &Operation,
+        prefix: &[Stage],
+    ) -> Result<()> {
+        if let Adjustment::Localized { masks, .. } = &op.adjustment {
+            crate::selection::check_local(&self.db, photo, masks, prefix)?;
+        }
+        crate::retouch::check_dependencies(self, photo, op, prefix)?;
+        crate::external::patch::check_dependencies(self, photo, op, prefix)
+    }
+
     pub(crate) fn checked_stages(&self, photo: &Photo, revision: &Revision) -> Result<Vec<Stage>> {
         let stages = stages(photo, &revision.graph)?;
         for (index, op) in revision.graph.operations.iter().enumerate() {
-            if let Adjustment::Localized { masks, .. } = &op.adjustment
-                && stages[index].key != stages[index + 1].key
-            {
-                crate::selection::check_local(&self.db, photo, masks, &stages[..=index])?;
-            }
             if stages[index].key != stages[index + 1].key {
-                crate::retouch::check_dependencies(self, photo, op, &stages[..=index])?;
-                crate::external::patch::check_dependencies(self, photo, op, &stages[..=index])?;
+                self.check_operation_dependencies(photo, op, &stages[..=index])?;
             }
         }
         Ok(stages)
     }
 
-    fn render_revision(
+    pub(crate) fn render_revision(
         &self,
         photo: &Photo,
         revision: &Revision,
@@ -565,21 +588,7 @@ impl Project {
                 } => {
                     let weights = mask
                         .as_ref()
-                        .map(|mask| {
-                            let g = previous.geometry;
-                            let transform = g.pixels_to_source()?;
-                            mask.weights(
-                                &raster,
-                                Rect::image(photo.source.width, photo.source.height),
-                                |point| {
-                                    let point = transform.map(point)?;
-                                    match g.lens {
-                                        Some(lens) => lens.distort(point),
-                                        None => Ok(point),
-                                    }
-                                },
-                            )
-                        })
+                        .map(|mask| photographic_mask_weights(mask, &raster, previous.geometry))
                         .transpose()?;
                     if matches!(parameters, Photographic::Detail { .. }) {
                         crate::resource::check_pixels(

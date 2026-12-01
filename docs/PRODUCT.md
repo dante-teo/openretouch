@@ -46,6 +46,7 @@ Run `openretouch --help`, then `openretouch <command> --help` or `openretouch <c
 | `profile` | Inspect a built-in output profile or custom ICC file |
 | `history list`, `history show`, `history undo`, `history redo` | Read immutable snapshots or move the current revision pointer |
 | `inspect image/roi/compare/operation/clipping/contact` | Review previews, native regions, revision and operation comparisons, clipping and contact sheets |
+| `review batch`, `review inspect` | Rank suspicious local edits and inspect aligned evidence for a pinned finding |
 | `coords map` | Convert a subpixel point using a render job’s saved mapping |
 | `render`, `export` | Render a full editing revision, with optional delivery settings on export |
 | `export-presets validate/import/list/show/save`, `watermarks import` | Manage reusable export settings and SVG watermark assets |
@@ -411,6 +412,40 @@ Replace `PHOTO` with the imported photo’s ID. This short example undoes its ex
 Crop edges use floating-point source-oriented coordinates after EXIF orientation correction. When you map the corners of a preview back to the source, the new crop can share an edge with the existing crop even if the coordinates round slightly. Native ROI coordinates are integer offsets in the full-size *revision* render. For projective panels use the saved homography through `coords map`. `inspect operation PHOTO OP` renders the selected revision with the operation bypassed on the left. `inspect clipping PHOTO` marks shadow clipping in blue and highlight/channel clipping in red. `inspect contact PHOTO_A,PHOTO_B --sort capture-time` produces a labeled thumbnail sheet. Without `--sort`, panels follow the supplied ID order. Use `--sort imported` for import order and add `--descending` to show the most recently imported photos first. Image, ROI, comparison and contact-sheet results include each panel’s revision UUID, artwork bounds and source bounds. `coords map JOB --x 0.5 --y 0.5` maps the first pixel center of a single image back to the source. Use `--panel` for additional panels and `--direction to-artifact` for inverse mapping. See [Architecture](ARCHITECTURE.md#coordinates).
 
 [Run or compare the photographic quality benchmark](ARCHITECTURE.md#r7-photographic-quality-benchmark) to inspect real-photo operations and evidence at source resolution.
+
+## Review a batch of edited photographs
+
+Use `review batch` to focus inspection on mask spill, missing coverage, patch seams and suspected patch shifts. Run it before deciding which edits need a correction.
+
+```sh
+openretouch --project session.orp review batch --json
+openretouch --project session.orp review batch --photo PHOTO_A,PHOTO_B --limit 20 \
+  --artifacts-dir review-evidence --artifact-limit 6 --contact-sheet --json
+openretouch --project session.orp review inspect PHOTO FINDING --revision REV \
+  --operation OP --context 48 --artifacts-dir review-evidence --json
+```
+
+Batch defaults to the entire project at each photo's current revision. Use `--photo` to narrow the batch and `--revision original` or `--revision REV` to pin it. Use repeatable `--target PHOTO=REV` for different saved revisions, including two revisions of the same photo. Use `--operation UUID[,UUID]` for specific edits or `--group UUID[,UUID]` for a retouch group or preset. When used together both filters apply. Use `--issue` with the JSON issue names, `--min-priority medium` or `high`, and `--limit` to reduce the returned list. The counts and per-operation check status remain available even when the finding limit is zero.
+
+The result records the photo and exact revision, operation UUID and input stage, relevant mask UUIDs, a stable finding ID, source-oriented bounds, priority and measured evidence. `confirmed` describes an observed correctness violation such as a change under hard protection. `suspected` and `uncertain` ask for visual judgment. Check `photos[].operations[].checks` for `unevaluated` and `unsupported` checks, and check photo, operation and artifact errors. An empty list gives no guarantee about visual quality. The detector samples native pixels with the stated stride and can miss small, subtle or low-texture defects.
+
+A masked tone, skin or frequency operation can inherit coverage intent from a ready subject or scene selection through its refinement chain. For a manual shoulder or neck correction, pass `--intent intent.json` with reference mask IDs from the applicable photo and input stage. Choose the intended area and any independent keep-out regions such as a wall or clothing. An explicit `excluded` reference takes precedence where it overlaps `expected`. Leave other deliberate differences outside `expected` or use the operation's exclusions and protections. Coverage without usable intent is reported as unevaluated. Inspect stale or provisional references before reusing them.
+
+```json
+[
+  {
+    "operation": "95dc06a6-4555-485b-a5d5-29297985af29",
+    "expected": "a5a9751b-e6bb-4968-a920-5267228383ca",
+    "excluded": ["62f61c68-6bf3-447d-b88f-c04c9306adc8"]
+  }
+]
+```
+
+Evidence PNGs show the original, operation input, effective weight with hard protection marked in red, immediate operation output, amplified difference and final revision. Each panel covers the same area. Batch evidence fits panels within 360 pixels by default. Use `--native` for batch evidence or `review inspect` for a native crop of one finding. `--context` adds surrounding native pixels. Use the panel mappings to relate an annotated pixel to the orientation-corrected source. A final crop with integer translation preserves exact pixels. Rotated or perspective-corrected views can be resampled onto the operation grid. A nonlinear retouch warp can make original or final correspondence unavailable. A missing dependency in a later edit, such as a patch asset, can make the final panel unavailable while the operation panels are still usable. See the artifact's `limitations` before comparing panels.
+
+Review reads the saved edits and can write disposable measurements and requested PNG evidence. Open an older project with the current `project open` first if its schema requires an upgrade. It leaves revision pointers, job records and catalog acceptance unchanged. Use the same intent file when inspecting a finding from an explicit-intent batch. After an edit, re-run review at the new revision with `--photo PHOTO --operation OP --roi X,Y,W,H` to focus the result on that source region. The ROI returns findings with a verified source region that intersects the crop. Omit it to see findings that lack a reliable source mapping, such as those after Liquify. The detector can recheck a broader operation when dependency changes affect the whole input. Review verifies the saved dependencies before reusing measurements. If a photo or operation reports a missing or corrupt mask, restore its original asset from a verified project backup or resolve a replacement and update the operation or intent. A prior finding can still be inspected from the saved revision that produced it. Use the existing mask, operation and external patch commands to make corrections.
+
+`schema review-intent`, `schema review-report` and `schema review-finding` describe the JSON. The controlled cases and timings are in the [R9 validation](ARCHITECTURE.md#r9-batch-visual-review).
 
 ## Agent protocol
 

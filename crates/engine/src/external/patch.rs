@@ -605,12 +605,24 @@ fn gradient_match(
     Ok(())
 }
 
+type Restoration<'a> = (&'a Raster, &'a [f32], f32);
+
+fn composite_weights(
+    coverage: f32,
+    alpha: f32,
+    restore: Option<Restoration<'_>>,
+    index: usize,
+) -> (f32, f32) {
+    let restored = restore.map_or(0.0, |(_, mask, strength)| coverage * mask[index] * strength);
+    ((coverage - restored) * alpha, restored)
+}
+
 fn compose(
     source: &Raster,
     generated: &Raster,
     weights: &[f32],
     blend: &PatchBlend,
-    restore: Option<(&Raster, &[f32], f32)>,
+    restore: Option<Restoration<'_>>,
     strength: f32,
 ) -> Raster {
     let (bias, scale) = matching(source, generated, weights, blend);
@@ -625,14 +637,11 @@ fn compose(
                 return base;
             }
             let alpha = generated_pixel[3].clamp(0.0, 1.0);
-            let (pinned, restore_weight) = restore
-                .map_or(([0.0; 4], 0.0), |(pinned, mask, strength)| {
-                    (pinned.pixels[i], coverage * mask[i] * strength)
-                });
+            let (external_weight, restore_weight) = composite_weights(coverage, alpha, restore, i);
+            let pinned = restore.map_or([0.0; 4], |(raster, _, _)| raster.pixels[i]);
             if restore_weight == 1.0 {
                 return pinned;
             }
-            let external_weight = (coverage - restore_weight) * alpha;
             if external_weight == 0.0 && restore_weight == 0.0 {
                 return base;
             }
@@ -714,6 +723,7 @@ fn render_patch(
     prepared: &ExternalPreparation,
     patch: &ExternalPatch,
     strength: f32,
+    effective_weights: bool,
 ) -> Result<(Raster, PixelRegion, Vec<f32>)> {
     let candidate = store::candidate(prepared, patch.candidate)?;
     let area = check_placement(prepared, candidate.placement, patch, stage)?;
@@ -774,15 +784,48 @@ fn render_patch(
     let restore = restoration
         .as_ref()
         .map(|(raster, mask, strength)| (raster, mask.as_slice(), *strength));
+    let strength = strength * patch.blend.opacity;
     let composite = compose(
         &source,
         &external,
         &weights,
         &patch.blend,
         restore,
-        strength * patch.blend.opacity,
+        strength,
     );
+    if effective_weights {
+        // Review measures how much of the current input the composite replaces.
+        for (i, (weight, pixel)) in weights.iter_mut().zip(&external.pixels).enumerate() {
+            let (external_weight, restored) =
+                composite_weights(*weight * strength, pixel[3].clamp(0.0, 1.0), restore, i);
+            *weight = restored + external_weight;
+        }
+    }
     Ok((composite, area, weights))
+}
+
+pub(crate) fn review_patch(
+    project: &Project,
+    input: &Raster,
+    stage: &Stage,
+    op: &Operation,
+    parameters: &ExternalPatch,
+) -> Result<crate::review::ReviewPatch> {
+    let job = store::preparation_in(&project.db, parameters.preparation)?;
+    let (output, area, weights) = render_patch(
+        project,
+        input,
+        stage,
+        &job,
+        parameters,
+        op.strength as f32,
+        true,
+    )?;
+    Ok(crate::review::ReviewPatch {
+        area,
+        output,
+        weights,
+    })
 }
 
 pub(crate) fn apply(
@@ -795,8 +838,15 @@ pub(crate) fn apply(
         unreachable!()
     };
     let job = store::preparation_in(&project.db, parameters.preparation)?;
-    let (generated, area, _) =
-        render_patch(project, raster, stage, &job, parameters, op.strength as f32)?;
+    let (generated, area, _) = render_patch(
+        project,
+        raster,
+        stage,
+        &job,
+        parameters,
+        op.strength as f32,
+        false,
+    )?;
     pipeline::blit(raster, &generated, area.x, area.y);
     Ok(())
 }
@@ -1057,7 +1107,7 @@ impl Project {
                     ..patch.clone()
                 };
                 let (image, area, effective) =
-                    render_patch(self, &full, stage, prepared, &patch, strength)?;
+                    render_patch(self, &full, stage, prepared, &patch, strength, false)?;
                 let hard = hard_weights(self, &full, stage, patch.masks.as_ref(), area)?;
                 let before = pipeline::region(&full, area);
                 let mut report = measurements(&before, &image, &effective, &hard);
@@ -1220,6 +1270,18 @@ mod tests {
             0.5,
         );
         assert_eq!(composed.pixels, [[0.0; 4], [0.125, 0.0625, 0.0, 0.25]]);
+
+        let restoration = Some((&source, [0.0, 1.0].as_slice(), 0.5));
+        let composed = compose(
+            &source,
+            &external,
+            &[0.0, 1.0],
+            &PatchBlend::default(),
+            restoration,
+            0.5,
+        );
+        assert_eq!(composite_weights(0.5, 0.5, restoration, 1), (0.125, 0.25));
+        assert_eq!(composed.pixels, [[0.0; 4], [0.0625, 0.03125, 0.0, 0.125]]);
     }
 
     #[test]

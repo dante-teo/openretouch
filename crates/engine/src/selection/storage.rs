@@ -25,6 +25,10 @@ use crate::{
 
 fn count(width: u32, height: u32) -> Result<usize> {
     resource::check_pixels(width, height, 8)?;
+    mask_count(width, height)
+}
+
+fn mask_count(width: u32, height: u32) -> Result<usize> {
     let count = u64::from(width) * u64::from(height);
     if count == 0 || count > u64::from(u32::MAX) || count > usize::MAX as u64 / 4 {
         return Err(argument("unsupported mask dimensions"));
@@ -34,13 +38,19 @@ fn count(width: u32, height: u32) -> Result<usize> {
 
 const MAGIC: &[u8; 8] = b"ORMASK01";
 
-fn hash_mask(bytes: &[u8], width: u32, height: u32) -> String {
+fn mask_hasher(width: u32, height: u32) -> blake3::Hasher {
     let mut hash = blake3::Hasher::new();
     hash.update(MAGIC);
     hash.update(&width.to_le_bytes());
     hash.update(&height.to_le_bytes());
-    hash.update(bytes);
-    hash.finalize().to_string()
+    hash
+}
+
+fn hash_mask(bytes: &[u8], width: u32, height: u32) -> String {
+    mask_hasher(width, height)
+        .update(bytes)
+        .finalize()
+        .to_string()
 }
 
 pub(super) fn save(project: &Project, values: &[f32], width: u32, height: u32) -> Result<String> {
@@ -81,7 +91,14 @@ pub(super) fn save(project: &Project, values: &[f32], width: u32, height: u32) -
     Ok(digest)
 }
 
-fn load_bytes(project: &Project, digest: &str, width: u32, height: u32) -> Result<Vec<f32>> {
+fn read_mask(
+    project: &Project,
+    digest: &str,
+    width: u32,
+    height: u32,
+    buffer: &mut [u8],
+    valid_chunk: impl Fn(&[u8]) -> bool,
+) -> Result<()> {
     let invalid = || {
         Error::new(
             ErrorCode::InvalidProject,
@@ -104,20 +121,45 @@ fn load_bytes(project: &Project, digest: &str, width: u32, height: u32) -> Resul
         return Err(invalid());
     }
     let mut decoded = ZlibDecoder::new(file);
-    let mut values = vec![0.0; count(width, height)?];
-    let bytes = bytemuck::cast_slice_mut(&mut values);
-    decoded.read_exact(bytes).map_err(|_| invalid())?;
+    let mut remaining = mask_count(width, height)? * size_of::<f32>();
+    let mut hash = mask_hasher(width, height);
+    while remaining != 0 {
+        let size = remaining.min(buffer.len());
+        let chunk = &mut buffer[..size];
+        decoded.read_exact(chunk).map_err(|_| invalid())?;
+        if !valid_chunk(chunk) {
+            return Err(invalid());
+        }
+        hash.update(chunk);
+        remaining -= size;
+    }
     if decoded.read(&mut [0]).map_err(|_| invalid())? != 0
-        || hash_mask(bytes, width, height) != digest
+        || hash.finalize().to_hex().as_str() != digest
     {
         return Err(invalid());
     }
+    Ok(())
+}
+
+fn load_bytes(project: &Project, digest: &str, width: u32, height: u32) -> Result<Vec<f32>> {
+    let mut values = vec![0.0; count(width, height)?];
+    read_mask(
+        project,
+        digest,
+        width,
+        height,
+        bytemuck::cast_slice_mut(&mut values),
+        |_| true,
+    )?;
     #[cfg(target_endian = "big")]
     for value in &mut values {
         *value = f32::from_le_bytes(value.to_ne_bytes());
     }
     if values.par_iter().any(|v| !(0.0..=1.0).contains(v)) {
-        return Err(invalid());
+        return Err(Error::new(
+            ErrorCode::InvalidProject,
+            format!("missing, corrupt or invalid mask asset {digest}"),
+        ));
     }
     Ok(values)
 }
@@ -134,7 +176,7 @@ pub(crate) fn mask_in(db: &Connection, id: Uuid) -> Result<ResolvedMask> {
     Ok(serde_json::from_str(&record)?)
 }
 
-fn recipe_in(db: &Connection, recipe: SelectionVersion) -> Result<SelectionRecipe> {
+pub(crate) fn recipe_in(db: &Connection, recipe: SelectionVersion) -> Result<SelectionRecipe> {
     let record: String = db
         .query_row(
             "SELECT record FROM selection_recipes WHERE id = ?1 AND version = ?2",
@@ -170,6 +212,25 @@ pub(crate) fn check_photo(mask: &ResolvedMask, photo: &Photo) -> Result<()> {
 
 pub(crate) fn load(project: &Project, mask: &ResolvedMask) -> Result<Vec<f32>> {
     load_bytes(project, &mask.asset_blake3, mask.width, mask.height)
+}
+
+pub(crate) fn verify_asset(project: &Project, mask: &ResolvedMask) -> Result<()> {
+    // A warm review needs the asset's integrity without retaining another full-size mask.
+    let mut buffer = [0; 64 * 1024];
+    read_mask(
+        project,
+        &mask.asset_blake3,
+        mask.width,
+        mask.height,
+        &mut buffer,
+        |chunk| {
+            chunk
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|sample| (0.0..=1.0).contains(&f32::from_le_bytes(*sample)))
+        },
+    )
 }
 
 fn changed(mask: &ResolvedMask, prefix: &[Stage]) -> Vec<MaskStage> {

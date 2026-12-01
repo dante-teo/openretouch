@@ -527,6 +527,15 @@ impl Project {
     }
 
     pub fn open(path: &Path) -> Result<Self> {
+        Self::open_with_access(path, false)
+    }
+
+    /// Open without migrating the database or permitting editing transactions.
+    pub fn open_for_review(path: &Path) -> Result<Self> {
+        Self::open_with_access(path, true)
+    }
+
+    fn open_with_access(path: &Path, read_only: bool) -> Result<Self> {
         check_suffix(path)?;
         let root = path.canonicalize().map_err(|e| {
             if e.kind() == io::ErrorKind::NotFound {
@@ -545,8 +554,32 @@ impl Project {
                 "project database or originals directory is missing",
             ));
         }
-        let mut db = connect(&database, false)?;
-        migrate(&mut db, None)?;
+        let db = if read_only {
+            let db = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            db.busy_timeout(Duration::from_secs(20))?;
+            let application: u32 =
+                db.pragma_query_value(None, "application_id", |row| row.get(0))?;
+            let version: u32 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
+            if application != APPLICATION_ID || version == 0 {
+                return Err(Error::new(
+                    ErrorCode::InvalidProject,
+                    "database is missing its OpenRetouch signature",
+                ));
+            }
+            if version != SCHEMA_VERSION {
+                return Err(Error::new(
+                    ErrorCode::Unsupported,
+                    format!(
+                        "read-only review requires project schema {SCHEMA_VERSION}; found {version}"
+                    ),
+                ));
+            }
+            db
+        } else {
+            let mut db = connect(&database, false)?;
+            migrate(&mut db, None)?;
+            db
+        };
         Ok(Self { root, db })
     }
 

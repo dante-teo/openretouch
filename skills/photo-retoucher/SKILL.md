@@ -1,6 +1,6 @@
 ---
 name: photo-retoucher
-description: Develop RAW, resolve and protect local selections, retouch portraits, integrate external patches, and edit, compare, synchronize and export photographs with the OpenRetouch CLI and persistent .orp projects.
+description: Develop RAW, resolve and protect local selections, retouch portraits, integrate external patches, review suspicious regions across a batch, and edit, compare, synchronize and export photographs with the OpenRetouch CLI and persistent .orp projects.
 ---
 
 # Photo Retoucher
@@ -41,6 +41,13 @@ Use `openretouch --json` for every machine call. If the executable is unavailabl
 2. Choose and run an external tool independently. Give it the files listed in the preparation's manifest. Record any change to result size, orientation or placement. Use `schema import-external` and `external import` to save each alternative without changing the photo.
 3. Review `external compare` at native size and in context. Check boundaries and texture visually. Use the difference view and confirm zero hard-protection and outside-mask changes. Keep rejected alternatives available if another iteration is needed.
 4. Use `schema patch-application` and `external apply` with the current expected revision. Adjust operation strength, opacity, feathering or alignment locally. Use a separate restoration mask to restore fine detail from the pinned stage. Confirm dependency state and inspect evidence before exporting the approved revision.
+
+## Review edited photos as a batch
+
+1. Run `review batch --photo PHOTO_A,PHOTO_B --limit 20 --artifacts-dir NEW_DIRECTORY --artifact-limit 6 --contact-sheet`. Omit the photo filter for the whole project. Use `--target PHOTO=REV` for exact saved revisions. Read photo and operation errors, check status, priority and assessment before deciding what to inspect. A quiet report does not establish that a photo is ready.
+2. Use a ready semantic mask or `schema review-intent` with an independently checked expected region and optional excluded reference masks. Declare only areas intended to receive comparable treatment, such as both parts of a neck correction when the edit calls for it. Keep separately treated skin, clothing and light sources out of that reference.
+3. Open the ranked sheet and individual PNGs. Use `review inspect PHOTO FINDING --revision REV --operation OP --context 48` for exact-size evidence, with the original `--intent FILE` if supplied. Check source coordinates and any alignment limitations. The difference panel compares the immediate operation input and output. Use the final panel to see how the edit reads with later adjustments. Inspect a wider region with the existing render commands if the crop leaves out context.
+4. Choose corrections from the photo, operation and mask evidence. Use `masks effective`, `masks boundary`, `op update`, `retouch inspect` or `external inspect/evidence` as applicable. Guard each edit with the current revision and recheck it with `review batch --photo PHOTO --operation OP --roi X,Y,W,H`. Omit `--roi` when rechecking a finding without a mapped source region. Recheck any dependent operations that follow it. Keep the same intent unless the intended treatment itself changed.
 
 ## Process and deliver a collection
 
