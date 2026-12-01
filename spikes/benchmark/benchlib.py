@@ -96,9 +96,9 @@ class CLI:
     def run(self, phase, *args, expect_error=None, env=None):
         command = [str(self.executable), "--json", "--project", str(self.project), *map(str, args)]
         if platform.system() == "Darwin":
-            wrapper, rss_pattern, scale = ["/usr/bin/time", "-l"], r"^\s*(\d+)\s+maximum resident set size", 1
+            wrapper, rss_pattern, scale = ["time", "-l"], r"^\s*(\d+)\s+maximum resident set size", 1
         else:
-            wrapper, rss_pattern, scale = ["/usr/bin/time", "-f", "peak_rss_kib %M"], r"^peak_rss_kib (\d+)", 1024
+            wrapper, rss_pattern, scale = ["time", "-f", "peak_rss_kib %M"], r"^peak_rss_kib (\d+)", 1024
         start = perf_counter()
         proc = subprocess.run([*wrapper, *command], text=True, capture_output=True,
                               env=self.env | (env or {}), timeout=600)

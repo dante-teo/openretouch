@@ -822,6 +822,7 @@ pub(crate) fn review_patch(
         true,
     )?;
     Ok(crate::review::ReviewPatch {
+        repair_issues: vec![],
         area,
         output,
         weights,

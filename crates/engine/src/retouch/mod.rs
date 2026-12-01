@@ -6,6 +6,7 @@ mod evidence;
 pub(crate) mod harmonize;
 mod inpaint;
 mod repair;
+mod repair_v2;
 mod reshape;
 mod texture;
 mod tone;
@@ -33,6 +34,7 @@ pub use harmonize::{
     SkinDistribution, SkinReferenceReport, SkinToneDistribution,
 };
 pub use repair::{Donor, DonorSource, RepairStroke};
+pub use repair_v2::{DonorMatch, DonorRejection, RepairIssue, RepairIssueKind, RepairQuality};
 pub use reshape::{
     AnatomyGeometry, AnatomyMeasurement, ArmGeometry, ArmMeasurement, BodySide, UpperArmReshape,
 };
@@ -46,10 +48,14 @@ pub enum Retouch {
     Clone {
         source: DonorSource,
         strokes: Vec<RepairStroke>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        donor_masks: Option<LocalMask>,
     },
     Heal {
         source: DonorSource,
         strokes: Vec<RepairStroke>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        donor_masks: Option<LocalMask>,
     },
     Inpaint {
         strokes: Vec<Stroke>,
@@ -114,6 +120,14 @@ impl Retouch {
     }
 
     pub(crate) fn validate(&self, masks: Option<&LocalMask>) -> Result<()> {
+        if let Some(donor_masks) = self.donor_masks() {
+            donor_masks.validate()?;
+            if matches!(self.donor_source(), Some(DonorSource::Reference { .. })) {
+                return Err(invalid(
+                    "saved reference images do not have a selection grid",
+                ));
+            }
+        }
         match self {
             Self::Clone { strokes, .. } | Self::Heal { strokes, .. } => {
                 validate_strokes(strokes.iter().map(|stroke| &stroke.stroke))?;
@@ -213,6 +227,22 @@ impl Retouch {
             self,
             Self::Clone { .. } | Self::Heal { .. } | Self::Inpaint { .. } | Self::Liquify { .. }
         )
+    }
+
+    pub(crate) fn is_repair(&self) -> bool {
+        matches!(
+            self,
+            Self::Clone { .. } | Self::Heal { .. } | Self::Inpaint { .. }
+        )
+    }
+
+    pub(crate) fn donor_masks(&self) -> Option<&LocalMask> {
+        match self {
+            Self::Clone { donor_masks, .. } | Self::Heal { donor_masks, .. } => {
+                donor_masks.as_ref()
+            }
+            _ => None,
+        }
     }
 
     pub(crate) fn donor_source(&self) -> Option<&DonorSource> {
@@ -536,6 +566,12 @@ pub struct DonorCandidate {
     pub point: Point,
     /// Lower is a better match. This score is a heuristic rather than a probability.
     pub score: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measurements: Option<DonorMatch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejection: Option<DonorRejection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema, Serialize)]
@@ -567,6 +603,10 @@ pub struct RetouchReport {
     pub mean_absolute_luminance_delta: f64,
     pub mean_oklab_chroma_delta: f64,
     pub donors: Vec<DonorCandidate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repair_quality: Option<RepairQuality>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repair_issues: Vec<RepairIssue>,
     pub warp: Option<WarpDiagnostics>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harmonization: Option<HarmonizationReport>,
@@ -579,6 +619,8 @@ struct Patch {
     pixels: Vec<Pixel>,
     ink: Vec<f32>,
     field: Option<Vec<[f32; 2]>>,
+    repair_issues: Vec<RepairIssue>,
+    reused_donor_strokes: usize,
     harmonization: Option<HarmonizationReport>,
     recovery_input_stage_key: Option<String>,
 }
@@ -597,6 +639,8 @@ impl Patch {
             pixels,
             ink: vec![0.0; area.len()],
             field: None,
+            repair_issues: vec![],
+            reused_donor_strokes: 0,
             harmonization: None,
             recovery_input_stage_key: None,
         }
@@ -737,6 +781,27 @@ pub(crate) fn check_dependencies(
     if let Some(masks) = masks {
         check_masks(&project.db, photo, masks, stages)?;
     }
+    if let Some(masks) = parameters.donor_masks() {
+        match parameters.donor_source() {
+            Some(DonorSource::Input) => check_masks(&project.db, photo, masks, stages)?,
+            Some(DonorSource::Original) => {
+                let revision =
+                    crate::project::revision_in(&project.db, photo.id, photo.initial_revision)?;
+                let original_stages = crate::model::stages(photo, &revision.graph)?;
+                check_masks(&project.db, photo, masks, &original_stages[..1])?;
+            }
+            Some(DonorSource::Revision {
+                photo_id,
+                revision_id,
+            }) => {
+                let donor_photo = project.photo(&photo_id.to_string())?;
+                let revision = crate::project::revision_in(&project.db, *photo_id, *revision_id)?;
+                let donor_stages = crate::model::stages(&donor_photo, &revision.graph)?;
+                check_masks(&project.db, &donor_photo, masks, &donor_stages)?;
+            }
+            _ => return Err(invalid("donor masks require a photo source")),
+        }
+    }
     if let Retouch::Skin { correction } = parameters {
         match correction.reference() {
             Some(tone::SkinReference::Region { mask }) => {
@@ -786,6 +851,17 @@ pub(crate) fn validate_refs(
 ) -> Result<()> {
     if let Some(source) = parameters.texture().and_then(|s| s.recovery_source) {
         texture::validate_source(db, photo, source)?;
+    }
+    if let Some(masks) = parameters.donor_masks() {
+        let donor_photo = match parameters.donor_source() {
+            Some(DonorSource::Revision { photo_id, .. }) => {
+                crate::project::photo_in(db, &photo_id.to_string())?
+            }
+            _ => photo.clone(),
+        };
+        for id in masks.ids() {
+            crate::selection::check_photo(&crate::selection::mask_in(db, id)?, &donor_photo)?;
+        }
     }
     if let Retouch::Liquify {
         anatomy: Some(anatomy),
@@ -955,12 +1031,7 @@ fn earlier_repairs(
         .take(anchor.stage)
         .filter(|op| op.enabled && op.strength > 0.0)
         .filter_map(|op| match &op.adjustment {
-            crate::Adjustment::Retouch { parameters, .. }
-                if matches!(
-                    parameters,
-                    Retouch::Clone { .. } | Retouch::Heal { .. } | Retouch::Inpaint { .. }
-                ) =>
-            {
+            crate::Adjustment::Retouch { parameters, .. } if parameters.is_repair() => {
                 Some(parameters.strokes())
             }
             _ => None,
@@ -980,7 +1051,10 @@ fn make_patch(
     effective_strength: f64,
 ) -> Result<(Option<Patch>, Vec<DonorCandidate>, Option<WarpDiagnostics>)> {
     let crate::Adjustment::Retouch {
-        parameters, masks, ..
+        version,
+        parameters,
+        masks,
+        ..
     } = &op.adjustment
     else {
         return Err(invalid(
@@ -1035,8 +1109,9 @@ fn make_patch(
     } else {
         0
     };
+    let scratch_per_pixel = if *version == 2 { 100 } else { 48 };
     crate::resource::check_bytes(
-        readonly + mask_memory + 48 * area.len() as u64 + 8 * extended.len() as u64,
+        readonly + mask_memory + scratch_per_pixel * area.len() as u64 + 8 * extended.len() as u64,
     )?;
     let coverage = weights(project, masks.as_ref(), extended, size)?;
     let mut patch = Patch::new(input, area);
@@ -1067,19 +1142,47 @@ fn make_patch(
             } else {
                 vec![]
             };
-            donors = repair::apply(
-                input,
-                source,
-                &mut patch,
-                &coverage,
-                strokes,
-                earlier,
-                strength,
-                matches!(parameters, Retouch::Heal { .. }),
-            )?
+            let heal = matches!(parameters, Retouch::Heal { .. });
+            if *version == 2 {
+                let donor_masks = parameters.donor_masks();
+                let donor_size = (source.width, source.height);
+                let donor_area =
+                    donor_masks.and_then(|_| repair_v2::donor_area(strokes, donor_size, extended));
+                let donor_weights = donor_area
+                    .zip(donor_masks)
+                    .map(|(area, masks)| {
+                        crate::resource::check_bytes(
+                            readonly
+                                + 4 * u64::from(donor_size.0) * u64::from(donor_size.1)
+                                + 4 * extended.len() as u64
+                                + 12 * area.len() as u64,
+                        )?;
+                        weights(project, Some(masks), area, donor_size)
+                    })
+                    .transpose()?;
+                donors = repair_v2::apply(
+                    input,
+                    source,
+                    &mut patch,
+                    &coverage,
+                    donor_weights.as_ref(),
+                    strokes,
+                    earlier,
+                    strength,
+                    heal,
+                );
+            } else {
+                donors = repair::apply(
+                    input, source, &mut patch, &coverage, strokes, earlier, strength, heal,
+                )?;
+            }
         }
         Retouch::Inpaint { strokes } => {
-            inpaint::apply(input, &mut patch, &coverage, strokes, strength)?
+            if *version == 2 {
+                repair_v2::reconstruct(input, &mut patch, &coverage, strokes, strength);
+            } else {
+                inpaint::apply(input, &mut patch, &coverage, strokes, strength)?;
+            }
         }
         Retouch::Dodge {
             ev,
@@ -1167,6 +1270,7 @@ pub(crate) fn review_patch(
                 pixels: p.pixels,
             },
             weights: p.ink,
+            repair_issues: p.repair_issues,
         }
     });
     Ok((patch, donors, warp))
@@ -1231,6 +1335,8 @@ impl Project {
             mean_absolute_luminance_delta: 0.0,
             mean_oklab_chroma_delta: 0.0,
             donors: vec![],
+            repair_quality: None,
+            repair_issues: vec![],
             warp: None,
             harmonization: harmonization
                 .map(|settings| HarmonizationReport::empty(settings, strength as f32)),
@@ -1245,6 +1351,10 @@ impl Project {
         report.donors = donors;
         report.warp = warp;
         if let Some(patch) = patch {
+            if *version == 2 && parameters.is_repair() {
+                report.repair_quality = Some(repair_v2::quality(&input, &patch));
+                report.repair_issues = patch.repair_issues.clone();
+            }
             report.harmonization = patch.harmonization;
             if let Some(texture) = &mut report.texture {
                 texture.recovery_input_stage_key = patch.recovery_input_stage_key;

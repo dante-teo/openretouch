@@ -33,6 +33,8 @@ pub(super) fn tonal_mask(op: &Operation) -> bool {
     )
 }
 
+pub(super) const UNRESOLVED_REPAIR: &str = "unreconstructed_repair_support";
+
 fn issues(op: &Operation) -> &'static [ReviewIssue] {
     match &op.adjustment {
         Adjustment::Localized { .. } | Adjustment::Photographic { mask: Some(_), .. } => &[
@@ -391,6 +393,7 @@ fn adjusted_frame(
         area: bounds(input),
         output,
         weights,
+        repair_issues: vec![],
     })
 }
 
@@ -760,7 +763,7 @@ pub(super) fn scan(review: &OperationReview<'_>, intent: Option<IntentMasks<'_>>
     let donors = frame
         .donors
         .iter()
-        .filter(|d| d.score.is_finite())
+        .filter(|d| d.score.is_finite() && d.selected != Some(false))
         .collect::<Vec<_>>();
     for repair in result
         .candidates
@@ -772,6 +775,23 @@ pub(super) fn scan(review: &OperationReview<'_>, intent: Option<IntentMasks<'_>>
                 .measurement
                 .details
                 .insert("best_automatic_donor_score".into(), f64::from(donor.score));
+        }
+    }
+    if let Some(patch) = &frame.patch {
+        for issue in &patch.repair_issues {
+            result.candidates.push(Candidate {
+                issue: HealingArtifact,
+                assessment: Uncertain,
+                region: issue.bounds,
+                measurement: ReviewMeasurement {
+                    samples: issue.skipped_pixels as u64,
+                    sample_stride: 1,
+                    mean_magnitude: 1.0,
+                    peak_magnitude: 1.0,
+                    magnitude_unit: UNRESOLVED_REPAIR.into(),
+                    details: BTreeMap::new(),
+                },
+            });
         }
     }
     if let Some(warp) = frame.warp {

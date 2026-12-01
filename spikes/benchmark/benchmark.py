@@ -304,7 +304,7 @@ def semantic_edit_probe(source, directory, result, rgb, ref_roi, refined_roi, *,
         source.set_original()
 
 
-def edit(source, case, directory, result):
+def edit(source, case, directory, result, repair_version):
     roi = case["roi"]
     metrics = result["metrics"]
     target = case.get("target")
@@ -368,7 +368,9 @@ def edit(source, case, directory, result):
                                 "expected_revision": source.before, "blend": case["blend"]})
         result["references"].update(preparation=prepared["manifest"], candidate=candidate["id"])
     else:
-        adjustment = {"type": "retouch", "version": 1, "parameters": settings}
+        version = repair_version if settings.get("tool") in {"heal", "clone", "inpaint"} else 1
+        adjustment = {"type": "retouch", "version": version, "parameters": settings}
+        result["references"]["operation_version"] = version
         if local:
             adjustment["masks"] = local
         revision = cmd.request("add-retouch", ("op", "add", source.photo, "--parameters"), adjustment,
@@ -393,9 +395,11 @@ def edit(source, case, directory, result):
     target_pixels = source.mask_pixels(target_id, roi, directory / "target.png") > 0 if target_id else None
     protect = sample_protections(source, protection_ids, roi, directory, metrics)
     donor = None
-    if report and report["donors"]:
-        donor = report["donors"][0]["point"]
-    elif case.get("probes", {}).get("manual_donor"):
+    if report:
+        selected = next((entry for entry in report["donors"] if entry.get("selected", True)), None)
+        if selected:
+            donor = selected["point"]
+    if donor is None and case.get("probes", {}).get("manual_donor"):
         donor = dict(zip(("x", "y"), case["probes"]["manual_donor"]))
     warp = report["warp"] if report else None
     anatomy = warp.get("anatomy") if warp else None
@@ -518,7 +522,7 @@ def run_case(source, name, case, root, result, args):
         elif kind in ("global", "raw", "render"):
             global_edit(source, case, directory, result)
         else:
-            edit(source, case, directory, result)
+            edit(source, case, directory, result, args.repair_version)
         for key, bounds in case.get("bounds", {}).items():
             if key not in result["metrics"]:
                 result["metrics"][key] = metric(None, bounds=bounds)
@@ -674,6 +678,8 @@ def main():
     run.add_argument("--vision-config", type=Path)
     run.add_argument("--mask-refinement", choices=("guided", "boundary"), default="guided",
                      help="Use the original R7 recipe or run the R8 refinement on the same traces")
+    run.add_argument("--repair-version", type=int, choices=(1, 2), default=1,
+                     help="Repair operation version to replay with the original R7 thresholds")
     run.add_argument("--semantic-edits", action="store_true",
                      help="Render and measure a native localized adjustment for each semantic mask")
     run.add_argument("--engine-commit", help="source commit of the binary passed to --cli")

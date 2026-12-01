@@ -60,6 +60,17 @@ pub struct BlemishCandidate {
     pub proposed_tool: String,
     pub status: BlemishStatus,
     pub group: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<BlemishEvidence>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema, Serialize)]
+pub struct BlemishEvidence {
+    pub lightness_delta: f32,
+    pub redness_delta: f32,
+    pub boundary_variation: f32,
+    pub compactness: f32,
+    pub possible_natural_feature: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
@@ -79,13 +90,30 @@ pub struct BlemishDecision {
     pub candidate: Uuid,
     pub status: BlemishStatus,
     pub group: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub point: Option<Point>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1, max = 32))]
+    pub radius: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, JsonSchema, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BlemishRepairMethod {
+    #[default]
+    Heal,
+    Clone,
+    Inpaint,
 }
 
 #[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct BlemishRepair {
     pub candidate: Uuid,
-    pub donor: Donor,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub donor: Option<Donor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<BlemishRepairMethod>,
 }
 
 fn id(value: &[u8]) -> Uuid {
@@ -181,7 +209,31 @@ fn select(
                             / 8.0;
                         let difference = current[0] - mean[0];
                         let red = (current[1] - mean[1]).max(0.0) * 1.7;
-                        let score = difference.abs().max(red) - 1.4 * edge;
+                        let contrast = difference.abs().max(red);
+                        let mut inner = [0.0; 8];
+                        let half = (r / 2).max(1);
+                        for (i, (vx, vy)) in RING.into_iter().enumerate() {
+                            // Round diagonal samples away from the center, including at radius 2.
+                            let offset = |v: i32| (v * half + v.signum() * 5) / 10;
+                            let p = sample(
+                                (x as i32 + offset(vx)) as u32,
+                                (y as i32 + offset(vy)) as u32,
+                            )?;
+                            inner[i] = if red > difference.abs() {
+                                (p[1] - mean[1]).max(0.0) * 1.7
+                            } else {
+                                (p[0] - mean[0]) * difference.signum()
+                            };
+                        }
+                        let support = inner.iter().filter(|&&v| v > 0.3 * contrast).count();
+                        let ridge = (0..4)
+                            .filter(|&i| inner[i].min(inner[i + 4]) > 0.55 * contrast)
+                            .count();
+                        if support <= 4 && (1..=2).contains(&ridge) {
+                            return None;
+                        }
+                        let compactness = support as f32 / 8.0;
+                        let score = contrast * (0.76 + 0.24 * compactness) - 1.55 * edge;
                         if score < settings.threshold {
                             return None;
                         }
@@ -192,7 +244,17 @@ fn select(
                         } else {
                             BlemishCategory::BrightSpot
                         };
-                        Some((score, x, y, radius, category))
+                        let evidence = BlemishEvidence {
+                            lightness_delta: difference,
+                            redness_delta: red / 1.7,
+                            boundary_variation: edge,
+                            compactness,
+                            possible_natural_feature: !matches!(
+                                category,
+                                BlemishCategory::LocalRedness
+                            ) || compactness < 0.5,
+                        };
+                        Some((score, x, y, radius, category, evidence))
                     })
                     .max_by(|a, b| a.0.total_cmp(&b.0))
             })
@@ -203,7 +265,7 @@ fn select(
             .then_with(|| (a.2, a.1).cmp(&(b.2, b.1)))
     });
     let mut candidates: Vec<BlemishCandidate> = Vec::new();
-    for (score, x, y, radius, category) in features {
+    for (score, x, y, radius, category, evidence) in features {
         let point = Point {
             x: f64::from(x) + 0.5,
             y: f64::from(y) + 0.5,
@@ -231,6 +293,7 @@ fn select(
             proposed_tool: "heal".into(),
             status: BlemishStatus::Unreviewed,
             group: None,
+            evidence: Some(evidence),
         });
         if candidates.len() == settings.limit {
             break;
@@ -287,7 +350,7 @@ impl Project {
                 .roi
                 .map_or(Some(mask), |roi| mask.intersection(roi.into()))
         });
-        let identity = id(&serde_json::to_vec(&(1, photo.id, revision.id, &settings))?);
+        let identity = id(&serde_json::to_vec(&(2, photo.id, revision.id, &settings))?);
         match load(&self.db, identity) {
             Ok(_) => return self.mutation(request, &key, |tx| load(tx, identity)),
             Err(error) if error.code == ErrorCode::NotFound => {}
@@ -312,7 +375,7 @@ impl Project {
         };
         let set = BlemishSet {
             id: identity,
-            version: 1,
+            version: 2,
             photo_id: photo.id,
             revision_id: revision.id,
             stage_key: stage.key.clone(),
@@ -339,6 +402,8 @@ impl Project {
         let key = signature("retouch.review", &(id, &decisions))?;
         self.mutation(request, &key, |tx| {
             let mut set = load(tx, id)?;
+            let photo = photo_in(tx, &set.photo_id.to_string())?;
+            let size = (photo.source.width, photo.source.height);
             let mut seen = std::collections::HashSet::new();
             for decision in decisions {
                 if !seen.insert(decision.candidate) {
@@ -357,6 +422,22 @@ impl Project {
                             format!("candidate {} was not found", decision.candidate),
                         )
                     })?;
+                if decision.point.is_some() || decision.radius.is_some() {
+                    let point = decision.point.unwrap_or(candidate.point);
+                    let radius = decision.radius.unwrap_or(candidate.radius);
+                    if !super::in_frame(point, size.0, size.1) || !(1..=32).contains(&radius) {
+                        return Err(super::invalid(
+                            "blemish position and radius must fit the photo grid",
+                        ));
+                    }
+                    candidate.point = point;
+                    candidate.radius = radius;
+                    candidate.bounds =
+                        Area::bounds(std::iter::once(point), f64::from(radius), size)
+                            .expect("an in-frame point has a valid footprint")
+                            .into();
+                    candidate.evidence = None;
+                }
                 candidate.status = decision.status;
                 candidate.group = decision.group;
             }
@@ -393,8 +474,12 @@ impl Project {
                     "select 1–128 accepted blemishes",
                 ));
             }
-            let mut strokes = Vec::with_capacity(items.len());
+            let mut groups = Vec::new();
+            let mut seen = std::collections::HashSet::new();
             for item in items {
+                if !seen.insert(item.candidate) {
+                    return Err(super::invalid("duplicate blemish repair"));
+                }
                 let candidate = set
                     .candidates
                     .iter()
@@ -411,9 +496,14 @@ impl Project {
                         item.candidate
                     )));
                 }
-                strokes.push(RepairStroke {
-                    donor: item.donor,
-                    stroke: Stroke {
+                let method = item.method.unwrap_or_default();
+                match (method, &item.donor) {
+                    (BlemishRepairMethod::Inpaint, None)
+                    | (BlemishRepairMethod::Clone, Some(Donor::Point { .. }))
+                    | (BlemishRepairMethod::Heal, Some(_)) => {}
+                    _ => return Err(super::invalid("choose a point donor for clone, a point or auto donor for heal, or omit the donor for inpaint")),
+                }
+                let stroke = Stroke {
                         id: candidate.id,
                         enabled: true,
                         strength: 1.0,
@@ -428,27 +518,42 @@ impl Project {
                             point: candidate.point,
                             pressure: 1.0,
                         }],
-                    },
-                });
+                };
+                if groups.last().is_none_or(|(previous, _)| *previous != method) {
+                    groups.push((method, vec![]));
+                }
+                groups.last_mut().unwrap().1.push((stroke, item.donor));
             }
-            let adjustment = Adjustment::Retouch {
-                version: 1,
-                parameters: Retouch::Heal {
-                    source: DonorSource::Input,
-                    strokes,
-                },
-                masks: Some(set.parameters.masks),
-                group: Some(set.id),
-            };
-            revision.graph.edit(
-                &photo,
-                revision.id,
-                Edit::Add {
-                    adjustment,
-                    strength: 1.0,
-                    index: None,
-                },
-            )?;
+            for (method, strokes) in groups {
+                let repair_strokes = |strokes: Vec<(Stroke, Option<Donor>)>| {
+                    strokes.into_iter().map(|(stroke, donor)| RepairStroke {
+                        stroke, donor: donor.expect("repair method validated the donor"),
+                    }).collect()
+                };
+                let parameters = match method {
+                    BlemishRepairMethod::Heal => Retouch::Heal {
+                        source: DonorSource::Input, strokes: repair_strokes(strokes), donor_masks: None,
+                    },
+                    BlemishRepairMethod::Clone => Retouch::Clone {
+                        source: DonorSource::Input, strokes: repair_strokes(strokes), donor_masks: None,
+                    },
+                    BlemishRepairMethod::Inpaint => Retouch::Inpaint {
+                        strokes: strokes.into_iter().map(|(stroke, _)| stroke).collect(),
+                    },
+                };
+                let adjustment = Adjustment::Retouch {
+                    version: if method == BlemishRepairMethod::Heal { set.version } else { 2 },
+                    parameters,
+                    masks: Some(set.parameters.masks.clone()),
+                    group: Some(set.id),
+                };
+                adjustment.validate_parameters(1.0)?;
+                revision.graph.edit(
+                    &photo,
+                    revision.id,
+                    Edit::Add { adjustment, strength: 1.0, index: None },
+                )?;
+            }
             commit_revision(tx, revision)
         })
     }

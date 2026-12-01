@@ -342,7 +342,8 @@ pub enum Adjustment {
     },
     Retouch {
         #[serde(default = "operation_version")]
-        #[schemars(range(min = 1, max = 1))]
+        #[schemars(range(min = 1, max = 2))]
+        /// Version 2 is available for clone, heal and inpaint.
         version: u32,
         parameters: crate::Retouch,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -397,7 +398,15 @@ impl Adjustment {
                 masks,
                 ..
             } => {
-                validate_operation_version(*version, "retouch")?;
+                if *version != 2 || !parameters.is_repair() {
+                    validate_operation_version(*version, "retouch")?;
+                }
+                if parameters.donor_masks().is_some() && *version != 2 {
+                    return Err(Error::new(
+                        ErrorCode::InvalidArgument,
+                        "donor masks require retouch version 2",
+                    ));
+                }
                 if let Some(masks) = masks {
                     masks.validate()?;
                 }

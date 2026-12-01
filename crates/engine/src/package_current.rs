@@ -65,6 +65,9 @@ impl Reachable {
                     if let Some(masks) = masks {
                         self.masks(&masks);
                     }
+                    if let Some(masks) = parameters.donor_masks() {
+                        self.masks(masks);
+                    }
                     if let Some(DonorSource::Revision { revision_id, .. }) =
                         parameters.donor_source()
                     {

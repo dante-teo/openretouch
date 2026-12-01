@@ -2516,8 +2516,13 @@ fn retouch_blemishes_require_selection_and_warp_rejects_unsafe_fields() {
         ok(&project, &["retouch", "candidates", set])["candidates"][0]["status"],
         "rejected"
     );
-    write(serde_json::json!([{"candidate":candidate,"status":"accepted"}]));
-    ok(&project, &["retouch", "review", set, as_path(&file)]);
+    write(serde_json::json!([{
+        "candidate":candidate,"status":"accepted","point":{"x":44.5,"y":50.5},"radius":4
+    }]));
+    let reviewed = ok(&project, &["retouch", "review", set, as_path(&file)]);
+    assert_eq!(reviewed["candidates"][0]["point"]["x"], 44.5);
+    assert_eq!(reviewed["candidates"][0]["radius"], 4);
+    assert_eq!(reviewed["candidates"][0]["id"], candidate);
     write(repair);
     let healed = ok(
         &project,
@@ -2535,7 +2540,21 @@ fn retouch_blemishes_require_selection_and_warp_rejects_unsafe_fields() {
     let heal = as_str(&healed["graph"]["operations"][0]["id"]);
     let report = ok(&project, &["retouch", "report", photo, heal]);
     assert!(report["changed_pixels"].as_u64().unwrap() > 0);
-    assert!(report["donors"].as_array().unwrap().len() >= 2);
+    let donors = report["donors"].as_array().unwrap();
+    assert!(donors.len() >= 2);
+    assert_eq!(report["version"], 2);
+    assert_eq!(donors.iter().filter(|d| d["selected"] == true).count(), 1);
+    assert!(
+        donors
+            .iter()
+            .any(|d| d["measurements"]["fine_texture_delta"].is_number())
+    );
+    assert!(
+        report["repair_quality"]["boundary_samples"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
     let mut warp = serde_json::json!({"type":"retouch","masks":{"target":mask_id},
         "parameters":{"tool":"liquify","max_displacement":5.0,"strokes":[
             {"mode":"push","vector":[2.0,0.0],"stroke":{"id":"00000000-0000-4000-8000-000000000001","path":[{"x":46.5,"y":44.5}],"brush":{"radius":15.0}}},
@@ -5239,4 +5258,59 @@ fn dodge_and_burn_proposals_require_an_alpha_preserving_format() {
         &["retouch", "inspect", photo, operation, "-o", as_path(&jpeg)],
     );
     assert!(jpeg.is_file());
+}
+
+#[test]
+fn review_locates_skipped_version_two_repairs() {
+    use serde_json::json;
+
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path();
+    let project = root.join("review.orp");
+    let source = root.join("source.png");
+    ImageBuffer::from_fn(80, 80, |x, y| {
+        Rgba([(x * 2) as u8, (y * 2) as u8, 100, 255])
+    })
+    .save(&source)
+    .unwrap();
+    ok(&project, &["project", "create"]);
+    let photos = ok(&project, &["import", as_path(&source)]);
+    let photo = as_str(&photos[0]["short_id"]);
+    let file = root.join("clone.json");
+    let good = "00000000-0000-4000-8000-000000000011";
+    let skipped = "00000000-0000-4000-8000-000000000012";
+    json_file(
+        &file,
+        json!({
+            "type":"retouch", "version":2,
+            "parameters":{"tool":"clone","source":{"type":"input"},"strokes":[
+                {"stroke":{"id":good,"brush":{"radius":3},"path":[{"x":31.5,"y":17.5}]},
+                 "donor":{"type":"point","point":{"x":47.5,"y":17.5}}},
+                {"stroke":{"id":skipped,"brush":{"radius":3},"path":[{"x":55.5,"y":42.5}]},
+                 "donor":{"type":"point","point":{"x":0.5,"y":42.5}}}
+            ]}
+        }),
+    );
+    let edited = ok(
+        &project,
+        &["op", "add", photo, "--parameters", as_path(&file)],
+    );
+    let op = as_str(&edited["graph"]["operations"][0]["id"]);
+    let report = ok(&project, &["retouch", "report", photo, op]);
+    assert!(report["changed_pixels"].as_u64().unwrap() > 0);
+    assert_eq!(report["repair_issues"][0]["stroke_id"], skipped);
+    assert_eq!(report["repair_issues"][0]["kind"], "donor_outside_source");
+    let review = ok(&project, &["review", "batch", "--min-priority", "low"]);
+    let finding = review["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|finding| finding["evidence"]["magnitude_unit"] == "unreconstructed_repair_support")
+        .unwrap();
+    assert_eq!(finding["operation_id"], op);
+    assert_eq!(
+        finding["source_region"],
+        report["repair_issues"][0]["bounds"]
+    );
+    assert!(as_str(&finding["reason"]).contains("skipped"));
 }

@@ -25,6 +25,8 @@ pub enum RetouchView {
     Displacement,
     Grid,
     Donors,
+    RepairBoundary,
+    RepairSeams,
     Landmarks,
     LowFrequency,
     HighFrequency,
@@ -60,7 +62,10 @@ impl Project {
             })?;
         let op = &revision.graph.operations[index];
         let Adjustment::Retouch {
-            parameters, masks, ..
+            version,
+            parameters,
+            masks,
+            ..
         } = &op.adjustment
         else {
             return Err(Error::new(
@@ -75,6 +80,13 @@ impl Project {
         let size = (input.width, input.height);
         let bounds = Rect::image(size.0, size.1);
         let mut donor_points = vec![];
+        if matches!(view, RetouchView::RepairBoundary | RetouchView::RepairSeams)
+            && !parameters.is_repair()
+        {
+            return Err(super::invalid(
+                "repair boundary views require a clone, heal or inpaint operation",
+            ));
+        }
         let mut geometry = None;
         let texture_view = texture::EvidenceView::from_retouch(view);
         let adaptive = match (parameters.texture(), texture_view) {
@@ -138,13 +150,17 @@ impl Project {
             if matches!(view, RetouchView::Donors) {
                 let strokes = match parameters {
                     Retouch::Clone {
-                        source: super::DonorSource::Input | super::DonorSource::Original,
-                        strokes,
+                        source, strokes, ..
                     }
                     | Retouch::Heal {
-                        source: super::DonorSource::Input | super::DonorSource::Original,
-                        strokes,
-                    } => strokes,
+                        source, strokes, ..
+                    } if matches!(
+                        source,
+                        super::DonorSource::Input | super::DonorSource::Original
+                    ) || matches!(source, super::DonorSource::Revision { photo_id, .. } if *photo_id == photo.id) =>
+                    {
+                        strokes
+                    }
                     _ => {
                         return Err(Error::new(
                             ErrorCode::Unsupported,
@@ -157,11 +173,15 @@ impl Project {
                         super::Donor::Point { point, .. } => Some(point),
                         super::Donor::Auto { .. } => candidates
                             .iter()
-                            .find(|c| c.stroke_id == entry.stroke.id)
+                            .find(|c| c.stroke_id == entry.stroke.id && c.selected != Some(false))
                             .map(|c| c.point),
                     };
                     if let Some(point) = point {
-                        donor_points.push((point, f64::from(entry.stroke.brush.radius)));
+                        let scale = match entry.donor {
+                            super::Donor::Point { scale, .. } if *version == 2 => scale,
+                            _ => 1.0,
+                        };
+                        donor_points.push((point, f64::from(entry.stroke.brush.radius * scale)));
                     }
                 }
             }
@@ -263,6 +283,17 @@ impl Project {
                         let intensity = (8.0 * amount).clamp(0.0, 1.0);
                         [intensity, intensity * intensity * 0.4, 0.0, 1.0]
                     }
+                    RetouchView::RepairBoundary | RetouchView::RepairSeams => {
+                        let magnitude =
+                            entry.map_or(0.0, |(p, i)| super::repair_v2::seam_at(&input, p, i));
+                        if view == RetouchView::RepairBoundary {
+                            grayscale((magnitude * 14.0).min(1.0))
+                        } else if magnitude > super::repair_v2::SEAM_THRESHOLD {
+                            super::mix(after, [1.0, 0.2, 0.01, 1.0], 0.85)
+                        } else {
+                            after
+                        }
+                    }
                     RetouchView::ChromaDifference => {
                         let [_, a, b] = crate::adjustment::oklab(rgb(before));
                         let [_, c, d] = crate::adjustment::oklab(rgb(after));
@@ -354,6 +385,12 @@ impl Project {
                             .any(|&(center, r)| (super::brush::distance(center, p) - r).abs() < 1.3)
                         {
                             super::mix(before, [0.05, 0.9, 0.5, 1.0], 0.85)
+                        } else if *version == 2 {
+                            super::mix(
+                                before,
+                                [0.05, 0.42, 1.0, 1.0],
+                                entry.map_or(0.0, |(patch, i)| 0.65 * patch.ink[i]),
+                            )
                         } else {
                             before
                         }

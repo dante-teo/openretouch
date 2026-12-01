@@ -239,6 +239,9 @@ fn automatic(
                 stroke_id: stroke.id,
                 point,
                 score,
+                measurements: None,
+                rejection: None,
+                selected: None,
             });
         }
     }

@@ -268,6 +268,7 @@ pub(crate) struct ReviewPatch {
     pub area: PixelRegion,
     pub output: Raster,
     pub weights: Vec<f32>,
+    pub repair_issues: Vec<crate::RepairIssue>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -397,6 +398,19 @@ impl<'a> OperationReview<'a> {
                 .check_operation_dependencies(self.photo, op, &self.stages[..=index])?;
             masks.extend(operation_mask_ids(op));
             masks.extend(self.pinned_mask_ids(op)?);
+            if let Adjustment::Retouch { parameters, .. } = &op.adjustment
+                && let Some(donor_masks) = parameters.donor_masks()
+            {
+                // Donor masks may belong to a different photo. The dependency
+                // check above has already verified their photo and stage bindings.
+                for id in donor_masks.ids() {
+                    let mask = selection::mask_in(&self.project.db, id)?;
+                    if !verified.contains(&mask.asset_blake3) {
+                        selection::verify_asset(self.project, &mask)?;
+                        verified.insert(mask.asset_blake3);
+                    }
+                }
+            }
         }
         masks.sort_unstable();
         masks.dedup();
@@ -592,6 +606,11 @@ fn finding(
     ))?;
     let id = blake3::hash(&id_data).to_hex()[..24].to_owned();
     let source_region = evidence::source_region(review.stage(), candidate.region)?;
+    let reason = if candidate.measurement.magnitude_unit == detection::UNRESOLVED_REPAIR {
+        "The renderer skipped some repair pixels because the donor or visible boundary was insufficient."
+    } else {
+        candidate.issue.reason()
+    };
     let finding = ReviewFinding {
         id,
         photo_id: review.photo.id,
@@ -614,7 +633,7 @@ fn finding(
         input_stage_key: review.stage().key.clone(),
         mask_ids: mask_ids.to_vec(),
         evidence: candidate.measurement,
-        reason: candidate.issue.reason().into(),
+        reason: reason.into(),
         artifact: None,
         evidence_error: None,
     };
