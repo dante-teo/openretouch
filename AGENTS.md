@@ -25,6 +25,12 @@ git diff --check
 
 Use `cargo run --locked -- --help` to exercise the CLI during development. Add tests for behavior changes. For documentation changes, preview Markdown, verify links and run the relevant command examples.
 
+## Generated File Cleanup
+
+- Put benchmark replays, verification exports, and release staging in task-specific scratch directories. Set `OPENRETOUCH_CACHE_MIB=0` for routine checks that can run without cache writes. For measurements that require a warm cache, keep it in the scratch project.
+- Before finishing, remove task-created disposable render and review caches, duplicate build trees, unpacked bundles, and temporary projects whose outputs are no longer needed. Apply this cleanup after failed runs too. Check scratch disk usage and report any large artifacts still needed.
+- Keep requested deliverables, compact verification evidence, shared fixtures and models, original photos, and user-owned projects. Reclaim render caches while their projects are idle.
+
 ## Commits and Pull Requests
 
 Keep commit subjects short and specific. Use `doc:` for documentation-only commits. In a pull request, summarize the change, give the checks run and link the related issue when one exists.
