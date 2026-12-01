@@ -39,6 +39,8 @@ pub enum ReviewIssue {
     ExternalPatchMisalignment,
     TextureLoss,
     HealingArtifact,
+    HairResidual,
+    HairDirectionDiscontinuity,
     GeometricDeformation,
 }
 
@@ -68,6 +70,10 @@ impl ReviewIssue {
             }
             Self::HealingArtifact => {
                 "The repair introduced a strong edge across its blend boundary."
+            }
+            Self::HairResidual => "A thin ridge is still visible within the strand repair.",
+            Self::HairDirectionDiscontinuity => {
+                "Gradients across the strand repair changed substantially. Inspect nearby natural texture and visible lines."
             }
             Self::GeometricDeformation => {
                 "The retouch warp substantially stretches or compresses the local pixel grid."

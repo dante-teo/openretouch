@@ -5,8 +5,8 @@ use serde::de::DeserializeOwned;
 use uuid::Uuid;
 
 use crate::{
-    Adjustment, BlemishSet, DonorSource, Error, ErrorCode, ExternalPreparation, Graph, LocalMask,
-    NamedSample, Photo, ResolvedMask, Result, Retouch, SkinReference, VisionAnalysis,
+    Adjustment, BlemishSet, DonorSource, Error, ErrorCode, ExternalPreparation, FlyawaySet, Graph,
+    LocalMask, NamedSample, Photo, ResolvedMask, Result, Retouch, SkinReference, VisionAnalysis,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -16,6 +16,7 @@ enum Kind {
     Analysis,
     Preparation,
     Blemish,
+    Flyaway,
 }
 
 impl Kind {
@@ -26,6 +27,7 @@ impl Kind {
             Self::Analysis => "analysis",
             Self::Preparation => "preparation",
             Self::Blemish => "blemish",
+            Self::Flyaway => "flyaway",
         }
     }
 }
@@ -49,7 +51,7 @@ impl Reachable {
         }
     }
 
-    fn graph(&mut self, db: &Connection, graph: Graph) -> Result<()> {
+    fn graph(&mut self, db: &Connection, graph: Graph, flyaways: bool) -> Result<()> {
         for op in graph.operations {
             if let Some(revision) = op.anchor.and_then(|anchor| anchor.source_revision) {
                 self.add(Kind::Revision, revision);
@@ -95,6 +97,19 @@ impl Reachable {
                             }
                         }
                         _ => {}
+                    }
+                    if let Some(id) = group
+                        && flyaways
+                        && db
+                            .query_row(
+                                "SELECT 1 FROM flyaway_sets WHERE id=?1",
+                                [id.to_string()],
+                                |_| Ok(()),
+                            )
+                            .optional()?
+                            .is_some()
+                    {
+                        self.add(Kind::Flyaway, id);
                     }
                     if let Some(id) = group
                         && db
@@ -152,7 +167,13 @@ fn record<T: DeserializeOwned>(db: &Connection, sql: &str, id: Uuid) -> Result<T
     })
 }
 
+fn has_flyaways(db: &Connection) -> Result<bool> {
+    let schema: u32 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    Ok(schema >= 12)
+}
+
 fn reachable(db: &Connection, photos: &[Photo]) -> Result<Reachable> {
+    let flyaways = has_flyaways(db)?;
     let mut keep = Reachable::default();
     for photo in photos {
         keep.add(Kind::Revision, photo.initial_revision);
@@ -197,11 +218,17 @@ fn reachable(db: &Connection, photos: &[Photo]) -> Result<Reachable> {
         }
     }
 
+    if flyaways {
+        let mut query = db.prepare("SELECT f.id FROM flyaway_sets f JOIN photos p ON p.id=f.photo_id WHERE f.revision_id=p.current")?;
+        for row in query.query_map([], |row| row.get::<_, String>(0))? {
+            keep.add(Kind::Flyaway, parse_id(&row?)?);
+        }
+    }
     while let Some((kind, id)) = keep.queue.pop_front() {
         match kind {
             Kind::Revision => {
                 let graph = record(db, "SELECT graph FROM revisions WHERE id=?1", id)?;
-                keep.graph(db, graph)?;
+                keep.graph(db, graph, flyaways)?;
             }
             Kind::Mask => {
                 let mask: ResolvedMask =
@@ -238,6 +265,15 @@ fn reachable(db: &Connection, photos: &[Photo]) -> Result<Reachable> {
                     keep.add(Kind::Mask, mask.mask_id);
                 }
             }
+            Kind::Flyaway => {
+                let set: FlyawaySet =
+                    record(db, "SELECT record FROM flyaway_sets WHERE id=?1", id)?;
+                keep.add(Kind::Revision, set.revision_id);
+                keep.masks(&set.parameters.masks);
+                for mask in set.parameters.context_masks() {
+                    keep.add(Kind::Mask, mask);
+                }
+            }
             Kind::Blemish => {
                 let set: BlemishSet =
                     record(db, "SELECT record FROM blemish_sets WHERE id=?1", id)?;
@@ -270,6 +306,9 @@ pub(super) fn prune(tx: &Transaction<'_>, photos: &[Photo]) -> Result<u64> {
                 hide.execute([&name])?;
             }
         }
+    }
+    if has_flyaways(tx)? {
+        tx.execute("DELETE FROM flyaway_sets WHERE id NOT IN (SELECT id FROM package_keep WHERE kind='flyaway')", [])?;
     }
     // Rebase the visible history on the unedited import. The IDs and graphs of retained
     // snapshots are unchanged, so anchors and pinned input stages retain their meaning.
@@ -306,13 +345,18 @@ pub(super) fn validate(db: &Connection, photos: &[Photo], support: u64) -> Resul
         ));
     }
     let mut expected = reachable(db, photos)?.seen;
+    let flyaways = has_flyaways(db)?;
     for (table, kind) in [
         ("revisions", Kind::Revision),
         ("resolved_masks", Kind::Mask),
         ("vision_analyses", Kind::Analysis),
         ("external_preparations", Kind::Preparation),
         ("blemish_sets", Kind::Blemish),
+        ("flyaway_sets", Kind::Flyaway),
     ] {
+        if kind == Kind::Flyaway && !flyaways {
+            continue;
+        }
         let mut query = db.prepare(&format!("SELECT id FROM {table}"))?;
         for row in query.query_map([], |row| row.get::<_, String>(0))? {
             let id = parse_id(&row?)?;

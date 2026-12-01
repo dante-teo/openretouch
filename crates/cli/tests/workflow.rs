@@ -5314,3 +5314,271 @@ fn review_locates_skipped_version_two_repairs() {
     );
     assert!(as_str(&finding["reason"]).contains("skipped"));
 }
+
+#[test]
+fn flyaway_paths_are_reviewed_and_repaired_independently_on_the_native_grid() {
+    use serde_json::json;
+
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path();
+    let project = root.join("hair.orp");
+    let source = root.join("input.png");
+    let clean = |x, y| 28400 + 30 * x as u16 + 26 * y as u16;
+    let mask_x = |y| 39 + y / 18;
+    ImageBuffer::from_fn(112, 90, |x, y| {
+        let value = clean(x, y);
+        let value = if (15..73).contains(&y) && x == mask_x(y) {
+            value - 9000
+        } else if (19..70).contains(&y) && x == 74 {
+            value + 7800
+        } else {
+            value
+        };
+        Rgba([value, value, value, 65535_u16])
+    })
+    .save(&source)
+    .unwrap();
+    ok(&project, &["project", "create"]);
+    let imported = ok(&project, &["import", as_path(&source)]);
+    let photo = as_str(&imported[0]["short_id"]);
+    let initial = as_str(&imported[0]["current_revision"]);
+    let file = root.join("hair.json");
+    let path = as_path(&file);
+    let write = |value: Value| fs::write(&file, serde_json::to_vec(&value).unwrap()).unwrap();
+    let mask = |x, y, width, height| {
+        write(
+            json!({"definition":{"type":"rectangle","rect":{"x":x,"y":y,"width":width,"height":height}}}),
+        );
+        ok(&project, &["masks", "resolve", photo, path])["mask"]["id"].clone()
+    };
+    let target = mask(12, 9, 87, 75);
+    let protected = mask(38, 35, 8, 5);
+    let masks =
+        json!({"target":target,"protections":[{"mask":protected,"mode":"hard","strength":1.0}]});
+    let hair_context = mask(14, 11, 18, 65);
+    let face_context = mask(34, 12, 21, 64);
+    let clothes_context = mask(67, 12, 21, 64);
+    write(
+        json!({"masks":masks,"threshold":0.025,"min_length":14,"limit":8,
+        "hair":hair_context,"face":face_context,"clothing":clothes_context}),
+    );
+    let detect = [
+        "retouch",
+        "hair",
+        "detect",
+        photo,
+        path,
+        "--request-id",
+        "flyaway-detection",
+    ];
+    let set = ok(&project, &detect);
+    assert_eq!(set, ok(&project, &detect));
+    assert_eq!(set["revision_id"], initial);
+    assert_eq!(
+        ok(&project, &["photos", "show", photo])["current_revision"],
+        initial
+    );
+    let set_id = as_str(&set["id"]);
+    let candidates = set["candidates"].as_array().unwrap();
+    let candidate_at = |desired: f64| {
+        candidates
+            .iter()
+            .find(|c| {
+                let path = c["path"].as_array().unwrap();
+                (path[path.len() / 2]["x"].as_f64().unwrap() - desired).abs() < 2.0
+            })
+            .unwrap()
+    };
+    let dark = candidate_at(41.0);
+    let bright = candidate_at(74.5);
+    assert_eq!(bright["status"], "unreviewed");
+    assert_eq!(dark["context"], "face");
+    assert_eq!(bright["context"], "clothing");
+    let dark_id = as_str(&dark["id"]);
+    let bright_id = as_str(&bright["id"]);
+    let overlay = ok(
+        &project,
+        &[
+            "retouch",
+            "hair",
+            "overlay",
+            set_id,
+            "--roi",
+            "12,9,87,75",
+            "-o",
+            as_path(&root.join("candidate-overlay.png")),
+        ],
+    );
+    assert_eq!(overlay["artifact"]["retouch"]["revision_id"], initial);
+    write(json!([{"candidate":dark_id}]));
+    let repair = [
+        "retouch",
+        "hair",
+        "repair",
+        set_id,
+        path,
+        "--expect-revision",
+        initial,
+    ];
+    assert_eq!(
+        invoke(&project, &repair, 4)["error"]["code"],
+        "retouch_needs_review"
+    );
+
+    let dark_path: Vec<_> = (15..73)
+        .map(|y| {
+            json!({
+                "x":f64::from(mask_x(y)) + 0.5,"y":f64::from(y) + 0.5,
+                "width": if y < 40 { 1.0 } else { 2.25 }
+            })
+        })
+        .collect();
+    write(
+        json!([{"candidate":dark_id,"status":"accepted","path":dark_path},
+        {"candidate":bright_id,"status":"rejected"}]),
+    );
+    let reviewed = ok(&project, &["retouch", "hair", "review", set_id, path]);
+    let amended = reviewed["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == dark_id)
+        .unwrap();
+    assert_eq!(amended["path"][35]["width"], 2.25);
+    assert!(amended["evidence"].is_null());
+    write(json!([{"candidate":bright_id,"status":"accepted"}]));
+    ok(&project, &["retouch", "hair", "review", set_id, path]);
+    write(
+        json!([{"candidate":dark_id},{"candidate":bright_id,"method":"heal",
+        "donor":{"type":"auto","search_radius":22},"strength":0.42}]),
+    );
+    let edited = ok(&project, &repair);
+    let ops = edited["graph"]["operations"].as_array().unwrap();
+    assert_eq!(ops.len(), 2);
+    let first = as_str(&ops[0]["id"]);
+    let second = as_str(&ops[1]["id"]);
+    let report = |id| ok(&project, &["retouch", "report", photo, id]);
+    let restored = report(first);
+    assert_eq!(restored["version"], 3);
+    assert!(restored["changed_pixels"].as_u64().unwrap() > 30);
+    assert_eq!(
+        restored["repair_issues"]
+            .as_array()
+            .map(Vec::len)
+            .unwrap_or(0),
+        0
+    );
+    assert!(restored["hair_quality"]["sampled_pixels"].as_u64().unwrap() > 30);
+    assert!(
+        report(second)["donors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["selected"] == true)
+    );
+    for view in [
+        "effect",
+        "donors",
+        "hair-residual",
+        "hair-direction",
+        "repair-seams",
+        "compare",
+    ] {
+        ok(
+            &project,
+            &[
+                "retouch",
+                "inspect",
+                photo,
+                second,
+                "--view",
+                view,
+                "--roi",
+                "12,9,87,75",
+                "-o",
+                as_path(&root.join(format!("{view}.png"))),
+            ],
+        );
+    }
+    let batch = ok(
+        &project,
+        &["review", "batch", "--photo", photo, "--operation", second],
+    );
+    let checks = batch["photos"][0]["operations"][0]["checks"]
+        .as_array()
+        .unwrap();
+    assert!(
+        checks
+            .iter()
+            .any(|c| c["issue"] == "hair_residual" && c["status"] == "evaluated")
+    );
+    assert!(
+        checks
+            .iter()
+            .any(|c| c["issue"] == "hair_direction_discontinuity")
+    );
+    let render = |revision, label| {
+        let dest = root.join(format!("{label}.png"));
+        ok(
+            &project,
+            &[
+                "inspect",
+                "roi",
+                photo,
+                "--revision",
+                revision,
+                "--x",
+                "0",
+                "--y",
+                "0",
+                "--width",
+                "112",
+                "--height",
+                "90",
+                "--bits",
+                "16",
+                "-o",
+                as_path(&dest),
+            ],
+        );
+        image::open(dest).unwrap().into_rgb16()
+    };
+    let before = render(initial, "before");
+    let after = render(as_str(&edited["id"]), "after");
+    for (x, y, p) in before.enumerate_pixels() {
+        if ((38..46).contains(&x) && (35..40).contains(&y))
+            || (x.abs_diff(mask_x(y)) > 3 && x.abs_diff(74) > 3)
+        {
+            assert_eq!(p, after.get_pixel(x, y));
+        }
+    }
+    assert_ne!(
+        before.get_pixel(mask_x(51), 51),
+        after.get_pixel(mask_x(51), 51)
+    );
+    let disabled = ok(
+        &project,
+        &["op", "update", photo, first, "--enabled", "false"],
+    );
+    let only_bright = render(as_str(&disabled["id"]), "only-bright");
+    assert_eq!(
+        only_bright.get_pixel(mask_x(51), 51),
+        before.get_pixel(mask_x(51), 51)
+    );
+    assert_ne!(only_bright.get_pixel(74, 51), before.get_pixel(74, 51));
+
+    let package = root.join("hair-package");
+    ok(
+        &project,
+        &[
+            "project",
+            "package",
+            "--current-revision-only",
+            as_path(&package),
+        ],
+    );
+    ok(
+        &project,
+        &["project", "validate-package", as_path(&package)],
+    );
+}

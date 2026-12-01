@@ -182,10 +182,12 @@ mod tests {
                 BrushPoint {
                     point: Point { x: 15.5, y: 8.5 },
                     pressure: 1.0,
+                    radius: None,
                 },
                 BrushPoint {
                     point: Point { x: 15.5, y: 15.5 },
                     pressure: 1.0,
+                    radius: None,
                 },
             ],
         };

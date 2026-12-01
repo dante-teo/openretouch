@@ -52,8 +52,9 @@ def save(path, value):
     return path
 
 
-def verify_fixture(directory, name, fetch):
-    record = CORPUS[name]
+def verify_fixture(directory, name, fetch, record=None):
+    if record is None:
+        record = CORPUS[name]
     path = directory / name
     if not path.is_file() and fetch:
         directory.mkdir(parents=True, exist_ok=True)

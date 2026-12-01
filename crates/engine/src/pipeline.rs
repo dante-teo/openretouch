@@ -893,6 +893,12 @@ impl Project {
                 amap.artifact.x = f64::from(before.width + 4);
                 Ok((result, vec![bmap, amap]))
             }
+            RenderKind::FlyawayEvidence {
+                target,
+                candidates,
+                roi,
+                ..
+            } => self.flyaway_evidence(target, candidates, *roi),
             RenderKind::BlemishEvidence {
                 target, spots, roi, ..
             } => self.blemish_evidence(target, spots, *roi),

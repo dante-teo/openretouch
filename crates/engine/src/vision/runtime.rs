@@ -536,7 +536,10 @@ fn run_worker(
             let _ = child.wait();
         }
     };
+    #[cfg(target_os = "macos")]
     let mut peak = 0;
+    #[cfg(not(target_os = "macos"))]
+    let peak = 0;
     let status = loop {
         let done = match child.try_wait() {
             Ok(Some(status)) => break status,

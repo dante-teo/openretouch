@@ -196,6 +196,20 @@ impl Project {
                     max_edge: *max_edge,
                 }
             }
+            RenderInput::FlyawayEvidence { set, roi } => {
+                let saved = self.flyaways(*set)?;
+                RenderKind::FlyawayEvidence {
+                    set: *set,
+                    version: saved.version,
+                    target: RenderTarget {
+                        photo_id: saved.photo_id,
+                        revision_id: saved.revision_id,
+                        bypass_operation: None,
+                    },
+                    candidates: saved.candidates,
+                    roi: roi.or(saved.parameters.roi),
+                }
+            }
             RenderInput::BlemishEvidence { set, roi } => {
                 let snapshot = self.blemishes(*set)?;
                 RenderKind::BlemishEvidence {
@@ -449,6 +463,17 @@ impl Project {
                     view: *view,
                 })
             }
+            RenderKind::FlyawayEvidence {
+                target,
+                set,
+                version,
+                ..
+            } => Some(crate::RetouchEvidence::Flyaways {
+                photo_id: target.photo_id,
+                revision_id: target.revision_id,
+                set_id: *set,
+                version: *version,
+            }),
             RenderKind::BlemishEvidence {
                 target,
                 set,

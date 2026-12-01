@@ -398,13 +398,29 @@ impl Adjustment {
                 masks,
                 ..
             } => {
-                if *version != 2 || !parameters.is_repair() {
+                if !((2..=3).contains(version) && parameters.is_repair()) {
                     validate_operation_version(*version, "retouch")?;
                 }
-                if parameters.donor_masks().is_some() && *version != 2 {
+                if parameters.donor_masks().is_some() && *version < 2 {
                     return Err(Error::new(
                         ErrorCode::InvalidArgument,
-                        "donor masks require retouch version 2",
+                        "donor masks require retouch version 2 or 3",
+                    ));
+                }
+                if *version != 3
+                    && parameters
+                        .strokes()
+                        .any(|s| s.path.iter().any(|p| p.radius.is_some()))
+                {
+                    return Err(Error::new(
+                        ErrorCode::InvalidArgument,
+                        "local path radii require retouch version 3",
+                    ));
+                }
+                if *version == 3 && parameters.strokes().any(|s| s.brush.radius > 8.0) {
+                    return Err(Error::new(
+                        ErrorCode::InvalidArgument,
+                        "strand repair supports brush radii up to 8 source pixels",
                     ));
                 }
                 if let Some(masks) = masks {
@@ -668,6 +684,13 @@ pub enum RenderKind {
         after: RenderTarget,
         max_edge: u32,
     },
+    FlyawayEvidence {
+        set: Uuid,
+        version: u32,
+        target: RenderTarget,
+        candidates: Vec<crate::FlyawayCandidate>,
+        roi: Option<PixelRegion>,
+    },
     BlemishEvidence {
         set: Uuid,
         #[serde(default = "operation_version")]
@@ -756,6 +779,12 @@ pub enum RetouchEvidence {
         operation_id: Uuid,
         version: u32,
         view: crate::RetouchView,
+    },
+    Flyaways {
+        photo_id: Uuid,
+        revision_id: Uuid,
+        set_id: Uuid,
+        version: u32,
     },
     Blemishes {
         photo_id: Uuid,
@@ -1278,6 +1307,10 @@ pub enum RenderInput {
         before: Selection,
         after: Selection,
         max_edge: u32,
+    },
+    FlyawayEvidence {
+        set: Uuid,
+        roi: Option<PixelRegion>,
     },
     BlemishEvidence {
         set: Uuid,

@@ -391,6 +391,7 @@ mod tests {
             path: vec![BrushPoint {
                 point: Point { x: 31.5, y: 24.5 },
                 pressure: 1.0,
+                radius: None,
             }],
             brush: Brush {
                 radius: 16.0,

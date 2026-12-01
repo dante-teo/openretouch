@@ -354,11 +354,11 @@ Use `schema analyze-photo`, `bind-role`, `bind-region`, `correct-subject`, and `
 
 ## Retouch portraits
 
-Use `schema adjustment` for the complete operation object, `schema retouch` for the tools and `retouch --help` for inspection and blemish commands. A retouch operation uses `{"type":"retouch","version":1,"parameters":...}`. Use `"version":2` for new clone, heal or inpaint operations. Omitted versions still use version 1. Update a saved operation with version 2 after reviewing its original result if you want to upgrade that operation. Add it with `op add PHOTO --parameters FILE --expect-revision REV --request-id KEY`. Update the same operation ID with `op update PHOTO OP --parameters FILE`, or change its strength or enabled state without replacing the recipe. Keep the UUID of an edited stroke and remove it from the list to delete it. Use a shared optional `group` UUID to associate operations. Undo and redo select complete photo revisions.
+Use `schema adjustment` for the complete operation object, `schema retouch` for the tools and `retouch --help` for inspection and blemish commands. A retouch operation uses `{"type":"retouch","version":1,"parameters":...}`. Use `"version":2` for general clone, heal or inpaint operations and version 3 for strand paths. Omitted versions still use version 1. Update a saved operation with version 2 after reviewing its original result if you want to upgrade that operation. Add it with `op add PHOTO --parameters FILE --expect-revision REV --request-id KEY`. Update the same operation ID with `op update PHOTO OP --parameters FILE`, or change its strength or enabled state without replacing the recipe. Keep the UUID of an edited stroke and remove it from the list to delete it. Use a shared optional `group` UUID to associate operations. Undo and redo select complete photo revisions.
 
 Retouching runs on the oriented source grid before lens correction, crop and projective transforms. Coordinates are pixel edges with centers at `(x + 0.5, y + 0.5)`. A stroke has a UUID, `path` points with optional `pressure`, and a `brush` with `radius`, optional `hardness`, `opacity`, `flow` and `spacing`. Radius is in source pixels. Spacing is a fraction of radius. Pressure, hardness, opacity, flow and stroke/operation strengths use 0–1. A stroke can be disabled with `enabled:false`.
 
-Resolve a subject and the intended skin region, then review its mask. Supply `masks` using the local mask schema. Add explicit hard protections for makeup, eyes, eyebrows, lips, natural marks, jewelry, clothing and neighboring subjects as needed. Tools with paths may use the brush alone. Skin, frequency and automatic donor tools require a mask. Save a fresh region or explicitly use frozen coverage when dependencies change. A stale repair or liquify records its original input stage and fails with `stale_retouch`. Inspect the new input, verify points and donor appearance, then resubmit the operation parameters to re-anchor it.
+Resolve a subject and the intended skin region, then review its mask. Supply `masks` using the local mask schema. Add explicit hard protections for makeup, eyes, eyebrows, lips, natural marks, jewelry, clothing and neighboring subjects as needed. Tools with paths may use the brush alone. Skin, frequency and automatic donor tools require a mask. Save a fresh region or explicitly use frozen coverage when dependencies change. Version 1 and 2 repairs and liquify record their original input stage and, when that input changes, fail with `stale_retouch`. Inspect the new input, verify points and donor appearance, then resubmit the operation parameters to re-anchor it.
 
 | Tool | Parameters and review |
 | --- | --- |
@@ -387,6 +387,48 @@ openretouch --json --project session.orp retouch inspect PHOTO OP --revision REV
 For version 2 repairs, `retouch report` includes ranked candidates with coordinates, measured match components, selection and rejection reasons, and per-stroke `repair_issues` with source bounds. Use `--view donors` on same-photo donors for their anchors and the destination overlay. `--view repair-boundary` maps the increase in local boundary gradient, while `--view repair-seams` highlights suspected seams in the result. The report includes interior gradient measurements and donor reuse. These are review signals. A skipped stroke or pixel leaves its input intact and appears in R9 review. You can change its donor, edit its stroke or masks, or prepare a pinned external patch for the unresolved area.
 
 For a qualified arm contour, use `schema upper-arm-reshape` and `retouch upper-arm PHOTO FILE --expect-revision REV`. Confirm the subject's anatomical side and verify the visible contour at native resolution. Supply the subject UUID, side, one to five confirmed contour points, inward distance in source pixels, brush radius, and a reviewed transition mask. Protect attachments, straps, jewelry, nearby people and background lines. Choose a different contour or stop when a landmark is occluded, when another subject overlaps the influence, or when the exposed background would need hidden detail. The command records standard editable push strokes, runs the same deformation checks as manual liquify, and reports actual contour movement and joint motion. Use `--view landmarks` to see authored contour points in red and their measured positions in green.
+
+### Remove a flyaway or refine a small part of the hairline
+
+Work on the oriented source grid before crop, lens correction, projective geometry or Liquify. At native size, resolve a local search mask and choose an ROI around the strands you want to inspect. For the silhouette, use a verified hair mask from [boundary refinement](#refine-and-repair-a-mask-boundary) with the `hair` profile. Supply it as context and add separate hard protections for the hairline, nearby strands you intend to keep, skin features and clothing details. Set an exclusion or soft protection where the transition requires it. Keep each silhouette correction local.
+
+```json
+{
+  "masks": {"target": "SEARCH_MASK_UUID"},
+  "roi": {"x": 1385, "y": 1000, "width": 118, "height": 110},
+  "hair": "HAIR_MASK_UUID",
+  "face": "FACE_MASK_UUID",
+  "clothing": "CLOTHING_MASK_UUID",
+  "min_length": 12,
+  "threshold": 0.015,
+  "limit": 24
+}
+```
+
+Save the settings above with the verified UUIDs. Run `retouch hair detect PHOTO detect.json --revision REV`, then `retouch hair candidates SET` and `retouch hair overlay SET --roi X,Y,W,H -o strands.png`. The search is limited to 4,194,304 pixels per request. `hair`, `face` and `clothing` are optional context masks. They distinguish crossings, silhouette extensions, hairline and hair texture heuristically. Background classification uses all three masks. Missing context can leave a strand unclassified. Each path has native pixel centers, estimated diameters, a bounding region, Oklab contrast, arc length and directional agreement. Unreviewed paths appear amber, accepted paths green, and rejected paths red. Both bright and dark thin structures can be proposed. Natural hairs, threads, edges and reflections can produce candidates, and low-contrast strands can be missed.
+
+Run `retouch hair review SET decisions.json` with decisions such as the one below. Replace the path to adjust where it runs or to taper the width. Width is the diameter in native pixels.
+
+```json
+[
+  {
+    "candidate": "CANDIDATE_UUID", "status": "accepted",
+    "path": [{"x": 1409.5, "y": 1040.5, "width": 1.4}, {"x": 1420.5, "y": 1043.5, "width": 2.1}]
+  }
+]
+```
+
+Run `retouch hair repair SET repairs.json --expect-revision REV` on the reviewed input. Pass only the accepted IDs you intend to repair. Each entry accepts a `method` of `inpaint`, `heal` or `clone`. Use a point donor for clone, a point or `{"type":"auto","search_radius":32}` for heal, and omit donors for inpaint. Supply a separate, matching `donor_masks` region for heal or clone when the donor coverage differs from the destination. Override `masks` to adjust the target, protections or exclusions per strand. Strength and softness independently range from 0 to 1. They default to 1 and 0.25. The command saves each repair as a version 3 operation with its own editable strength and enabled state. An edit earlier in the revision can change the input to a later strand repair, so review both when they interact.
+
+```json
+[{"candidate":"CANDIDATE_UUID","method":"inpaint","strength":0.85,"softness":0.35}]
+```
+
+For a manual path use `op add` with a version 3 retouch adjustment using the existing clone, heal or inpaint recipe. Give each brush point an optional `radius` in source pixels. Set the brush radius to the largest local radius, up to 8 px, and use point pressure to control strength independently. Candidate-based repairs add a one-pixel feathering allowance around the estimated half-width. Inpaint estimates the visible surface from compatible samples across the stroke. Use healing or cloning with a matching donor for directional texture. Automatic healing evaluates the translated path along several points before testing the full donor footprint. A repair with insufficient evidence reports `repair_issues` and leaves that stroke's input pixels intact.
+
+Inspect `retouch report PHOTO OP` followed by native `retouch inspect` views `compare`, `effect`, `difference`, `donors`, `repair-boundary`, `repair-seams`, `hair-residual`, and `hair-direction`. Use the last two to locate surviving ridges and changes across local gradients. In `review batch`, `hair_residual`, `hair_direction_discontinuity`, and `healing_artifact` are visual findings. Confirmed hard-protection and outside-support changes have their own checks. If a local repair needs details absent from the current photograph, use the [external patch workflow](#integrate-an-external-image-edit) to export the pinned crop, context and masks, then compare and apply an independently prepared result.
+
+Use `schema detect-flyaways`, `schema flyaway-decisions`, `schema flyaway-repairs`, `schema retouch` and `schema retouch-report` for the contracts.
 
 ### Refine skin texture
 

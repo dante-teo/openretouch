@@ -14,6 +14,10 @@ pub struct BrushPoint {
     #[serde(default = "one")]
     #[schemars(range(min = 0.0, max = 1.0))]
     pub pressure: f32,
+    /// Optional local radius in source pixels, bounded by the brush radius.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 0.5, max = 8.0))]
+    pub radius: Option<f32>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
@@ -71,6 +75,8 @@ impl Stroke {
                 !p.point.x.is_finite()
                     || !p.point.y.is_finite()
                     || !(0.0..=1.0).contains(&p.pressure)
+                    || p.radius
+                        .is_some_and(|radius| !(0.5..=b.radius.min(8.0)).contains(&radius))
             })
         {
             return Err(invalid(
@@ -102,7 +108,12 @@ impl Stroke {
     }
 
     fn step(&self) -> f64 {
-        f64::from(self.brush.radius * self.brush.spacing).max(0.25)
+        let radius = self
+            .path
+            .iter()
+            .filter_map(|p| p.radius)
+            .fold(self.brush.radius, f32::min);
+        f64::from(radius * self.brush.spacing).max(0.25)
     }
 
     pub(super) fn active(&self) -> bool {
@@ -132,6 +143,13 @@ impl Stroke {
                         y: from.point.y + (to.point.y - from.point.y) * t,
                     },
                     pressure: from.pressure + (to.pressure - from.pressure) * t as f32,
+                    radius: if from.radius.is_some() || to.radius.is_some() {
+                        let start = from.radius.unwrap_or(self.brush.radius);
+                        let end = to.radius.unwrap_or(self.brush.radius);
+                        Some(start + (end - start) * t as f32)
+                    } else {
+                        None
+                    },
                 });
                 until_next += spacing;
             }
@@ -145,8 +163,9 @@ impl Stroke {
     }
 
     pub(super) fn dab_weight(&self, dab: BrushPoint, p: Point) -> f32 {
-        let outer = self.brush.radius + 0.5;
-        let inner = (self.brush.radius * self.brush.hardness - 0.5).max(0.0);
+        let radius = dab.radius.unwrap_or(self.brush.radius);
+        let outer = radius + 0.5;
+        let inner = (radius * self.brush.hardness - 0.5).max(0.0);
         let t = (outer - distance(dab.point, p) as f32) / (outer - inner);
         let edge = if self.brush.hardness == 1.0 {
             t.clamp(0.0, 1.0)
@@ -161,7 +180,7 @@ impl Stroke {
         for dab in self.dabs() {
             let dab_area = Area::bounds(
                 std::iter::once(dab.point),
-                f64::from(self.brush.radius) + 0.5,
+                f64::from(dab.radius.unwrap_or(self.brush.radius)) + 0.5,
                 size,
             );
             if let Some(part) = dab_area.and_then(|dab| dab.intersection(area)) {

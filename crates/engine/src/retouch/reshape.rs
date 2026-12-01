@@ -187,6 +187,7 @@ pub(super) fn push_stroke(center: Point, vector: [f32; 2], radius: f32) -> Liqui
             path: vec![BrushPoint {
                 point: center,
                 pressure: 1.0,
+                radius: None,
             }],
         },
     }

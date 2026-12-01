@@ -27,6 +27,8 @@ pub enum RetouchView {
     Donors,
     RepairBoundary,
     RepairSeams,
+    HairResidual,
+    HairDirection,
     Landmarks,
     LowFrequency,
     HighFrequency,
@@ -80,6 +82,10 @@ impl Project {
         let size = (input.width, input.height);
         let bounds = Rect::image(size.0, size.1);
         let mut donor_points = vec![];
+        let mut donor_strokes = vec![];
+        if matches!(view, RetouchView::HairResidual | RetouchView::HairDirection) && *version != 3 {
+            return Err(super::invalid("hair evidence requires a version 3 repair"));
+        }
         if matches!(view, RetouchView::RepairBoundary | RetouchView::RepairSeams)
             && !parameters.is_repair()
         {
@@ -177,6 +183,10 @@ impl Project {
                             .map(|c| c.point),
                     };
                     if let Some(point) = point {
+                        if *version == 3 {
+                            donor_strokes.push(super::repair_v2::donor_footprint(entry, point));
+                            continue;
+                        }
                         let scale = match entry.donor {
                             super::Donor::Point { scale, .. } if *version == 2 => scale,
                             _ => 1.0,
@@ -211,6 +221,20 @@ impl Project {
             ));
         }
         let area = Area::from(region);
+        let mut donor_ink = Vec::<f32>::new();
+        if !donor_strokes.is_empty() {
+            crate::resource::check_bytes(16 * input.pixels.len() as u64 + 32 * area.len() as u64)?;
+            donor_ink.resize(area.len(), 0.0);
+            for stroke in donor_strokes {
+                if let Some(part) = stroke.area(size).and_then(|part| part.intersection(area)) {
+                    for (i, weight) in stroke.rasterize(part, size).into_iter().enumerate() {
+                        let (x, y) = part.xy(i);
+                        let j = area.index(x, y).unwrap();
+                        donor_ink[j] = donor_ink[j].max(weight);
+                    }
+                }
+            }
+        }
         mapping.artifact = Rect::image(area.width, area.height);
         mapping.source = region.into();
         mapping.set_artifact_transform_id();
@@ -290,6 +314,25 @@ impl Project {
                             grayscale((magnitude * 14.0).min(1.0))
                         } else if magnitude > super::repair_v2::SEAM_THRESHOLD {
                             super::mix(after, [1.0, 0.2, 0.01, 1.0], 0.85)
+                        } else {
+                            after
+                        }
+                    }
+                    RetouchView::HairResidual | RetouchView::HairDirection => {
+                        let result = patch
+                            .as_ref()
+                            .and_then(|p| super::hair::diagnostic(&input, p, x, y));
+                        let Some((before, residual, gradient)) = result else {
+                            return if view == RetouchView::HairResidual {
+                                after
+                            } else {
+                                grayscale(0.0)
+                            };
+                        };
+                        if view == RetouchView::HairDirection {
+                            grayscale((gradient * 14.0).min(1.0))
+                        } else if super::hair::is_residual(before, residual) {
+                            super::mix(after, [1.0, 0.55, 0.02, 1.0], 0.82)
                         } else {
                             after
                         }
@@ -380,12 +423,15 @@ impl Project {
                     }
                     RetouchView::Donors => {
                         let p = area.point(i);
-                        if donor_points
+                        let footprint = donor_ink.get(i).copied().unwrap_or(0.0);
+                        if footprint > 0.0 {
+                            super::mix(before, [0.05, 0.9, 0.5, 1.0], 0.85 * footprint)
+                        } else if donor_points
                             .iter()
                             .any(|&(center, r)| (super::brush::distance(center, p) - r).abs() < 1.3)
                         {
                             super::mix(before, [0.05, 0.9, 0.5, 1.0], 0.85)
-                        } else if *version == 2 {
+                        } else if *version >= 2 {
                             super::mix(
                                 before,
                                 [0.05, 0.42, 1.0, 1.0],

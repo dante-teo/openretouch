@@ -46,6 +46,7 @@ fn stroke(center: Point, radius: f32) -> Stroke {
         path: vec![BrushPoint {
             point: center,
             pressure: 1.0,
+            radius: None,
         }],
     }
 }
@@ -115,6 +116,7 @@ fn screened_healing_recovers_a_lighting_gradient_while_retaining_donor_texture()
         vec![],
         1.0,
         true,
+        false,
     );
     assert!(patch.repair_issues.is_empty());
     let error = |patch: &Patch| {
@@ -234,6 +236,7 @@ fn sharp_clone_is_subpixel_accurate_and_respects_every_donor_tap() {
         vec![],
         1.0,
         false,
+        false,
     );
     assert_eq!(patch.repair_issues.len(), 1);
     assert_eq!(patch.repair_issues[0].stroke_id, bad_id);
@@ -300,6 +303,7 @@ fn donor_ranking_improves_reconstruction_when_a_closer_texture_is_rotated() {
         vec![],
         1.0,
         true,
+        false,
     );
     assert!(improved.repair_issues.is_empty(), "{new:?}");
     assert!(old[0].point.x > 85.0, "{old:?}");
@@ -320,4 +324,75 @@ fn donor_ranking_improves_reconstruction_when_a_closer_texture_is_rotated() {
             .sum::<f32>()
     };
     assert!(error(&improved) < 0.1 * error(&legacy));
+}
+
+#[test]
+fn strand_donor_prefers_compatible_texture_along_the_path() {
+    let stripe = |p: u32| 0.35 + 0.14 * (f64::from(p) * std::f64::consts::TAU / 12.0).cos() as f32;
+    let path = [
+        (57.5, 54.5, 2.0),
+        (67.5, 54.5, 2.4),
+        (77.5, 54.5, 2.8),
+        (89.5, 54.5, 2.0),
+    ];
+    let (input, target) = fixture(148, 99, |x, y| {
+        if (57..=89).contains(&x) && y.abs_diff(54) <= 1 {
+            mono(0.06)
+        } else if y < 43 {
+            mono(stripe(y))
+        } else {
+            mono(stripe(x))
+        }
+    });
+    let area = target.area;
+    let selection = Coverage {
+        area,
+        weights: (0..area.len())
+            .map(|i| {
+                let (x, y) = area.xy(i);
+                f32::from(
+                    (29..=120).contains(&x) && ((24..=40).contains(&y) || (70..=90).contains(&y)),
+                )
+            })
+            .collect(),
+    };
+    let mut brush = stroke(point(57.5, 54.5), 2.8);
+    brush.path = path
+        .into_iter()
+        .map(|(x, y, radius)| BrushPoint {
+            point: point(x, y),
+            pressure: 1.0,
+            radius: Some(radius),
+        })
+        .collect();
+    let entry = RepairStroke {
+        stroke: brush,
+        donor: Donor::Auto { search_radius: 36 },
+    };
+    let mut patch = Patch::new(&input, area);
+    let proposals = apply(
+        &input,
+        &input,
+        &mut patch,
+        &target,
+        Some(&selection),
+        &[entry],
+        vec![],
+        1.0,
+        true,
+        true,
+    );
+    let selected = proposals
+        .iter()
+        .find(|c| c.selected == Some(true))
+        .expect("compatible donor");
+    assert!(selected.point.y > 70.0, "{proposals:?}");
+    assert!(proposals.iter().any(|c| c.point.y < 43.0 && c.rejection == Some(DonorRejection::IncompatibleStructure)));
+    assert!(patch.repair_issues.is_empty());
+    let error = |p: &[Pixel]| {
+        (60..86)
+            .map(|x| (p[area.index(x, 54).unwrap()][0] - stripe(x)).abs())
+            .sum::<f32>()
+    };
+    assert!(error(&patch.pixels) < 0.2 * error(&input.pixels));
 }

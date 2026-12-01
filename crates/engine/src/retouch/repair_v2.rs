@@ -2,8 +2,8 @@ mod donor;
 mod heal;
 mod reconstruct;
 
-use donor::automatic;
 pub use donor::{DonorMatch, DonorRejection};
+use donor::{automatic, automatic_strand};
 use heal::{local_plane, plane_at, screened_heal};
 pub(super) use reconstruct::reconstruct;
 
@@ -119,6 +119,34 @@ pub(super) fn donor_area(
             )
         })
         .reduce(Area::union)
+}
+
+pub(super) fn donor_footprint(entry: &RepairStroke, point: Point) -> Stroke {
+    let (aligned, rotation, scale) = match entry.donor {
+        Donor::Point {
+            aligned,
+            rotation_degrees,
+            scale,
+            ..
+        } => (aligned, rotation_degrees, scale),
+        Donor::Auto { .. } => (true, 0.0, 1.0),
+    };
+    let mut stroke = entry.stroke.clone();
+    let transform = Transform::new(&stroke, point, aligned, rotation, scale);
+    if !aligned {
+        stroke.path.truncate(1);
+        // With unaligned stamping the widest dab determines the donor extent.
+        stroke.path[0].radius = None;
+    }
+    stroke.brush.radius *= scale;
+    stroke.brush.spacing = stroke.brush.spacing.min(0.25);
+    stroke.strength = 1.0;
+    for p in &mut stroke.path {
+        p.point = transform.at(p.point, p.point);
+        p.radius = p.radius.map(|r| r * scale);
+        p.pressure = 1.0;
+    }
+    stroke
 }
 
 fn shift(point: Point, x: f64, y: f64) -> Point {
@@ -323,6 +351,7 @@ pub(super) fn apply(
     mut unavailable: Vec<Area>,
     strength: f32,
     heal: bool,
+    strand_repair: bool,
 ) -> Vec<DonorCandidate> {
     let sources = Sources {
         input,
@@ -330,12 +359,44 @@ pub(super) fn apply(
         donor_mask,
     };
     let size = (input.width, input.height);
+    let earlier = unavailable.len();
     unavailable.extend(
         strokes
             .iter()
             .filter(|entry| entry.stroke.active())
             .filter_map(|entry| entry.stroke.area(size)),
     );
+    let blocked = (strand_repair
+        && strokes
+            .iter()
+            .any(|entry| entry.stroke.active() && matches!(entry.donor, Donor::Auto { .. })))
+    .then(|| {
+        let mut weights = vec![0.0; patch.area.len()];
+        for stroke in strokes
+            .iter()
+            .map(|entry| &entry.stroke)
+            .filter(|stroke| stroke.active())
+        {
+            if let Some(area) = stroke
+                .area(size)
+                .and_then(|area| area.intersection(patch.area))
+            {
+                for (i, weight) in stroke
+                    .rasterize(area, size)
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(_, w)| *w > 0.0)
+                {
+                    let (x, y) = area.xy(i);
+                    weights[patch.area.index(x, y).unwrap()] = weight;
+                }
+            }
+        }
+        Coverage {
+            area: patch.area,
+            weights,
+        }
+    });
     let mut used = Vec::new();
     let mut proposals = Vec::new();
     for entry in strokes.iter().filter(|s| s.stroke.active()) {
@@ -388,14 +449,26 @@ pub(super) fn apply(
                 scale,
             )),
             Donor::Auto { search_radius } => {
-                let (mut candidates, failure) = automatic(
-                    input,
-                    donor_mask.unwrap_or(coverage),
-                    stroke,
-                    search_radius,
-                    &unavailable,
-                    &used,
-                );
+                let (mut candidates, failure) = if let Some(blocked) = &blocked {
+                    automatic_strand(
+                        input,
+                        donor_mask.unwrap_or(coverage),
+                        stroke,
+                        search_radius,
+                        (&unavailable, earlier),
+                        blocked,
+                        &used,
+                    )
+                } else {
+                    automatic(
+                        input,
+                        donor_mask.unwrap_or(coverage),
+                        stroke,
+                        search_radius,
+                        &unavailable,
+                        &used,
+                    )
+                };
                 let mut outcome = Err(failure.unwrap_or(RepairIssueKind::NoReliableDonor));
                 for candidate in candidates.iter_mut().filter(|c| c.rejection.is_none()) {
                     let transform = Transform::new(stroke, candidate.point, true, 0.0, 1.0);

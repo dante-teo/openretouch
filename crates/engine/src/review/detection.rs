@@ -49,6 +49,17 @@ fn issues(op: &Operation) -> &'static [ReviewIssue] {
             ExternalPatchSeam,
             ExternalPatchMisalignment,
         ],
+        Adjustment::Retouch {
+            version: 3,
+            parameters,
+            ..
+        } if parameters.is_repair() => &[
+            ProtectionViolation,
+            OutsideMaskChange,
+            HealingArtifact,
+            HairResidual,
+            HairDirectionDiscontinuity,
+        ],
         Adjustment::Retouch { parameters, .. } => match parameters {
             Retouch::Liquify { .. } => &[ProtectionViolation, GeometricDeformation],
             Retouch::Skin { .. } | Retouch::Frequency { .. } | Retouch::FrequencyV2 { .. } => &[
@@ -106,6 +117,8 @@ pub(super) fn unsupported_checks() -> Vec<ReviewCheck> {
         ExternalPatchMisalignment,
         TextureLoss,
         HealingArtifact,
+        HairResidual,
+        HairDirectionDiscontinuity,
         GeometricDeformation,
     ]
     .into_iter()
@@ -125,6 +138,8 @@ pub(super) fn evidence_floor(issue: ReviewIssue) -> f64 {
         ExternalPatchMisalignment => 0.38,
         TextureLoss => 0.28,
         GeometricDeformation => 0.5,
+        HairResidual => 0.025,
+        HairDirectionDiscontinuity => 0.075,
     }
 }
 
@@ -581,6 +596,8 @@ impl Observations {
                 let unit = match issue {
                     IncompleteCoverage => "coverage_weight_gap",
                     TextureLoss => "relative_high_frequency_energy_loss",
+                    HairResidual => "oklab_lightness_ridge_contrast",
+                    HairDirectionDiscontinuity => "oklab_directional_gradient_delta",
                     _ => "linear_rec2020_channel_delta",
                 };
                 output.extend(cell.candidate(issue, assessment, self.stride, unit));
@@ -660,6 +677,7 @@ pub(super) fn scan(review: &OperationReview<'_>, intent: Option<IntentMasks<'_>>
     let checks = issues(review.op);
     let check_locality = checks.contains(&OutsideMaskChange);
     let check_texture = checks.contains(&TextureLoss);
+    let check_hair = checks.contains(&HairResidual);
     let boundary_issue = checks
         .iter()
         .copied()
@@ -705,6 +723,33 @@ pub(super) fn scan(review: &OperationReview<'_>, intent: Option<IntentMasks<'_>>
                     (weight / strength, change),
                     strength,
                 ));
+            }
+            if check_hair
+                && weight >= 0.18
+                && x >= 2
+                && y >= 2
+                && x + 2 < frame.input.width
+                && y + 2 < frame.input.height
+            {
+                let (before, residual, gradient) = crate::retouch::ridge_diagnostic(
+                    x,
+                    y,
+                    |x, y| adjustment::oklab(rgb(frame.input_at(x, y)))[0],
+                    |x, y| adjustment::oklab(rgb(frame.output_at(x, y)))[0],
+                );
+                if crate::retouch::is_residual(before, residual) {
+                    samples.record(
+                        HairResidual,
+                        Suspected,
+                        x,
+                        y,
+                        residual,
+                        &[("before_ridge_contrast", f64::from(before))],
+                    );
+                }
+                if gradient > 0.075 {
+                    samples.record(HairDirectionDiscontinuity, Suspected, x, y, gradient, &[]);
+                }
             }
             if let Some(issue) = boundary_issue {
                 let edge =

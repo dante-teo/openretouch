@@ -294,6 +294,39 @@ The 24 MP native ROI took 8.38 seconds and 465 MiB peak RSS in R13, compared wit
 The portrait fixtures still expose limitations. The eyebrow and hairline cases reject mismatched donors that produced visible artifacts in the earlier engines. The challenging neighboring blemishes and uneven-skin cases need a different donor or method. The near-lip case improved over the input and had higher reconstruction error than the earlier heal. The original R7 replay requires the checksum-verified corpus from Wikimedia. Use `benchmark.py run --repair-version 2` to run the published cases with their existing thresholds. The environment returned HTTP 403 for the three originals needed by the seven selected cases.
 
 
+#### R14 strand detection and repair
+
+SQLite schema 12 stores reviewed flyaway sets, their independently editable source paths, and the revision and masks used for detection. A current-revision package retains active strand sets and their dependencies. The saved set is evidence. Applying an accepted path writes its geometry and controls into an ordinary graph operation.
+
+The version 1 detector measures signed, two-sided Oklab lightness ridges at four widths and eight directions, then suppresses responses across the ridge and traces connected peaks along it. Context masks can describe where a candidate lies relative to the principal silhouette and the visible face and clothing. The reported measurements describe image evidence. Editorial acceptance remains explicit.
+
+Retouch version 3 adds interpolated local radii to the existing brush, clone, heal and inpaint schemas. Clone and manual heal use the R13 sampler and solver. Automatic strand heal ranks aligned translations using color, gradients and texture beside the path, then checks the whole donor footprint. Inpaint compares visible endpoint color and signed structure profiles over 32 unoriented directions. It publishes a stroke only when all requested pixels have sufficient visible support. Earlier repair versions retain their saved algorithms. R9 review exposes residuals, changed gradient direction and seams as suspected findings. Hard-protection and outside-support changes remain confirmed correctness findings when observed.
+
+Precise sampled alignment and non-destructive healing informed the donor controls. The checks for inside and outside hair, and for protected intentional strands, follow the portrait results and workflow published by Capture One. [Adobe Healing Brush](https://helpx.adobe.com/photoshop/using/tool-techniques/healing-brush-tool.html) · [Capture One portrait retouching examples](https://www.captureone.com/en/retouching) · [Capture One stray hair protection](https://support.captureone.com/hc/en-us/articles/39849271662877-Stray-Hair-Retouching-Tool)
+
+Run the [three-engine strand benchmark](../spikes/benchmark/validate_hair.py) with the immutable v0.3.0 executable from commit `67ef340`, a pre-R14 v0.10.0 executable from `f8eecb3`, and the current executable. The runner checks original hashes and records per-image licenses for the R7 corpus and the additional white-studio portrait. It compares curated natural paths, clean-reference controls with antialiased defects, and untouched loose-hair controls. The reference detector metrics measure overlap with the named target path. Background responses on real photos can include legitimate photographic structures, so inspect the overlays with the metrics. [R7 corpus](../spikes/benchmark/corpus.json) · [White studio portrait by Hayat Amin, CC BY-SA 4.0](https://commons.wikimedia.org/wiki/File:Hayat_Amin_-_white_background_formal_portrait.jpg)
+
+```sh
+python3 spikes/benchmark/validate_hair.py \
+  --r7 /path/to/v0.3.0/openretouch --previous /path/to/pre-r14/openretouch \
+  --cli target/debug/openretouch --fixtures /path/to/r7-corpus --fetch \
+  --output target/r14-validation
+```
+
+On the controlled white background, linear RGB defect MAE was 0.00056 in R14 and 0.00197 in both earlier builds. On the licensed white-studio portrait, MAE on the introduced fine strand fell from 0.00303 to 0.00216. On the oblique window-frame fixture it fell from 0.01472 to 0.00259, and the direction cosine against the clean frame was 0.990. The native crops show the older repairs interrupting the diagonal highlight. On the curtain fixture defect MAE fell from 0.00645 to 0.00146, with a direction cosine of 0.996. The ambiguous edge was reported as unreconstructed and its pixels stayed intact.
+
+On an introduced strand over 24 MP skin, the tapered repair changed 843 pixels compared with 1,053 in the two references. The intact-context error fell from 0.00136 to 0.00066, with a slightly higher defect MAE of 0.00402 compared with 0.00387. On the photographed column, boundary-gradient error fell from 0.05989 in the pre-R14 build to 0.04216. The published natural neck trace had an absolute residual of 0.00075 in R14 compared with 0.00018 before R14. The published cheek trace retained the pre-R14 aligned-heal result.
+
+The detector covered the complete authored path in the white and window-frame controls and 92% on the curtain. Its candidate-point precision on the curtain was 9% because nearby folds also produced ridge responses. On the complex natural backlit crop the detector covered 33% of the selected trace and the directional solver declined the full repair. A separately authored, narrower correction with a verified clone donor reduced local strand contrast and preserved its protected neighbors. Detection alone changed zero pixels in the backlit, curly and loose pale-background controls.
+
+All 18 fixtures completed. The protected pixels and pixels outside the tapered support were identical to the input. On the 45 MP studio portrait, defect MAE fell from 0.00066 to 0.00034. The 45 MP clothing crop retained its existing strands around the introduced defect. The textured tree crop returned an ambiguous-structure issue and left the full stroke untouched.
+
+The 24 MP skin crop took 13.16 s at 490 MiB peak RSS before R14 and 15.10 s at 485 MiB in R14. The three 45 MP crops took 32.88–45.24 s at 899–900 MiB before R14 and 31.83–36.82 s at about 895 MiB in R14. These are single cold Linux debug CLI samples with disk caching disabled, including full-image decode and 16-bit ROI export. Fixture groups ran concurrently.
+
+The focused R7 replay used the published recipes for two flyaway, two heal and one clone case. Four cases passed. The cheek-boundary contrast miss reproduced the published result, and all 108 comparable checks were within tolerance. The qualified automatic vision worker requires macOS on Apple Silicon. R8's manual hair-boundary refinement was exercised on the backlit Linux fixture.
+
+### Upper-arm validation
+
 The upper-arm compiler checks the detected shoulder and elbow, confirmed subject laterality, observed contour and possible intersections with other subjects. It creates normal push strokes and retains its analysis ID and contour points in the adjustment. It rejects unsafe Jacobians, a moving joint, or measurements outside the accepted range. It warps visible pixels within the transition region. An edge that would need real background content from behind the subject requires manual review. A semantic preset stores no source points or mask IDs. On synchronization it resolves the role and verified regions for each photo, adapts the radius, and reuses the existing override and slot rules.
 
 The R4 real-image checks used two 6,000 × 4,000 Marina Nagasawa photographs by Bject. Published evidence derived from them uses CC BY-SA 4.0. The other-subject check used the 24 MP CC0 photograph by Praveenapraviii. The 45 MP workload used the NASA portrait by Aubrey Gemignani. [R4 fixture attribution](../spikes/retouch/r4-fixtures.json) · [R3 fixture attribution](../spikes/vision/r3-references.json)

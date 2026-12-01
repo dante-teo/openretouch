@@ -15,7 +15,7 @@ use uuid::Uuid;
 use crate::{color, model::stages, *};
 
 pub(crate) const APPLICATION_ID: u32 = 0x4f52_4554;
-pub(crate) const SCHEMA_VERSION: u32 = 11;
+pub(crate) const SCHEMA_VERSION: u32 = 12;
 pub(crate) const PHOTO_COLUMNS: &str = "id, short_id, name, source_path, mode, asset_hash, rating, flag, source_json, initial, current, raw_json";
 
 const MIGRATIONS: &[&str] = &[
@@ -67,6 +67,8 @@ const MIGRATIONS: &[&str] = &[
     "CREATE TABLE snapshot_revisions (id TEXT PRIMARY KEY REFERENCES revisions(id));",
     "CREATE TABLE style_defaults (id TEXT NOT NULL, generation INTEGER NOT NULL, record TEXT NOT NULL,
          PRIMARY KEY(id, generation));",
+    "CREATE TABLE flyaway_sets (id TEXT PRIMARY KEY, photo_id TEXT NOT NULL REFERENCES photos(id), revision_id TEXT NOT NULL REFERENCES revisions(id), record TEXT NOT NULL);
+     CREATE INDEX flyaway_sets_revision ON flyaway_sets(photo_id,revision_id);",
 ];
 
 pub struct Project {
@@ -1257,6 +1259,7 @@ mod tests {
                  DROP TABLE photo_labels;
                  DROP TABLE export_presets;
                  DROP TABLE external_preparations;
+                 DROP TABLE flyaway_sets;
                  DROP TABLE blemish_sets;
                  DROP TABLE subject_roles;
                  DROP TABLE subject_regions;

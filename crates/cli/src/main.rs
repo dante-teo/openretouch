@@ -222,6 +222,9 @@ enum SchemaName {
     Retouch,
     RetouchReport,
     DetectBlemishes,
+    DetectFlyaways,
+    FlyawayDecisions,
+    FlyawayRepairs,
     BlemishDecisions,
     BlemishRepairs,
     UpperArmReshape,
@@ -1228,6 +1231,8 @@ enum RetouchViewArg {
     Donors,
     RepairBoundary,
     RepairSeams,
+    HairResidual,
+    HairDirection,
     Landmarks,
     LowFrequency,
     HighFrequency,
@@ -1251,6 +1256,8 @@ impl From<RetouchViewArg> for RetouchView {
             RetouchViewArg::Donors => Self::Donors,
             RetouchViewArg::RepairBoundary => Self::RepairBoundary,
             RetouchViewArg::RepairSeams => Self::RepairSeams,
+            RetouchViewArg::HairResidual => Self::HairResidual,
+            RetouchViewArg::HairDirection => Self::HairDirection,
             RetouchViewArg::Landmarks => Self::Landmarks,
             RetouchViewArg::LowFrequency => Self::LowFrequency,
             RetouchViewArg::HighFrequency => Self::HighFrequency,
@@ -1267,6 +1274,11 @@ impl From<RetouchViewArg> for RetouchView {
 
 #[derive(Subcommand)]
 enum RetouchCommand {
+    /// Detect, review and repair individual flyaway paths.
+    Hair {
+        #[command(subcommand)]
+        command: HairCommand,
+    },
     /// Measure a retouch operation against its exact input stage.
     Report {
         #[command(flatten)]
@@ -1325,6 +1337,41 @@ enum RetouchCommand {
         decisions: PathBuf,
     },
     /// Heal listed accepted blemishes with explicit donor choices.
+    Repair {
+        set: Uuid,
+        #[arg(value_name = "FILE")]
+        candidates: PathBuf,
+        #[arg(long)]
+        expect_revision: Uuid,
+    },
+}
+
+#[derive(Subcommand)]
+enum HairCommand {
+    /// Detect candidate strands on a pinned native revision.
+    Detect {
+        #[command(flatten)]
+        target: Target,
+        #[arg(value_name = "FILE")]
+        parameters: PathBuf,
+    },
+    /// Read saved strand paths, context, measurements and review status.
+    Candidates { set: Uuid },
+    /// Export candidate paths and bounds over the detector input.
+    Overlay {
+        set: Uuid,
+        #[command(flatten)]
+        roi: NativeRoi,
+        #[command(flatten)]
+        output: Output,
+    },
+    /// Accept, reject or revise individual paths and widths.
+    Review {
+        set: Uuid,
+        #[arg(value_name = "FILE")]
+        decisions: PathBuf,
+    },
+    /// Apply explicitly accepted strands as individually editable operations.
     Repair {
         set: Uuid,
         #[arg(value_name = "FILE")]
@@ -1717,6 +1764,7 @@ fn capabilities() -> Capabilities {
             "liquify",
             "retouch_evidence",
             "blemish_review",
+            "flyaway_review",
             "semantic_upper_arm_reshape",
             "semantic_face_reshape",
             "semantic_waist_reshape",
@@ -1787,6 +1835,7 @@ enum Response {
     Subject(SubjectInspection),
     RetouchReport(RetouchReport),
     Blemishes(BlemishSet),
+    Flyaways(FlyawaySet),
     ExternalPreparation(ExternalPreparation),
     ExternalPreparations(Vec<ExternalPreparation>),
     ExternalCandidate(ExternalCandidate),
@@ -1845,6 +1894,9 @@ fn schema(name: SchemaName) -> Result<Response> {
         SchemaName::Retouch => schema_for!(Retouch),
         SchemaName::RetouchReport => schema_for!(RetouchReport),
         SchemaName::DetectBlemishes => schema_for!(DetectBlemishes),
+        SchemaName::DetectFlyaways => schema_for!(DetectFlyaways),
+        SchemaName::FlyawayDecisions => schema_for!(Vec<FlyawayDecision>),
+        SchemaName::FlyawayRepairs => schema_for!(Vec<FlyawayRepair>),
         SchemaName::BlemishDecisions => schema_for!(Vec<BlemishDecision>),
         SchemaName::BlemishRepairs => schema_for!(Vec<BlemishRepair>),
         SchemaName::UpperArmReshape => schema_for!(UpperArmReshape),
@@ -1934,6 +1986,33 @@ fn run(cli: Cli) -> Result<Response> {
         }
         Command::Schema { name } => schema(name),
         Command::Retouch { command } => match command {
+            RetouchCommand::Hair { command } => match command {
+                HairCommand::Detect { target, parameters } => {
+                    Ok(Response::Flyaways(open()?.detect_flyaways(
+                        &target.photo,
+                        &target.revision,
+                        read_json(&parameters)?,
+                        request,
+                    )?))
+                }
+                HairCommand::Candidates { set } => Ok(Response::Flyaways(open()?.flyaways(set)?)),
+                HairCommand::Overlay { set, roi, output } => {
+                    render(RenderInput::FlyawayEvidence { set, roi: roi.roi }, output)
+                }
+                HairCommand::Review { set, decisions } => Ok(Response::Flyaways(
+                    open()?.review_flyaways(set, read_json(&decisions)?, request)?,
+                )),
+                HairCommand::Repair {
+                    set,
+                    candidates,
+                    expect_revision,
+                } => Ok(Response::Revision(open()?.repair_flyaways(
+                    set,
+                    read_json(&candidates)?,
+                    expect_revision,
+                    request,
+                )?)),
+            },
             RetouchCommand::Report { target, operation } => Ok(Response::RetouchReport(
                 open()?.retouch_report(&target.photo, &target.revision, operation)?,
             )),

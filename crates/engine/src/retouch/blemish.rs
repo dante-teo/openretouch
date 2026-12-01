@@ -116,7 +116,7 @@ pub struct BlemishRepair {
     pub method: Option<BlemishRepairMethod>,
 }
 
-fn id(value: &[u8]) -> Uuid {
+pub(super) fn id(value: &[u8]) -> Uuid {
     let mut bytes = [0; 16];
     bytes.copy_from_slice(&blake3::hash(value).as_bytes()[..16]);
     // UUID v8 accommodates content-derived identifiers.
@@ -517,6 +517,7 @@ impl Project {
                         path: vec![BrushPoint {
                             point: candidate.point,
                             pressure: 1.0,
+                            radius: None,
                         }],
                 };
                 if groups.last().is_none_or(|(previous, _)| *previous != method) {

@@ -3,6 +3,7 @@ mod blemish;
 mod brush;
 mod contour;
 mod evidence;
+mod hair;
 pub(crate) mod harmonize;
 mod inpaint;
 mod repair;
@@ -29,6 +30,7 @@ pub use blemish::*;
 pub use brush::{Brush, BrushPoint, Stroke};
 pub use contour::{ContourGeometry, ContourMeasurement, ContourReshape, LegSegment, ReshapeRegion};
 pub use evidence::RetouchView;
+pub use hair::*;
 pub use harmonize::{
     Harmonization, HarmonizationReference, HarmonizationReport, HarmonizationSource, ReferenceTone,
     SkinDistribution, SkinReferenceReport, SkinToneDistribution,
@@ -607,6 +609,8 @@ pub struct RetouchReport {
     pub repair_quality: Option<RepairQuality>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub repair_issues: Vec<RepairIssue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hair_quality: Option<HairQuality>,
     pub warp: Option<WarpDiagnostics>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harmonization: Option<HarmonizationReport>,
@@ -663,7 +667,12 @@ impl Patch {
 }
 
 fn checked_input(op: &crate::Operation, input: &Stage) -> Result<()> {
-    let crate::Adjustment::Retouch { parameters, .. } = &op.adjustment else {
+    let crate::Adjustment::Retouch {
+        version,
+        parameters,
+        ..
+    } = &op.adjustment
+    else {
         return Ok(());
     };
     let anchor = op
@@ -671,7 +680,9 @@ fn checked_input(op: &crate::Operation, input: &Stage) -> Result<()> {
         .as_ref()
         .ok_or_else(|| invalid("retouch operation is missing its creation anchor"))?;
     if anchor.transform_id != input.transform_id
-        || (parameters.sensitive() && anchor.input_stage_key.as_ref() != Some(&input.key))
+        || (*version != 3
+            && parameters.sensitive()
+            && anchor.input_stage_key.as_ref() != Some(&input.key))
     {
         return Err(Error::new(
             ErrorCode::StaleRetouch,
@@ -1109,7 +1120,7 @@ fn make_patch(
     } else {
         0
     };
-    let scratch_per_pixel = if *version == 2 { 100 } else { 48 };
+    let scratch_per_pixel = if *version >= 2 { 100 } else { 48 };
     crate::resource::check_bytes(
         readonly + mask_memory + scratch_per_pixel * area.len() as u64 + 8 * extended.len() as u64,
     )?;
@@ -1143,7 +1154,7 @@ fn make_patch(
                 vec![]
             };
             let heal = matches!(parameters, Retouch::Heal { .. });
-            if *version == 2 {
+            if *version >= 2 {
                 let donor_masks = parameters.donor_masks();
                 let donor_size = (source.width, source.height);
                 let donor_area =
@@ -1170,6 +1181,7 @@ fn make_patch(
                     earlier,
                     strength,
                     heal,
+                    *version == 3,
                 );
             } else {
                 donors = repair::apply(
@@ -1178,7 +1190,9 @@ fn make_patch(
             }
         }
         Retouch::Inpaint { strokes } => {
-            if *version == 2 {
+            if *version == 3 {
+                hair::reconstruct(input, &mut patch, &coverage, strokes, strength);
+            } else if *version == 2 {
                 repair_v2::reconstruct(input, &mut patch, &coverage, strokes, strength);
             } else {
                 inpaint::apply(input, &mut patch, &coverage, strokes, strength)?;
@@ -1336,6 +1350,7 @@ impl Project {
             mean_oklab_chroma_delta: 0.0,
             donors: vec![],
             repair_quality: None,
+            hair_quality: None,
             repair_issues: vec![],
             warp: None,
             harmonization: harmonization
@@ -1351,9 +1366,12 @@ impl Project {
         report.donors = donors;
         report.warp = warp;
         if let Some(patch) = patch {
-            if *version == 2 && parameters.is_repair() {
+            if *version >= 2 && parameters.is_repair() {
                 report.repair_quality = Some(repair_v2::quality(&input, &patch));
                 report.repair_issues = patch.repair_issues.clone();
+            }
+            if *version == 3 {
+                report.hair_quality = Some(hair::quality(&input, &patch));
             }
             report.harmonization = patch.harmonization;
             if let Some(texture) = &mut report.texture {
