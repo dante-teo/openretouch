@@ -27,6 +27,8 @@ pub enum RetouchView {
     Landmarks,
     LowFrequency,
     HighFrequency,
+    ChromaDifference,
+    LuminanceDifference,
 }
 
 impl Project {
@@ -98,7 +100,13 @@ impl Project {
             ));
         }
         let patch = if bands.is_none() {
-            let (patch, candidates, warp) = make_patch(self, &photo, &input, op)?;
+            let (patch, candidates, warp) = make_patch(
+                self,
+                &photo,
+                &input,
+                op,
+                revision.graph.operation_strength(op),
+            )?;
             geometry = warp.and_then(|result| result.anatomy);
             if view == RetouchView::Landmarks && geometry.is_none() {
                 return Err(Error::new(
@@ -211,6 +219,17 @@ impl Project {
                             .fold(0.0, f32::max);
                         let intensity = (8.0 * amount).clamp(0.0, 1.0);
                         [intensity, intensity * intensity * 0.4, 0.0, 1.0]
+                    }
+                    RetouchView::ChromaDifference => {
+                        let [_, a, b] = crate::adjustment::oklab(rgb(before));
+                        let [_, c, d] = crate::adjustment::oklab(rgb(after));
+                        grayscale(((a - c).hypot(b - d) * 20.0).min(1.0))
+                    }
+                    RetouchView::LuminanceDifference => {
+                        let delta = (crate::adjustment::luminance(rgb(after))
+                            - crate::adjustment::luminance(rgb(before)))
+                            * 12.0;
+                        [delta.clamp(0.0, 1.0), 0.0, (-delta).clamp(0.0, 1.0), 1.0]
                     }
                     RetouchView::Displacement => {
                         let scale = match parameters {

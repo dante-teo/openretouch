@@ -13,6 +13,28 @@ from unittest.mock import Mock, patch
 import numpy as np
 
 from benchmark import CASES, Source, case_record, run_case, sample_protections
+from validate_harmonization import check_correction
+
+
+class HarmonizationValidationTests(unittest.TestCase):
+    def test_pinned_neck_edit_must_move_toward_its_reference(self):
+        measurements = {"delta_ab_mean": 0, "chroma_distance_before": .021,
+                        "chroma_distance_after": .021}
+        with self.assertRaisesRegex(RuntimeError, "too little chromatic change"):
+            check_correction("neck-chroma", measurements)
+        measurements["delta_ab_mean"] = .009
+        with self.assertRaisesRegex(RuntimeError, "swatch distance"):
+            check_correction("neck-chroma", measurements)
+        measurements["chroma_distance_after"] = .013
+        check_correction("neck-chroma", measurements)
+
+    def test_balanced_and_mixed_light_cases_have_different_bounds(self):
+        check_correction("balanced-freckles", {"delta_ab_mean": 0})
+        check_correction("mixed-light", {"delta_ab_mean": .002})
+        with self.assertRaisesRegex(RuntimeError, "already balanced skin"):
+            check_correction("balanced-freckles", {"delta_ab_mean": .002})
+        with self.assertRaisesRegex(RuntimeError, "original lighting colors"):
+            check_correction("mixed-light", {"delta_ab_mean": .009})
 
 
 class CaseReportingTests(unittest.TestCase):

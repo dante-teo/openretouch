@@ -438,9 +438,13 @@ fn operation_mask_ids(op: &Operation) -> Vec<Uuid> {
         parameters: Retouch::Skin { correction },
         ..
     } = &op.adjustment
-        && let Some(SkinReference::Region { mask }) = correction.reference()
     {
-        ids.push(*mask);
+        if let Some(SkinReference::Region { mask }) = correction.reference() {
+            ids.push(*mask);
+        }
+        if let Some(settings) = correction.harmonization() {
+            ids.extend(settings.reference_masks().flat_map(LocalMask::ids));
+        }
     }
     ids
 }

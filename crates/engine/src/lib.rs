@@ -61,7 +61,7 @@ pub use retouch::*;
 pub use review::*;
 pub use sampling::{
     ColorStatistics, Distribution, Mask, MatchProvenance, MatchSettings, NamedSample,
-    ReferenceImage, SampleInput, SampleRegion, SampleSpace,
+    ReferenceImage, SampleInput, SampleRegion, SampleSpace, SkinSampleProfile,
 };
 
 pub use selection::*;

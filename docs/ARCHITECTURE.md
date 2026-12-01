@@ -510,3 +510,53 @@ The full replay with R8 settings verified all 34 fixture checksums and completed
 The full comparison flagged one sharpening render at 1.177 s against the saved 0.927 s baseline. Five alternating pairs on the same fixture produced median times of 1.160 s with an archived pre-fix R9 binary and 1.128 s with the fixed binary. The targeted measurements stayed within the benchmark's timing tolerance.
 
 The CLI regressions cover cached scans with missing or corrupt masks, a final evidence panel with a missing later patch, masked detail at the memory limit, overlapping intent references, and source ROI filtering after Liquify. The workspace tests, benchmark tests, R3 vision validator and six documented workflows also passed.
+
+## R11 skin harmonization
+
+The `harmonize_v2` correction runs in the existing source-grid skin retouch pass. Earlier correction tags continue to identify their original operators. The renderer takes bounded samples from the working image and previously verified coverage. The reference profile records OKLab L and exposure-normalized a/L and b/L percentiles within three brightness bands. It omits translucent pixels, very dark pixels and near-specular samples, then discards chromatic outliers around each band's median. A saved profile can be used without reopening its source. The caller selects clean swatches, including masks that exclude makeup or accessories. When saving a swatch with an inline mask, sampling follows the covered, eligible pixels and thins the retained samples to keep memory bounded. A narrow mask can supply a reference even when it falls between full-image grid columns.
+
+The edit combines spatial cell medians and a broader tonal estimate. A smooth, luminance-aware interpolation gives more weight to nearby cells lit similarly to the pixel. The renderer applies a bounded hue rotation and chroma offset to the original color, preserving fine local variation. A small color difference receives near-zero correction. Optional luminance correction uses a bounded exposure gain based on the reference midtones. By default the renderer restores the original linear Rec.2020 luminance after the OKLab edit. If luminance restoration takes the requested chromatic move past the limit, the renderer searches for the largest step within the limit. That lets the correction reach the limit smoothly across soft masks and changes in strength. To retain luminance and sRGB export headroom, it backs off along the linear RGB correction segment when a channel would move outside the allowed range. Pixels already outside the sRGB range can retain their original excursion. No new sampling support extends past the zero-coverage mask boundary or through hard protections.
+
+The spatial grid and sampling buffers are bounded. An optional native-pixel distance field tapers the correction inside the reviewed mask and its protection holes. Other subjects require their own masks and references. The reference recipe survives in the graph after synchronization, with verified region mask IDs resolved per photo. Reapplying it from the same preset edition keeps the slot and per-photo overrides. Before reusing a scan, R9 verifies the target, exclusion, and protection mask files for every active harmonization reference. Downstream scans also check these files when a cached input raster would otherwise bypass them. This approach draws on [Capture One’s independent skin uniformity controls](https://support.captureone.com/hc/en-us/articles/360002596077-Color-Editor-Skin-Tone), [its same-region normalization workflow](https://support.captureone.com/hc/en-us/articles/360002597998-The-Normalize-tool-overview), and [the W3C definition of OKLab](https://www.w3.org/TR/2024/CRD-css-color-4-20240213/#ok-lab).
+
+### Replay the photographic comparison
+
+Build the current CLI in release mode. Use the v0.3.0 reference CLI and checksummed originals from the [R7 instructions](#r7-photographic-quality-benchmark). Supply a local vision configuration to exercise per-photo R8 mask refinement, R9 review and R10 style integration on two additional bindings.
+
+```sh
+"$benchmark_python" spikes/benchmark/validate_harmonization.py \
+  --baseline /path/to/v0.3.0/openretouch --cli target/release/openretouch \
+  --fixtures target/r7-fixtures --vision-config target/r8-vision.json \
+  --output target/r11-photo-validation
+```
+
+R7's two pinned neck recipes keep their original strength, reference, protection, target and feather settings. The added cases compare R7's uniform reference match with R11 on authored masks around the chest, shoulder and upper arm, cheek redness, mixed light, makeup and jewelry, a portrait with two people, and a balanced patch of freckled skin. R7's operator uses the first authored swatch. R11 can also use the additional swatches and their assigned tones. For each case the runner saves full-image context, native before/after pixels, mask and color-change maps, reference distributions, protected and out-of-mask pixel counts, and timing and peak RSS for the first edited crop with a warm input stage. The color-distance score uses the average of the authored swatches. Use it alongside the images because the intended correction under mixed light can differ across tonal bands. The runner requires measurable movement on correction cases and a minimum reduction in swatch distance on the two pinned neck cases. Mixed light has its own upper bound on color movement, and the balanced control allows zero movement.
+
+### Measured results
+
+The focused replay of the two R7 neck cases matched the immutable baseline within tolerance for all 44 evaluated checks. The two legacy `chroma_match` recipes also matched the R7 release pixel for pixel at 16-bit output with the current CLI.
+
+| Case | Original color distance to swatches | R7 final distance | R11 final distance | Boundary color step, R7 → R11 |
+| --- | ---: | ---: | ---: | ---: |
+| Neck with hard mask | 0.02131 | 0.00839 | 0.01313 | 0.013138 → 0.000033 |
+| Neck with 18 px feather | 0.01983 | 0.01052 | 0.01328 | 0.003454 → 0.000028 |
+| Chest in directional light | 0.01533 | 0.00569 | 0.01102 | 0.010006 → 0.000007 |
+| Shoulder and upper arm | 0.01753 | 0.00287 | 0.01095 | 0.015802 → 0.000006 |
+| Mixed light | 0.01045 | 0.01779 | 0.01196 | 0.007652 → 0.000010 |
+| Balanced freckles | 0.00111 | 0.00103 | 0.00074 | 0.000412 → 0.000005 |
+
+The boundary measure is the 95th percentile of the change in the OKLab chromatic step across the authored target and protection edges. Native review showed that the hard neck oval was markedly reduced, and that the warmth and shadow structure of the mixed-light portrait held. The color changes were subtle at full-image scale. R7 finished closer to the swatch average in six of the nine cases. R11 reduced the original mismatch in eight cases and retained a slightly larger distance than the original under mixed light, where the single average combines two deliberately different lighting zones.
+
+R11 changed zero of the 2,531,667 sampled hard-protected pixels and zero sampled pixels outside the masks. No new sRGB clipping was measured at 16-bit output. The directional chest case had 45 newly clipped highlights in R7. Across the nine cases, mean working luminance drift stayed below 0.000000017. Fine luminance texture differed by less than 0.003% from the source. The width of the central chromatic distribution was 79%–105% of the source width, depending on the edit. The balanced control's mean chromatic change was 0.00038 OKLab.
+
+The paired warm-input native crop measurements took a median 7.3% longer for R11, with up to 2.48 MiB more peak process RSS. These single runs on the same macOS 27.0.1 arm64 host include CLI and encoding time. A current-revision-only package retained the neck reference masks and reproduced the restored crop exactly.
+
+The final two-photo style run used separately bound masks and cheek references, R8 boundaries, and hard hair, clothing and accessory protections. Reducing group strength reduced the measured color change on both photos. Zero strength reproduced the native originals exactly. Reapplication kept the existing revisions, including a photo-local operation override, with the vision worker offline. R9 reported no sampled hard-protection or outside-mask changes. It still flagged incomplete coverage near a loose-hair boundary and a protected shoulder transition. The native panels show that some stray strands fall within partial skin coverage, so complex overlaps still need a reviewed mask.
+
+### Verification after the review fixes
+
+The workspace passed 80 Rust tests and 17 Python benchmark tests, including regressions for a smooth chroma limit, missing or corrupt reference masks, narrow masked swatches, and a benchmark that rejects an ineffective correction. The nine R11 photo cases and two-photo style check passed again. All 36 rendered crops and evidence PNGs examined in the rerun matched the previous post-fix run byte for byte. The standalone R9 review and R10 style suites also passed, with eight cases and eight portraits respectively.
+
+The full R7 replay verified all 34 fixture checksums. It passed 31 of 36 cases and reproduced the five [documented quality misses](#verification-after-the-r8-review-fixes). The historical v0.3.0 comparison flagged 11 vision timing measurements, all of which were also above the historical tolerances when replayed with the installed v0.7.0 CLI.
+
+The matched v0.7.0 comparison flagged landmark and total worker time on the red-flyaway case. Across three alternating pairs using the same fixture, worker and settings, median landmark time was 762 ms on v0.7.0 and 760 ms on the fixed build. Median total worker time was 2,269 ms and 2,265 ms respectively. Replay this comparison with the [R7 benchmark runner](#run-and-compare) and `--case mask-red-flyaway-boundary`, using a fresh output directory for each run.

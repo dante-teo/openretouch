@@ -106,7 +106,7 @@ Use `styles create NAME PHOTO --operations OP_A,OP_B --expect-revision REV` to g
 
 First registration requires both the requested preset edition and the latest edition to support style strength. For example, if the latest edition adds a composition adjustment, `styles apply STYLE PHOTO --edition 1` can reject the registration with `unsupported`. You can still apply that composition edition through `presets apply`. Use a separate preset UUID to keep that recipe and register a photographic style alongside it.
 
-A style supports exposure, tone, curves, white balance, levels, color, grading, reference-match parameters, detail, and masked versions of photographic operations. Geometry, lens corrections, retouch, and external patches stay individually editable in the same graph. A style has its own enabled state. Its strength is a fraction from `0` (bypass) to `1` (authored appearance). A photo override wins over its saved shared setting. An active operation then uses its own strength times the effective group strength. Exposure blends in stops, detail scales the filter amount, and the other photographic operators blend their computed color result. Curve points, temperatures, filter radii, and mask geometry keep their authored values.
+A style supports exposure, tone, curves, white balance, levels, color, grading, reference matching, detail, masked photographic operations, and semantic skin harmonization. For harmonization, import a preset with per-photo target and reference regions, then apply it as a style. Geometry, lens corrections and other retouch tools stay individually editable in the same graph. A style has its own enabled state. Its strength is a fraction from `0` (bypass) to `1` (authored appearance). A photo override wins over its saved shared setting. An active operation then uses its own strength times the effective group strength. Exposure blends in stops, detail scales the filter amount, and the other photographic operators blend their computed color result. Curve points, temperatures, filter radii, and mask geometry keep their authored values.
 
 Resolve and verify one subject role per photo before synchronizing localized slots. A preset can specify `"semantic":{"target":{"role":"portrait","region":"person"}}` on a photographic item. For `background` or `foreground`, set `"accept_proposals":true` to use scene segmentation from the analysis associated with that role. Review the resulting masks on every photo. To reuse a masked edit captured from a source photo, pass `--slots FILE` to `styles create` with entries from `schema style-capture`. Each entry names an `operation` and can supply a `semantic` binding for other photographs. The source keeps its existing photo-specific mask when shared parameters change. A captured masked slot without a portable binding needs that saved local mask. Add a binding in a new edition before applying that slot elsewhere.
 
@@ -367,7 +367,7 @@ Resolve a subject and the intended skin region, then review its mask. Supply `ma
 | `inpaint` | Supply `strokes` with radii of 0.5–8 pixels. This reconstructs a small smooth area using the visible pixels around the path. Transparency, strong boundaries and non-convergence require review. Use checked donor healing for detailed texture. |
 | `dodge`, `burn` | Use a positive `ev` up to 4, `strokes` or a mask, and an optional soft `luminance:[low,high]` gate in linear Rec.2020 luminance. Use an empty stroke array for mask-only work. Positive EV rolls off in highlights. |
 | `frequency` | `settings` includes `radius` (1–64 source px), `smoothing` (0–1, default 0), `texture` (0–2, default 1), and signed `low_oklab` offsets. Low frequencies are edge-aware. The signed residual carries the fine texture. With defaults, recombination is bit-exact in the working raster. Use the low and high views to choose the scale at native resolution. |
-| `skin` | Supply `correction` with `type` such as `chroma_match`, `redness_reduce`, `tone_even`, `texture_recover`, `smooth`, `brighten` or `saturation`. For chroma matching, use a local `region` reference mask, a `named_sample` (from any supported photo or reference asset), or explicit `oklab` statistics. This control limits the chroma shift and holds linear luminance. Give each independently lit skin region its own mask and strength. |
+| `skin` | Supply `correction` with `type` such as `harmonize_v2`, `chroma_match`, `redness_reduce`, `tone_even`, `texture_recover`, `smooth`, `brighten` or `saturation`. For chroma matching, use a local `region` reference mask, a `named_sample` (from any supported photo or reference asset), or explicit `oklab` statistics. This control limits the chroma shift and holds linear luminance. Give each independently lit skin region its own mask and strength. |
 | `liquify` | Ordered `strokes` contain a `mode` and `stroke`. Push uses a path or a single point with an explicit forward `vector`. Pinch and bulge can use points or paths. Restore and smooth edit the preceding field within this operation. Set `max_displacement` in pixels and review the field. A footprint outside influence, excessive stretching or an invalid Jacobian returns `retouch_needs_review`. |
 
 To detect blemishes, give `retouch detect PHOTO FILE` a verified `masks` object, `max_radius` (2–32 px), `threshold` (0.003–0.2 Oklab local contrast), `limit` (1–200) and optional native `roi`. Read the proposed coordinates and UUIDs via `retouch candidates SET`. Use `retouch candidate-overlay SET --roi X,Y,W,H -o candidates.png` to inspect them on the exact detector input. Amber, green and red indicate unreviewed, accepted and rejected respectively. The detector reports local redness and dark or bright spots, including some normal marks. After checking the source crop, record decisions with `retouch review SET FILE`, where the file contains an array of `{"candidate":"UUID","status":"accepted"}` or rejected entries and an optional group UUID. Run `retouch repair SET FILE --expect-revision REV` with an array of explicitly accepted candidate IDs and donor choices. This adds a revisioned heal operation whose stroke IDs are the candidate IDs.
@@ -379,6 +379,49 @@ openretouch --json --project session.orp retouch inspect PHOTO OP --revision REV
 ```
 
 For a qualified arm contour, use `schema upper-arm-reshape` and `retouch upper-arm PHOTO FILE --expect-revision REV`. Confirm the subject's anatomical side and verify the visible contour at native resolution. Supply the subject UUID, side, one to five confirmed contour points, inward distance in source pixels, brush radius, and a reviewed transition mask. Protect attachments, straps, jewelry, nearby people and background lines. Choose a different contour or stop when a landmark is occluded, when another subject overlaps the influence, or when the exposed background would need hidden detail. The command records standard editable push strokes, runs the same deformation checks as manual liquify, and reports actual contour movement and joint motion. Use `--view landmarks` to see authored contour points in red and their measured positions in green.
+
+### Harmonize skin color
+
+Use `correction.type:"harmonize_v2"` for a spatial color correction on a reviewed skin mask. The saved `chroma_match` and other existing correction types retain their version 1 behavior. Work on one subject at a time. Use separately reviewed masks and references for differently lit areas of the face, neck, chest, shoulders, or arms. For adjacent areas under similar light, use one combined mask to avoid fading each side of a shared border. Refine the mask before adding the operation, and apply hard protection wherever makeup, straps, jewelry, hair or another person must remain exact.
+
+```json
+{
+  "type": "retouch",
+  "masks": {
+    "target": "NECK_MASK_UUID",
+    "protections": [{"mask": "STRAP_MASK_UUID", "mode": "hard", "strength": 1}]
+  },
+  "parameters": {
+    "tool": "skin",
+    "correction": {
+      "type": "harmonize_v2",
+      "settings": {
+        "references": [
+          {"source": {"type": "region", "masks": {"target": "CHEEK_MASK_UUID"}}, "weight": 0.75},
+          {"source": {"type": "named_sample", "id": "SAMPLE_UUID"}, "weight": 0.25,
+           "tone": "midtones"}
+        ],
+        "hue": 1,
+        "chroma": 0.85,
+        "luminance": 0,
+        "scale": 96,
+        "limit": 0.035,
+        "transition": 18,
+        "shadow_protection": 1,
+        "highlight_protection": 1
+      }
+    }
+  }
+}
+```
+
+- Use `op add ... --strength` for overall amount. `hue` and `chroma` set the amount of color-angle and color-intensity correction independently. These strengths and `luminance` are in 0–1. The luminance default of 0 holds linear Rec.2020 brightness. A positive setting applies a gentle exposure match from the midtone reference while retaining light and shadow structure.
+- `scale` controls the spatial neighborhood in source pixels (8–1024). `limit` caps the chromatic move in OKLab a/b (0–0.12). `transition` softens the edit inside the existing mask and around hard protection (0–128 source pixels). It can be zero when the saved transition already fits the photo. `shadow_protection` and `highlight_protection` each default to 1 and taper strength at luminance extremes.
+- A reference can be a local `region` with exclusions and protection, a `named_sample`, an explicit `oklab` triplet, or `{"type":"target"}` to use the current photo's own target distribution. With omitted settings, the default uses that last source to reduce local casts. Use `samples save` to capture a named swatch from a pinned photo revision or imported reference. Sample clean skin and exclude makeup and other features in the sample region. Use `tone:"auto"` to use all available bands, or choose `shadows`, `midtones`, or `highlights` to route a swatch to a specific band. Weights are relative within each band. Masked swatches sample covered pixels directly. Earlier samples without a skin profile use their stored color anchor. Resave a swatch with an empty distribution to rebuild its tonal statistics from the source.
+- Run `retouch report PHOTO OP --revision REV` for the settings, effective strength and scale, reference and target statistics, gamut-limited pixel count, unresolved areas, and measured working-space changes. Each distribution gives L, a/L and b/L percentiles. A reference with too few eligible samples is identified in the report. A target without enough eligible pixels is left untouched.
+- Run `retouch inspect PHOTO OP --revision REV --roi X,Y,W,H --view VIEW -o NEW.png` for native `compare`, `effect`, `chroma-difference` or `luminance-difference`. The chroma map's linear gray reaches full scale at 0.05 OKLab a/b delta. The luminance map marks brighter pixels in red and darker pixels in blue at 12× gain. Use `review batch` with a reviewed coverage intent to look for missed skin or boundary leakage. Adjust the mask or add local curves, color edits or an external patch as needed.
+
+An imported semantic preset can reuse `target` or explicit `oklab` references. For a fresh reference on each photo, use `{"type":"semantic","region":{"role":"client","region":"cheeks"}}` inside a reference's `source`. Bind reviewed target and reference regions to the role on each photo before running `presets synchronize` or `styles apply`. Synchronization saves the bound mask IDs per photo, scales the spatial settings to the target, and keeps local overrides under the existing rules. The style strength multiplies the operation strength. Reapplying the preset updates its existing slot. See the [photographic validation](ARCHITECTURE.md#r11-skin-harmonization).
 
 ### Reshape a face, waist or leg contour
 

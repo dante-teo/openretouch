@@ -182,9 +182,10 @@ fn validate_adjustment(adjustment: &Adjustment) -> Result<()> {
         Adjustment::Exposure { .. }
         | Adjustment::Photographic { .. }
         | Adjustment::Localized { .. } => Ok(()),
+        Adjustment::Retouch { parameters, .. } if parameters.harmonization().is_some() => Ok(()),
         _ => Err(Error::new(
             ErrorCode::Unsupported,
-            "style strength is supported for exposure and global or masked photographic adjustments; this operation has no style strength semantics",
+            "style strength supports exposure, photographic adjustments and spatial skin harmonization",
         )),
     }
 }
@@ -458,6 +459,12 @@ impl Project {
                     ));
                 }
                 let (adjustment, masked) = match &op.adjustment {
+                    Adjustment::Retouch { .. } => {
+                        return Err(Error::new(
+                            ErrorCode::Unsupported,
+                            "author harmonization with semantic targets and references in a preset, then use styles apply",
+                        ));
+                    }
                     Adjustment::Localized { version, parameters, .. }
                     | Adjustment::Photographic {
                         version,

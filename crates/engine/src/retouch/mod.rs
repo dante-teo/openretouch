@@ -3,6 +3,7 @@ mod blemish;
 mod brush;
 mod contour;
 mod evidence;
+pub(crate) mod harmonize;
 mod inpaint;
 mod repair;
 mod reshape;
@@ -26,6 +27,10 @@ pub use blemish::*;
 pub use brush::{Brush, BrushPoint, Stroke};
 pub use contour::{ContourGeometry, ContourMeasurement, ContourReshape, LegSegment, ReshapeRegion};
 pub use evidence::RetouchView;
+pub use harmonize::{
+    Harmonization, HarmonizationReference, HarmonizationReport, HarmonizationSource, ReferenceTone,
+    SkinDistribution, SkinReferenceReport, SkinToneDistribution,
+};
 pub use repair::{Donor, DonorSource, RepairStroke};
 pub use reshape::{
     AnatomyGeometry, AnatomyMeasurement, ArmGeometry, ArmMeasurement, BodySide, UpperArmReshape,
@@ -72,6 +77,23 @@ pub enum Retouch {
 }
 
 impl Retouch {
+    pub(crate) fn harmonization(&self) -> Option<&Harmonization> {
+        match self {
+            Self::Skin { correction } => correction.harmonization(),
+            _ => None,
+        }
+    }
+
+    fn render_strength(&self, op: &crate::Operation, effective_strength: f64) -> f64 {
+        if !op.enabled {
+            0.0
+        } else if self.harmonization().is_some() {
+            effective_strength
+        } else {
+            op.strength
+        }
+    }
+
     pub(crate) fn validate(&self, masks: Option<&LocalMask>) -> Result<()> {
         match self {
             Self::Clone { strokes, .. } | Self::Heal { strokes, .. } => {
@@ -524,6 +546,8 @@ pub struct RetouchReport {
     pub mean_oklab_chroma_delta: f64,
     pub donors: Vec<DonorCandidate>,
     pub warp: Option<WarpDiagnostics>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harmonization: Option<HarmonizationReport>,
 }
 
 struct Patch {
@@ -531,6 +555,7 @@ struct Patch {
     pixels: Vec<Pixel>,
     ink: Vec<f32>,
     field: Option<Vec<[f32; 2]>>,
+    harmonization: Option<HarmonizationReport>,
 }
 
 impl Patch {
@@ -547,6 +572,7 @@ impl Patch {
             pixels,
             ink: vec![0.0; area.len()],
             field: None,
+            harmonization: None,
         }
     }
 
@@ -700,6 +726,19 @@ pub(crate) fn check_dependencies(
             _ => {}
         }
     }
+    if let Some(settings) = parameters.harmonization() {
+        for reference in settings.active_references() {
+            match &reference.source {
+                HarmonizationSource::Region { masks } => {
+                    check_masks(&project.db, photo, masks, stages)?;
+                }
+                HarmonizationSource::NamedSample { id } => {
+                    project.named_sample(*id)?;
+                }
+                _ => {}
+            }
+        }
+    }
     if let Some(DonorSource::Revision { photo_id, .. }) = parameters.donor_source() {
         let source = project.photo(&photo_id.to_string())?;
         project.open_verified_source(&source)?;
@@ -755,6 +794,26 @@ pub(crate) fn validate_refs(
             }
             other => other.into(),
         })?;
+    }
+    if let Some(settings) = parameters.harmonization() {
+        for reference in settings.active_references() {
+            match &reference.source {
+                HarmonizationSource::Region { masks } => {
+                    for id in masks.ids() {
+                        crate::selection::check_photo(&crate::selection::mask_in(db, id)?, photo)?;
+                    }
+                }
+                HarmonizationSource::Semantic { .. } => {
+                    return Err(invalid(
+                        "semantic skin references belong in a semantic preset",
+                    ));
+                }
+                HarmonizationSource::NamedSample { id } => {
+                    crate::sampling::named_sample_in(db, *id)?;
+                }
+                _ => {}
+            }
+        }
     }
     if let Retouch::Skin { correction } = parameters {
         match correction.reference() {
@@ -871,6 +930,7 @@ fn make_patch(
     photo: &crate::Photo,
     input: &Raster,
     op: &crate::Operation,
+    effective_strength: f64,
 ) -> Result<(Option<Patch>, Vec<DonorCandidate>, Option<WarpDiagnostics>)> {
     let crate::Adjustment::Retouch {
         parameters, masks, ..
@@ -880,7 +940,8 @@ fn make_patch(
             "the requested operation is not a retouch operation",
         ));
     };
-    if !op.enabled || op.strength == 0.0 {
+    let strength = parameters.render_strength(op, effective_strength) as f32;
+    if strength == 0.0 {
         return Ok((None, vec![], None));
     }
     let size = (input.width, input.height);
@@ -932,7 +993,6 @@ fn make_patch(
     )?;
     let coverage = weights(project, masks.as_ref(), extended, size)?;
     let mut patch = Patch::new(input, area);
-    let strength = op.strength as f32;
     let mut donors = vec![];
     let mut warp = None;
     match parameters {
@@ -1014,8 +1074,9 @@ pub(crate) fn apply(
     photo: &crate::Photo,
     raster: &mut Raster,
     op: &crate::Operation,
+    effective_strength: f64,
 ) -> Result<()> {
-    let (patch, _, _) = make_patch(project, photo, raster, op)?;
+    let (patch, _, _) = make_patch(project, photo, raster, op, effective_strength)?;
     if let Some(patch) = patch {
         patch.publish(raster);
     }
@@ -1027,12 +1088,13 @@ pub(crate) fn review_patch(
     photo: &crate::Photo,
     input: &Raster,
     op: &crate::Operation,
+    effective_strength: f64,
 ) -> Result<(
     Option<crate::review::ReviewPatch>,
     Vec<DonorCandidate>,
     Option<WarpDiagnostics>,
 )> {
-    let (patch, donors, warp) = make_patch(project, photo, input, op)?;
+    let (patch, donors, warp) = make_patch(project, photo, input, op, effective_strength)?;
     let patch = patch.map(|p| {
         let area = p.area.into();
         crate::review::ReviewPatch {
@@ -1069,17 +1131,25 @@ impl Project {
                 )
             })?;
         let op = &revision.graph.operations[index];
-        let crate::Adjustment::Retouch { version, .. } = op.adjustment else {
+        let crate::Adjustment::Retouch {
+            version,
+            parameters,
+            ..
+        } = &op.adjustment
+        else {
             return Err(invalid(
                 "the requested operation is not a retouch operation",
             ));
         };
         let stages = crate::model::stages(&photo, &revision.graph)?;
+        let harmonization = parameters.harmonization();
+        let effective_strength = revision.graph.operation_strength(op);
+        let strength = parameters.render_strength(op, effective_strength);
         let mut report = RetouchReport {
             photo_id: photo.id,
             revision_id: revision.id,
             operation_id: operation,
-            version,
+            version: *version,
             input_stage: index,
             input_stage_key: stages[index].key.clone(),
             enabled: op.enabled,
@@ -1091,16 +1161,19 @@ impl Project {
             mean_oklab_chroma_delta: 0.0,
             donors: vec![],
             warp: None,
+            harmonization: harmonization
+                .map(|settings| HarmonizationReport::empty(settings, strength as f32)),
         };
-        if !op.enabled || op.strength == 0.0 {
+        if strength == 0.0 {
             return Ok(report);
         }
         check_dependencies(self, &photo, op, &stages[..=index])?;
         let (input, _) = self.render_prefix_scaled(&photo, revision.clone(), index, None)?;
-        let (patch, donors, warp) = make_patch(self, &photo, &input, op)?;
+        let (patch, donors, warp) = make_patch(self, &photo, &input, op, effective_strength)?;
         report.donors = donors;
         report.warp = warp;
         if let Some(patch) = patch {
+            report.harmonization = patch.harmonization;
             report.support = Some(patch.area.into());
             let mut affected = None;
             let mut chroma = 0.0;

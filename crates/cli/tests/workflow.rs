@@ -4535,3 +4535,320 @@ fn review_masked_detail_budgets_the_input_output_and_blur() {
         "{enough}"
     );
 }
+
+#[test]
+fn harmonization_preserves_light_mask_protection_and_saved_reference_provenance() {
+    use serde_json::json;
+
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path();
+    let project = root.join("skin.orp");
+    let source = root.join("input.png");
+    image::RgbImage::from_fn(208, 112, |x, y| {
+        let light = (y / 5) as u8;
+        let pore = ((x * 17 + y * 7) % 5) as u8;
+        if x >= 160 {
+            image::Rgb(match x {
+                160..=164 => [255, 255, 248],
+                165..=168 => [2, 2, 2],
+                169..=173 => [185, 85, 192],
+                _ => [169 + light + pore, 126 + light, 92 + light],
+            })
+        } else if x < 85 {
+            image::Rgb([171 + light + pore, 99 + light, 99 + light])
+        } else {
+            image::Rgb([170 + light + pore, 114 + light, 102 + light])
+        }
+    })
+    .save(&source)
+    .unwrap();
+    ok(&project, &["project", "create"]);
+    let imported = ok(&project, &["import", as_path(&source)]);
+    let id = as_str(&imported[0]["short_id"]);
+    let temp = root.join("parameters.json");
+    let mask = |x, y, width, height| {
+        json_file(
+            &temp,
+            json!({"definition":{"type":"rectangle",
+            "rect":{"x":x,"y":y,"width":width,"height":height}}}),
+        );
+        ok(&project, &["masks", "resolve", id, as_path(&temp)])["mask"]["id"].clone()
+    };
+    let target = mask(10, 8, 132, 96);
+    let protection = mask(49, 38, 25, 21);
+    let input = root.join("sample-input.json");
+    json_file(
+        &input,
+        json!({"type":"photo","photo":id,"revision":{"type":"original"}}),
+    );
+    let region = root.join("sample-region.json");
+    json_file(
+        &region,
+        json!({"type":"rectangle","rect":{"x":160,"y":10,"width":44,"height":90}}),
+    );
+    let sample = ok(
+        &project,
+        &[
+            "samples",
+            "save",
+            "Cheek",
+            "--input",
+            as_path(&input),
+            "--region",
+            as_path(&region),
+            "--space",
+            "srgb",
+        ],
+    );
+    let profile = &sample["skin_profile"]["distribution"];
+    assert!(
+        profile["rejected_outliers"].as_u64().unwrap() > 50,
+        "{profile}"
+    );
+    assert!(
+        profile["eligible_samples"].as_u64().unwrap() < 44 * 90,
+        "{profile}"
+    );
+    for band in ["shadows", "midtones", "highlights"] {
+        assert!(profile[band]["median"].is_array(), "{profile}");
+    }
+    json_file(
+        &temp,
+        json!({
+            "type":"retouch",
+            "masks":{"target":target,"protections":[{"mask":protection,"mode":"hard","strength":1.0}]},
+            "parameters":{"tool":"skin","correction":{"type":"harmonize_v2","settings":{
+                "scale":28,"transition":12,"limit":0.045,"references":[
+                    {"source":{"type":"named_sample","id":sample["id"]},"weight":0.8},
+                    {"source":{"type":"oklab","value":[0.63,0.037,0.055]},"tone":"midtones","weight":0.2}
+                ]
+            }}}
+        }),
+    );
+    let adjustment: Value = serde_json::from_slice(&fs::read(&temp).unwrap()).unwrap();
+    let edit = ok(
+        &project,
+        &[
+            "op",
+            "add",
+            id,
+            "--parameters",
+            as_path(&temp),
+            "--strength",
+            "0.7",
+        ],
+    );
+    let op = as_str(&edit["graph"]["operations"][0]["id"]);
+    let report = ok(&project, &["retouch", "report", id, op]);
+    assert!(
+        report["changed_pixels"].as_u64().unwrap() > 4_000,
+        "{report}"
+    );
+    assert!(
+        report["mean_absolute_luminance_delta"].as_f64().unwrap() < 1e-6,
+        "{report}"
+    );
+    assert_eq!(
+        report["harmonization"]["effective_operation_strength"],
+        0.7_f32
+    );
+    assert_eq!(
+        report["harmonization"]["references"][0]["distribution"],
+        *profile
+    );
+    let render = |revision: &str, name: &str| {
+        let path = root.join(name);
+        ok(
+            &project,
+            &[
+                "inspect",
+                "image",
+                id,
+                "--revision",
+                revision,
+                "--bits",
+                "16",
+                "-o",
+                as_path(&path),
+            ],
+        );
+        image::open(path).unwrap().into_rgb16()
+    };
+    let before = render("original", "before.png");
+    let after = render("current", "after.png");
+    assert_ne!(before.get_pixel(30, 25), after.get_pixel(30, 25));
+    for (x, y, pixel) in before.enumerate_pixels() {
+        if !(10..142).contains(&x)
+            || !(8..104).contains(&y)
+            || (49..74).contains(&x) && (38..59).contains(&y)
+        {
+            assert_eq!(pixel, after.get_pixel(x, y), "unwanted change at {x},{y}");
+        }
+    }
+    for view in [
+        "compare",
+        "effect",
+        "chroma-difference",
+        "luminance-difference",
+    ] {
+        let path = root.join(format!("{view}.png"));
+        ok(
+            &project,
+            &[
+                "retouch",
+                "inspect",
+                id,
+                op,
+                "--view",
+                view,
+                "--roi",
+                "0,0,208,112",
+                "--bits",
+                "16",
+                "-o",
+                as_path(&path),
+            ],
+        );
+        let image = image::open(path).unwrap();
+        assert_eq!(image.height(), 112);
+    }
+    let mut light_only = adjustment;
+    let settings = &mut light_only["parameters"]["correction"]["settings"];
+    settings["hue"] = json!(0);
+    settings["chroma"] = json!(0);
+    settings["luminance"] = json!(1);
+    json_file(&temp, light_only);
+    ok(
+        &project,
+        &["op", "update", id, op, "--parameters", as_path(&temp)],
+    );
+    let light = ok(&project, &["retouch", "report", id, op]);
+    assert!(
+        light["mean_absolute_luminance_delta"].as_f64().unwrap() > 0.001,
+        "{light}"
+    );
+    assert_eq!(light["harmonization"]["settings"]["luminance"], 1.0);
+    assert_eq!(render(as_str(&edit["id"]), "pinned.png"), after);
+}
+
+#[test]
+fn narrow_masked_skin_swatch_is_saved_between_full_image_grid_columns() {
+    use serde_json::json;
+
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path();
+    let project = root.join("skin.orp");
+    let source = root.join("wide.png");
+    image::RgbImage::from_pixel(3_840, 96, image::Rgb([175, 129, 102]))
+        .save(&source)
+        .unwrap();
+    ok(&project, &["project", "create"]);
+    let imported = ok(&project, &["import", as_path(&source)]);
+    let input = root.join("sample-input.json");
+    let region = root.join("sample-region.json");
+    json_file(
+        &input,
+        json!({"type":"photo","photo":imported[0]["short_id"]}),
+    );
+    json_file(
+        &region,
+        json!({"type":"mask","mask":{"type":"polygon","points":[
+            {"x":5,"y":5},{"x":10,"y":5},{"x":10,"y":65},{"x":5,"y":65}
+        ]}}),
+    );
+    let sample = ok(
+        &project,
+        &[
+            "samples",
+            "save",
+            "Narrow swatch",
+            "--input",
+            as_path(&input),
+            "--region",
+            as_path(&region),
+        ],
+    );
+    assert_eq!(sample["statistics"]["selected_pixels"], 300);
+    let profile = &sample["skin_profile"]["distribution"];
+    assert_eq!(profile["eligible_samples"], 300, "{sample}");
+    assert!(profile["midtones"]["median"].is_array());
+    assert_eq!(
+        ok(&project, &["samples", "show", as_str(&sample["id"])]),
+        sample
+    );
+}
+
+#[test]
+fn cached_review_rechecks_harmonization_reference_mask_assets() {
+    use serde_json::json;
+
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path();
+    let project = root.join("skin-review.orp");
+    let source = root.join("input.png");
+    image::RgbImage::from_fn(110, 64, |x, _| {
+        if x < 64 {
+            image::Rgb([168, 98, 97])
+        } else {
+            image::Rgb([160, 125, 95])
+        }
+    })
+    .save(&source)
+    .unwrap();
+    ok(&project, &["project", "create"]);
+    let imported = ok(&project, &["import", as_path(&source)]);
+    let photo = as_str(&imported[0]["short_id"]);
+    let file = root.join("parameters.json");
+    let resolve = |x, y, width, height| {
+        json_file(
+            &file,
+            json!({"definition":{"type":"rectangle",
+            "rect":{"x":x,"y":y,"width":width,"height":height}}}),
+        );
+        ok(&project, &["masks", "resolve", photo, as_path(&file)])["mask"].clone()
+    };
+    let target = resolve(8, 8, 52, 48);
+    let reference = resolve(68, 7, 34, 48);
+    let exclusion = resolve(68, 9, 5, 40);
+    let protection = resolve(95, 9, 5, 44);
+    json_file(
+        &file,
+        json!({
+            "type":"retouch","masks":{"target":target["id"]},
+            "parameters":{"tool":"skin","correction":{"type":"harmonize_v2","settings":{
+                "scale":24,"transition":5,"references":[{"source":{"type":"region","masks":{
+                    "target":reference["id"],"exclusions":[exclusion["id"]],
+                    "protections":[{"mask":protection["id"],"mode":"hard","strength":1}]
+                }}}]
+            }}}
+        }),
+    );
+    let edit = ok(
+        &project,
+        &["op", "add", photo, "--parameters", as_path(&file)],
+    );
+    let op = as_str(&edit["graph"]["operations"][0]["id"]);
+    let review = || {
+        ok(
+            &project,
+            &["review", "batch", "--photo", photo, "--operation", op],
+        )["photos"][0]["operations"][0]
+            .clone()
+    };
+    assert_eq!(review()["reused"], false);
+    assert_eq!(review()["reused"], true);
+
+    for mask in [reference, exclusion, protection] {
+        let path = project.join("masks-v1").join(as_str(&mask["asset_blake3"]));
+        let original = fs::read(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        let missing = review();
+        assert_eq!(missing["reused"], false, "{missing}");
+        assert_eq!(missing["error"]["code"], "invalid_project", "{missing}");
+        fs::write(&path, b"ORMASK01invalid").unwrap();
+        let corrupt = review();
+        assert_eq!(corrupt["error"]["code"], "invalid_project", "{corrupt}");
+        fs::write(&path, original).unwrap();
+        assert_eq!(review()["reused"], true);
+    }
+}

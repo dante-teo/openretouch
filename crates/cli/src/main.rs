@@ -1229,6 +1229,8 @@ enum RetouchViewArg {
     Landmarks,
     LowFrequency,
     HighFrequency,
+    ChromaDifference,
+    LuminanceDifference,
 }
 
 impl From<RetouchViewArg> for RetouchView {
@@ -1243,6 +1245,8 @@ impl From<RetouchViewArg> for RetouchView {
             RetouchViewArg::Landmarks => Self::Landmarks,
             RetouchViewArg::LowFrequency => Self::LowFrequency,
             RetouchViewArg::HighFrequency => Self::HighFrequency,
+            RetouchViewArg::ChromaDifference => Self::ChromaDifference,
+            RetouchViewArg::LuminanceDifference => Self::LuminanceDifference,
         }
     }
 }
@@ -1693,6 +1697,7 @@ fn capabilities() -> Capabilities {
             "classical_inpainting",
             "cloning",
             "skin_retouching",
+            "spatial_skin_harmonization",
             "frequency_separation",
             "dodge_and_burn",
             "liquify",

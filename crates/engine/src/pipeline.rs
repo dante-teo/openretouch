@@ -613,7 +613,7 @@ impl Project {
                     adjustment::apply(&mut raster, parameters, strength as f32, Some(&weights));
                 }
                 Adjustment::Retouch { .. } => {
-                    crate::retouch::apply(self, photo, &mut raster, op)?;
+                    crate::retouch::apply(self, photo, &mut raster, op, strength)?;
                 }
                 Adjustment::ExternalPatch { .. } => {
                     crate::external::patch::apply(self, &mut raster, previous, op)?;

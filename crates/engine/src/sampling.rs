@@ -8,10 +8,11 @@ use uuid::Uuid;
 
 use crate::{
     Adjustment, Edit, Error, ErrorCode, ImportMode, Photo, Photographic, PixelRegion, Point,
-    Project, Rect, Result, Revision, Selection,
+    Project, Rect, Result, Revision, Selection, SkinDistribution,
     adjustment::{luminance, oklab},
     color::{Raster, linear_to_srgb, rec2020_to_srgb_linear},
     project::{receipt, signature},
+    retouch::harmonize::skin_color,
 };
 
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
@@ -222,6 +223,13 @@ pub struct NamedSample {
     pub source_icc_blake3: Option<String>,
     pub region: SampleRegion,
     pub statistics: ColorStatistics,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skin_profile: Option<SkinSampleProfile>,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
+pub struct SkinSampleProfile {
+    pub distribution: Option<SkinDistribution>,
 }
 
 pub(crate) fn clipping(rgb: [f32; 3]) -> (bool, bool) {
@@ -259,7 +267,39 @@ fn distribution(values: &mut [f32]) -> Distribution {
     }
 }
 
-fn stats(raster: &Raster, region: &SampleRegion, space: SampleSpace) -> Result<ColorStatistics> {
+const MAX_MASKED_SKIN_SAMPLES: usize = 128 * 1024;
+
+#[derive(Default)]
+struct MaskedSkinSamples {
+    values: Vec<[f32; 3]>,
+    seen: usize,
+    skip_bits: usize,
+}
+
+impl MaskedSkinSamples {
+    fn push(&mut self, color: [f32; 3]) {
+        // Thin by eligible-pixel order so narrow or sparse coverage still supplies samples.
+        if self.values.len() == MAX_MASKED_SKIN_SAMPLES {
+            let mut index = 0;
+            self.values.retain(|_| {
+                index += 1;
+                index % 2 == 1
+            });
+            self.skip_bits = (self.skip_bits << 1) | 1;
+        }
+        if self.seen & self.skip_bits == 0 {
+            self.values.push(color);
+        }
+        self.seen += 1;
+    }
+}
+
+fn stats(
+    raster: &Raster,
+    region: &SampleRegion,
+    space: SampleSpace,
+    mut skin: Option<&mut MaskedSkinSamples>,
+) -> Result<ColorStatistics> {
     let bounds = Rect::image(raster.width, raster.height);
     let (window, mask) = match region {
         SampleRegion::Full => (bounds, None),
@@ -285,7 +325,10 @@ fn stats(raster: &Raster, region: &SampleRegion, space: SampleSpace) -> Result<C
         ));
     }
     let count = window.width as u64 * window.height as u64;
-    crate::resource::check_bytes(16 * raster.pixels.len() as u64 + 20 * count)?;
+    let skin_bytes = skin
+        .as_ref()
+        .map_or(0, |_| 12 * count.min(MAX_MASKED_SKIN_SAMPLES as u64));
+    crate::resource::check_bytes(16 * raster.pixels.len() as u64 + 20 * count + skin_bytes)?;
     let mut values = Vec::with_capacity(count as usize);
     let mut histogram = vec![0; 256];
     let (mut selected, mut shadow, mut highlight, mut below, mut above) = (0, 0, 0, 0, 0);
@@ -296,7 +339,8 @@ fn stats(raster: &Raster, region: &SampleRegion, space: SampleSpace) -> Result<C
                 x: x as f64 + 0.5,
                 y: y as f64 + 0.5,
             };
-            if mask.is_some_and(|mask| mask.coverage(point, bounds) < 0.5) {
+            let coverage = mask.map_or(1.0, |mask| mask.coverage(point, bounds));
+            if coverage < 0.5 {
                 continue;
             }
             selected += 1;
@@ -307,6 +351,13 @@ fn stats(raster: &Raster, region: &SampleRegion, space: SampleSpace) -> Result<C
             let rgb = [r / a, g / a, b / a];
             let y = luminance(rgb);
             let lab = oklab(rgb);
+            if coverage >= 0.72
+                && a >= 0.95
+                && let Some(samples) = &mut skin
+                && let Some(color) = skin_color(rgb, y, || lab)
+            {
+                samples.push(color);
+            }
             let channels = match space {
                 SampleSpace::LinearRec2020 => rgb,
                 SampleSpace::Srgb => rec2020_to_srgb_linear(rgb).map(linear_to_srgb),
@@ -367,6 +418,35 @@ fn stats(raster: &Raster, region: &SampleRegion, space: SampleSpace) -> Result<C
         hue_degrees,
         chroma,
     })
+}
+
+fn skin_distribution(raster: &Raster, region: &SampleRegion) -> Option<SkinDistribution> {
+    use crate::retouch::harmonize::{distribution, sample_grid, swatch_stride};
+    let window = match region {
+        SampleRegion::Rectangle { rect } => *rect,
+        SampleRegion::Full => PixelRegion {
+            x: 0,
+            y: 0,
+            width: raster.width,
+            height: raster.height,
+        },
+        SampleRegion::Pixel { .. } | SampleRegion::Mask { .. } => return None,
+    };
+    distribution(sample_grid(
+        raster,
+        window,
+        swatch_stride(window),
+        |_, _| 1.0,
+    ))
+}
+
+pub(crate) fn named_sample_in(db: &Connection, id: Uuid) -> Result<NamedSample> {
+    load(
+        db,
+        "SELECT record FROM color_samples WHERE id = ?1",
+        id,
+        "sample",
+    )
 }
 
 fn load<T: serde::de::DeserializeOwned>(
@@ -493,7 +573,7 @@ impl Project {
         region: &SampleRegion,
         space: SampleSpace,
     ) -> Result<ColorStatistics> {
-        stats(&self.sample_raster(input)?.0, region, space)
+        stats(&self.sample_raster(input)?.0, region, space, None)
     }
 
     pub fn samples(&self) -> Result<Vec<NamedSample>> {
@@ -501,12 +581,7 @@ impl Project {
     }
 
     pub fn named_sample(&self, id: Uuid) -> Result<NamedSample> {
-        load(
-            &self.db,
-            "SELECT record FROM color_samples WHERE id = ?1",
-            id,
-            "sample",
-        )
+        named_sample_in(&self.db, id)
     }
 
     pub fn sample_save(
@@ -528,7 +603,15 @@ impl Project {
             return Ok(saved);
         }
         let (raster, photo, revision_id) = self.sample_raster(&input)?;
-        let statistics = stats(&raster, &region, space)?;
+        let mut masked_samples =
+            matches!(region, SampleRegion::Mask { .. }).then(MaskedSkinSamples::default);
+        let statistics = stats(&raster, &region, space, masked_samples.as_mut())?;
+        let skin_profile = Some(SkinSampleProfile {
+            distribution: match masked_samples {
+                Some(samples) => crate::retouch::harmonize::distribution(samples.values),
+                None => skin_distribution(&raster, &region),
+            },
+        });
         let sample = NamedSample {
             id: Uuid::new_v4(),
             name,
@@ -536,6 +619,7 @@ impl Project {
             revision_id,
             region,
             statistics,
+            skin_profile,
             source_interpretation: photo.source.interpretation,
             source_icc_blake3: photo.source.icc_blake3,
         };

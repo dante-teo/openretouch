@@ -61,6 +61,10 @@ pub enum SkinReference {
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SkinCorrection {
+    HarmonizeV2 {
+        #[serde(default)]
+        settings: super::Harmonization,
+    },
     ChromaMatch {
         reference: SkinReference,
         #[serde(default = "chroma_limit")]
@@ -114,6 +118,7 @@ impl SkinCorrection {
             return Err(invalid("skin correction requires a verified local mask"));
         }
         let valid = match self {
+            Self::HarmonizeV2 { settings } => return settings.validate(),
             Self::ChromaMatch { reference, limit } => {
                 (0.0..=0.15).contains(limit)
                     && match reference {
@@ -140,6 +145,13 @@ impl SkinCorrection {
             ));
         }
         Ok(())
+    }
+
+    pub(crate) fn harmonization(&self) -> Option<&super::Harmonization> {
+        match self {
+            Self::HarmonizeV2 { settings } => Some(settings),
+            _ => None,
+        }
     }
 
     pub(crate) fn reference(&self) -> Option<&SkinReference> {
@@ -293,6 +305,9 @@ pub(super) fn skin(
     correction: &SkinCorrection,
     strength: f32,
 ) -> Result<()> {
+    if let Some(settings) = correction.harmonization() {
+        return super::harmonize::apply(input, patch, coverage, project, settings, strength);
+    }
     let frequency = match correction {
         SkinCorrection::Smooth { radius, amount } => Some(Frequency {
             radius: *radius,

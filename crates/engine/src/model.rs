@@ -1073,6 +1073,11 @@ fn operation_stage(previous: &Stage, op: &Operation, strength: f64) -> Result<St
         let mut hash = blake3::Hasher::new();
         hash.update(previous.key.as_bytes());
         hash.update(&serde_json::to_vec(&(&op.adjustment, strength))?);
+        if matches!(&op.adjustment, Adjustment::Retouch { parameters, .. }
+            if parameters.harmonization().is_some())
+        {
+            hash.update(b"harmonize-v2-continuous-limit");
+        }
         if let Some(step) = stage.step {
             // Old geometry caches could contain extra resampling across a neutral edit.
             hash.update(b"geometry-fusion-v2");

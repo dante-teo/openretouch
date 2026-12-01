@@ -11,9 +11,10 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
-    Adjustment, Error, ErrorCode, Graph, LocalMask, Operation, Photo, Photographic, Project,
-    Protection, ProtectionMode, Region, ResolveSelection, Result, Retouch, Revision, Selection,
-    SelectionDefinition, SkinCorrection, SkinReference, SpatialAnchor,
+    Adjustment, Error, ErrorCode, Graph, HarmonizationReference, HarmonizationSource, LocalMask,
+    Operation, Photo, Photographic, Project, Protection, ProtectionMode, Region, ResolveSelection,
+    Result, Retouch, Revision, Selection, SelectionDefinition, SkinCorrection, SkinReference,
+    SpatialAnchor,
     model::stages,
     project::{
         check_expected, commit_revision, photo_in, receipt, revision_in, signature, sync_dir,
@@ -77,6 +78,16 @@ fn portable_retouch(value: &Retouch) -> bool {
         Retouch::Skin {
             correction: SkinCorrection::ChromaMatch { reference, .. },
         } => matches!(reference, SkinReference::Oklab { .. }),
+        Retouch::Skin {
+            correction: SkinCorrection::HarmonizeV2 { settings },
+        } => settings.references.iter().all(|reference| {
+            matches!(
+                reference.source,
+                HarmonizationSource::Target
+                    | HarmonizationSource::Semantic { .. }
+                    | HarmonizationSource::Oklab { .. }
+            )
+        }),
         Retouch::Skin { .. } | Retouch::Frequency { .. } => true,
         Retouch::Dodge { strokes, .. } | Retouch::Burn { strokes, .. } => strokes.is_empty(),
         _ => false,
@@ -84,6 +95,16 @@ fn portable_retouch(value: &Retouch) -> bool {
 }
 
 fn scale_retouch(value: &mut Retouch, scale: f32) {
+    if let Retouch::Skin {
+        correction: SkinCorrection::HarmonizeV2 { settings },
+    } = value
+    {
+        settings.scale = (settings.scale as f32 * scale).round().clamp(8.0, 1024.0) as u32;
+        settings.transition = (settings.transition as f32 * scale)
+            .round()
+            .clamp(0.0, 128.0) as u32;
+        return;
+    }
     let radius = match value {
         Retouch::Frequency { settings } => &mut settings.radius,
         Retouch::Skin {
@@ -408,6 +429,21 @@ impl Preset {
 }
 
 impl PresetItem {
+    pub(crate) fn semantic_references(&self) -> impl Iterator<Item = &SemanticRegion> {
+        let settings = match &self.adjustment {
+            Adjustment::Retouch { parameters, .. } => parameters.harmonization(),
+            _ => None,
+        };
+        settings.into_iter().flat_map(|settings| {
+            settings
+                .active_references()
+                .filter_map(|reference| match &reference.source {
+                    HarmonizationSource::Semantic { region } => Some(region),
+                    _ => None,
+                })
+        })
+    }
+
     pub(crate) fn operation(
         &self,
         id: Uuid,
@@ -810,7 +846,7 @@ fn synchronize(
     preset: &Preset,
     graph: &mut Graph,
     sync: &PresetSync,
-    masks: &HashMap<Uuid, LocalMask>,
+    resolved: &HashMap<Uuid, ResolvedPresetItem>,
     preserve_unresolved: bool,
     missing: MissingRegionPolicy,
 ) -> Result<()> {
@@ -843,11 +879,12 @@ fn synchronize(
         }
         let existing = state.index.map(|index| &mut graph.operations[index]);
         let saved_mask = existing.as_ref().filter(|_| state.preserve_mask);
+        let resolved_item = resolved.get(&item.slot_id);
         if item.local_only && saved_mask.is_none() && missing == MissingRegionPolicy::Reject {
             return Err(missing_local_mask(item.slot_id));
         }
         if saved_mask.is_none()
-            && (item.local_only || item.semantic.is_some() && !masks.contains_key(&item.slot_id))
+            && (item.local_only || item.semantic.is_some() && resolved_item.is_none())
         {
             if let Some(op) = existing
                 && !preserve_unresolved
@@ -866,21 +903,27 @@ fn synchronize(
             )
         };
         if saved_mask.is_none()
-            && let Some(masks) = masks.get(&item.slot_id)
+            && let Some(resolved_item) = resolved_item
         {
             match &mut operation.adjustment {
                 Adjustment::Retouch {
-                    masks: adjustment_masks,
-                    ..
+                    parameters, masks, ..
                 } => {
-                    *adjustment_masks = Some(masks.clone());
+                    *masks = Some(resolved_item.masks.clone());
+                    if let Retouch::Skin {
+                        correction: SkinCorrection::HarmonizeV2 { settings },
+                    } = parameters
+                        && let Some(references) = &resolved_item.references
+                    {
+                        settings.references.clone_from(references);
+                    }
                     operation.anchor = existing.as_ref().and_then(|op| op.anchor.clone());
                 }
                 adjustment => {
                     *adjustment = Adjustment::Localized {
                         version: 1,
                         parameters: photographic_parameters(adjustment),
-                        masks: masks.clone(),
+                        masks: resolved_item.masks.clone(),
                     };
                 }
             }
@@ -916,7 +959,7 @@ fn synchronize(
                     && (!preserve_unresolved
                         || item.semantic.is_none()
                         || sync.preserves_mask(op, item.local_only)
-                        || masks.contains_key(&item.slot_id))
+                        || resolved.contains_key(&item.slot_id))
             })
         {
             ordered.push((index, position, op.clone()));
@@ -998,9 +1041,14 @@ pub(crate) struct FrozenPresetDependencies<'a> {
     pub style: Option<&'a crate::StyleDefaults>,
 }
 
+struct ResolvedPresetItem {
+    masks: LocalMask,
+    references: Option<Vec<HarmonizationReference>>,
+}
+
 struct PreparedTarget {
     photo: Photo,
-    masks: HashMap<Uuid, LocalMask>,
+    items: HashMap<Uuid, ResolvedPresetItem>,
     snapshots: Vec<PresetRegionDependency>,
     issues: Vec<SemanticSyncIssue>,
 }
@@ -1094,7 +1142,7 @@ impl Project {
             check_expected(&photo, target.expect_revision)?;
             let revision = revision_in(&self.db, photo.id, photo.current_revision)?;
             let mut snapshots = Vec::new();
-            let mut masks = HashMap::new();
+            let mut items = HashMap::new();
             let mut issues = Vec::new();
             for item in &preset.items {
                 if item.semantic.is_none() && !item.local_only {
@@ -1142,7 +1190,7 @@ impl Project {
                         }
                         result
                     };
-                    Ok(LocalMask {
+                    let masks = LocalMask {
                         target: resolve(&binding.target)?,
                         exclusions: binding
                             .exclusions
@@ -1162,11 +1210,34 @@ impl Project {
                             .collect::<Result<_>>()?,
                         use_frozen: false,
                         accept_review: true,
-                    })
+                    };
+                    let references = if let Adjustment::Retouch { parameters, .. } =
+                        &item.adjustment
+                        && let Some(settings) = parameters.harmonization()
+                    {
+                        let mut references = settings.references.clone();
+                        for reference in references.iter_mut().filter(|r| r.weight > 0.0) {
+                            if let HarmonizationSource::Semantic { region } = &reference.source {
+                                reference.source = HarmonizationSource::Region {
+                                    masks: LocalMask {
+                                        target: resolve(region)?,
+                                        exclusions: vec![],
+                                        protections: vec![],
+                                        use_frozen: false,
+                                        accept_review: binding.accept_proposals,
+                                    },
+                                };
+                            }
+                        }
+                        Some(references)
+                    } else {
+                        None
+                    };
+                    Ok(ResolvedPresetItem { masks, references })
                 })();
                 match result {
-                    Ok(local) => {
-                        masks.insert(item.slot_id, local);
+                    Ok(resolved_item) => {
+                        items.insert(item.slot_id, resolved_item);
                     }
                     Err(e) if requested.missing == MissingRegionPolicy::Skip && skip_error(&e) => {
                         issues.push(SemanticSyncIssue {
@@ -1183,7 +1254,7 @@ impl Project {
             }
             prepared.push(PreparedTarget {
                 photo,
-                masks,
+                items,
                 snapshots,
                 issues,
             });
@@ -1332,7 +1403,7 @@ impl Project {
                 &preset,
                 &mut revision.graph,
                 &requested.sync,
-                &target.masks,
+                &target.items,
                 frozen.is_some(),
                 requested.missing,
             )?;
@@ -1348,7 +1419,7 @@ impl Project {
                 if binding.preset_id != id
                     || binding.overridden
                     || !op.enabled
-                    || !target.masks.contains_key(&binding.slot_id)
+                    || !target.items.contains_key(&binding.slot_id)
                 {
                     continue;
                 }
@@ -1364,6 +1435,16 @@ impl Project {
                         ..
                     } => crate::retouch::check_masks(&self.db, photo, masks, &prefix[..=index])
                         .and_then(|()| {
+                            if let Some(settings) = parameters.harmonization() {
+                                for masks in settings.reference_masks() {
+                                    crate::retouch::check_masks(
+                                        &self.db,
+                                        photo,
+                                        masks,
+                                        &prefix[..=index],
+                                    )?;
+                                }
+                            }
                             let stage = &prefix[index];
                             let record = mask_in(&self.db, masks.target)?;
                             let bounds = record.bounds.ok_or_else(|| {

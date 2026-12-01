@@ -76,6 +76,11 @@ impl Reachable {
                             ..
                         } => self.add(Kind::Analysis, anatomy.identity().1),
                         Retouch::Skin { correction } => {
+                            if let Some(settings) = correction.harmonization() {
+                                for masks in settings.reference_masks() {
+                                    self.masks(masks);
+                                }
+                            }
                             if let Some(SkinReference::Region { mask }) = correction.reference() {
                                 self.add(Kind::Mask, *mask);
                             }

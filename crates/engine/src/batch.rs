@@ -264,6 +264,7 @@ fn operations(
         } else if let Some(binding) = &item.semantic {
             regions = binding
                 .regions()
+                .chain(item.semantic_references())
                 .map(|region| role_snapshot(db, photo.id, region))
                 .collect::<Result<_>>()?;
             if regions

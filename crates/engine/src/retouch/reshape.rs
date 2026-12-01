@@ -230,7 +230,7 @@ pub(super) fn qualify_reshape(
         revision.graph.operations.len(),
         None,
     )?;
-    let (_, _, warp) = make_patch(project, photo, &raster, &op)?;
+    let (_, _, warp) = make_patch(project, photo, &raster, &op, op.strength)?;
     let result = warp
         .and_then(|w| w.anatomy)
         .ok_or_else(|| review("contour has no accepted deformation"))?;

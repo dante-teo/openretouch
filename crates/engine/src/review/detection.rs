@@ -313,8 +313,13 @@ pub(super) fn frame(
             parameters,
         )?),
         Adjustment::Retouch { .. } => {
-            let (patch, measured_donors, measured_warp) =
-                crate::retouch::review_patch(review.project, review.photo, &input, review.op)?;
+            let (patch, measured_donors, measured_warp) = crate::retouch::review_patch(
+                review.project,
+                review.photo,
+                &input,
+                review.op,
+                f64::from(strength),
+            )?;
             donors = measured_donors;
             warp = measured_warp;
             patch
