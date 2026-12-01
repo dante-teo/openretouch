@@ -15,7 +15,7 @@ use uuid::Uuid;
 use crate::{color, model::stages, *};
 
 pub(crate) const APPLICATION_ID: u32 = 0x4f52_4554;
-pub(crate) const SCHEMA_VERSION: u32 = 10;
+pub(crate) const SCHEMA_VERSION: u32 = 11;
 pub(crate) const PHOTO_COLUMNS: &str = "id, short_id, name, source_path, mode, asset_hash, rating, flag, source_json, initial, current, raw_json";
 
 const MIGRATIONS: &[&str] = &[
@@ -65,6 +65,8 @@ const MIGRATIONS: &[&str] = &[
      CREATE TABLE batch_photos (batch_id TEXT NOT NULL REFERENCES batches(id) ON DELETE CASCADE, position INTEGER NOT NULL,
          completed INTEGER NOT NULL DEFAULT 0, record TEXT NOT NULL, PRIMARY KEY(batch_id, position));",
     "CREATE TABLE snapshot_revisions (id TEXT PRIMARY KEY REFERENCES revisions(id));",
+    "CREATE TABLE style_defaults (id TEXT NOT NULL, generation INTEGER NOT NULL, record TEXT NOT NULL,
+         PRIMARY KEY(id, generation));",
 ];
 
 pub struct Project {
@@ -566,11 +568,11 @@ impl Project {
                     "database is missing its OpenRetouch signature",
                 ));
             }
-            if version != SCHEMA_VERSION {
+            if !(10..=SCHEMA_VERSION).contains(&version) {
                 return Err(Error::new(
                     ErrorCode::Unsupported,
                     format!(
-                        "read-only review requires project schema {SCHEMA_VERSION}; found {version}"
+                        "read-only review requires project schema 10 through {SCHEMA_VERSION}; found {version}"
                     ),
                 ));
             }
@@ -589,7 +591,9 @@ impl Project {
                 .db
                 .query_row("SELECT id FROM project", [], |row| row_uuid(row, 0))?,
             path: self.root.clone(),
-            schema_version: SCHEMA_VERSION,
+            schema_version: self
+                .db
+                .pragma_query_value(None, "user_version", |row| row.get(0))?,
             photos: self
                 .db
                 .query_row("SELECT COUNT(*) FROM photos", [], |row| {
@@ -632,6 +636,7 @@ impl Project {
             if initial.parent_id.is_some()
                 || !initial.graph.operations.is_empty()
                 || initial.graph.raw_develop.is_some()
+                || !initial.graph.styles.is_empty()
             {
                 return Err(Error::new(
                     ErrorCode::InvalidProject,
@@ -944,14 +949,12 @@ impl Project {
     }
 
     pub(crate) fn mutation<T: DeserializeOwned + Serialize>(
-        &mut self,
+        &self,
         request: Option<&str>,
         key: &str,
         apply: impl FnOnce(&Transaction<'_>) -> Result<T>,
     ) -> Result<T> {
-        let tx = self
-            .db
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = rusqlite::Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
         if let Some(response) = receipt(&tx, request, key)? {
             return Ok(response);
         }
@@ -1233,6 +1236,17 @@ mod tests {
             Project::create(&root, None).unwrap_err().code,
             ErrorCode::AlreadyExists
         );
+        project
+            .db
+            .execute_batch("DROP TABLE style_defaults; PRAGMA user_version=10;")
+            .unwrap();
+        let review = Project::open_for_review(&root).unwrap();
+        assert_eq!(review.info().unwrap().schema_version, 10);
+        assert_eq!(
+            review.photo(id).unwrap().current_revision,
+            photos[0].initial_revision
+        );
+        drop(review);
         project
             .db
             .execute_batch(

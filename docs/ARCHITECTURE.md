@@ -14,6 +14,29 @@ Current-revision packages compute the dependency closure of the original and act
 
 Revisions have immutable, versioned graphs. The current pointer and redo path are separate from each snapshot. Undo walks to a parent. Editing after undo clears redo while saved branches remain available. An optional expected revision provides compare-and-swap behavior. Mutation request keys and responses are stored in the transaction. Reference images use separate stable UUIDs. A named sample stores its region, statistics and source interpretation so it remains useful after reference removal. A preset has its own ID and immutable editions. A per-photo operation stores a slot binding independently of its operation UUID. A slot keeps its category across all editions so category-specific resets can find local overrides when an edition brings the slot back. Editing, moving or deleting an owned operation records an override in the revision. Synchronization handles selected categories and commits all requested photo changes in a single transaction.
 
+### Style groups
+
+SQLite schema 11 adds immutable shared style generations keyed by preset UUID. Each photo revision saves its group's name, preset edition, shared generation and photo overrides. Operation membership follows the existing preset slot bindings in graph order. Graphs from earlier projects deserialize with an empty style list. Capturing independent operations records bindings in place. At full strength this keeps the same stage keys, including those used by existing dependencies. New preset editions and shared settings are separate. Changing shared settings publishes one generation and all updated photo revisions in the same transaction. Batch recipe plans pin the generation and reject changes made after planning. Photo undo and redo use the settings already stored in their respective revisions.
+
+First activation registers the preset UUID across the project. It validates the selected and latest editions, then rechecks the latest edition inside the registration transaction. An intervening edition change causes a revision conflict before registration. Direct application and batch planning use the same rule for local-only slots. An operation reset restores the preset values and keeps the mask required by the slot.
+
+The renderer multiplies the existing operation strength by the group's effective strength before evaluating the operator. Active stages hash the effective strength alongside the unchanged adjustment parameters. Zero and disabled groups use the existing inactive-stage path. Geometry and dependent edits keep their usual coordinate and content checks. Style comparisons use ordinary render jobs with immutable input revisions, then override group settings in memory while rendering each panel. Mappings retain the source coordinate transforms. Reopening and retrying a comparison therefore reproduce the pinned photo and requested strengths.
+
+#### R10 validation
+
+Run the [eight-photo style validation](../spikes/benchmark/validate_style.py) with the same fixture and local vision setup as R7. It compares five strengths in full-image views and native crops, changes all eight instances with one command, and confirms that accepted revisions and mask records are preserved even with the vision worker offline.
+
+```sh
+benchmark_python=target/r3-vision-venv/bin/python
+"$benchmark_python" spikes/benchmark/validate_style.py \
+  --cli target/release/openretouch --fixtures target/r7-fixtures \
+  --vision-config target/r7-vision.json --output target/r10-style-validation
+```
+
+In the implementation run on an Apple M1 Max, one 20 ms command replaced 40 individual strength updates across eight photos with five adjustments each. The 40-panel contact sheet took 89.2 seconds. The five-panel native comparison used 256 × 192 pixels per panel and took 2.52 seconds cold and 0.28 seconds warm. These are single CLI wall-clock measurements. The cold and warm native outputs matched byte for byte.
+
+The full R7 replay reproduced the five known quality misses across 36 cases and flagged 24 timing checks against the v0.3.0 baseline. A same-host replay of the 24 MP export, lip mask, and manual healing workloads against shipped 0.6.0 found all 85 checks within tolerance or improved. The follow-up workspace tests cover local-only mask resets in direct application and batches, edition registration, and caption fit at the minimum tile size.
+
 ## Color and rendering
 
 Decoders read JPEG, PNG, compatible RGB/grayscale TIFF and HEIC at their supported sample depth. Exif orientation is applied once. HEIC container rotation and mirroring take priority over its Exif orientation. Little CMS transforms supported ICC profiles with relative colorimetric intent. HEIC NCLX and PNG cICP can supply a supported SDR transfer and primaries. Without usable color signaling, import reports the sRGB assumption. HDR PQ/HLG, recognized gain maps, sequences, unsupported TIFF subimages and incompatible ICC profiles are rejected explicitly.

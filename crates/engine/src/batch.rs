@@ -11,9 +11,9 @@ use uuid::Uuid;
 
 use crate::{
     Adjustment, CollectionSelection, Error, ErrorCode, ExportOptions, ExportPreset, JobStatus,
-    MissingRegionPolicy, Operation, OutputFormat, Page, Photo, Preset, PresetCategory,
-    PresetRegionDependency, PresetSync, PresetTarget, Project, RenderInput, RenderRequest, Result,
-    Revision, Selection, SemanticPresetSync, SemanticSyncIssue, SemanticSyncResult,
+    MissingRegionPolicy, OutputFormat, Page, Photo, Preset, PresetCategory, PresetRegionDependency,
+    PresetSync, PresetTarget, Project, RenderInput, RenderRequest, Result, Revision, Selection,
+    SemanticPresetSync, SemanticSyncIssue, SemanticSyncResult,
     collection::collection_in,
     preset::{FrozenPresetDependencies, role_snapshot},
     project::{check_expected, now, photo_in, receipt, revision_in, signature, validate_page},
@@ -144,6 +144,8 @@ pub struct Batch {
     pub created_at: i64,
     pub updated_at: i64,
     pub recipe: Option<Preset>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style: Option<crate::StyleDefaults>,
     pub sync: PresetSync,
     pub export_presets: Vec<ExportPreset>,
     pub photos: Vec<BatchPhoto>,
@@ -229,29 +231,6 @@ fn cancelled(db: &Connection, batch: Uuid) -> Result<bool> {
     )?)
 }
 
-fn planned_slot<'a>(
-    revision: &'a Revision,
-    preset: Uuid,
-    slot: Uuid,
-    sync: &PresetSync,
-) -> (Option<&'a Operation>, bool) {
-    let existing = revision.graph.operations.iter().find(|op| {
-        op.preset
-            .as_ref()
-            .is_some_and(|binding| binding.matches_slot(preset, slot))
-    });
-    let preserve = !sync.reset_overrides
-        && (existing
-            .and_then(|op| op.preset.as_ref())
-            .is_some_and(|binding| binding.overridden)
-            || revision
-                .graph
-                .preset_removals
-                .iter()
-                .any(|binding| binding.matches_slot(preset, slot)));
-    (existing, preserve)
-}
-
 fn operations(
     db: &Connection,
     photo: &Photo,
@@ -267,10 +246,21 @@ fn operations(
         if !sync.selects(item.slot_id, category) {
             continue;
         }
-        let (existing, preserve) = planned_slot(revision, preset.id, item.slot_id, sync);
+        let state = sync.slot_state(&revision.graph, preset.id, item.slot_id, item.local_only);
+        let existing = state.index.map(|index| &revision.graph.operations[index]);
         let mut regions = vec![];
-        let action = if preserve {
+        let action = if state.preserve_operation {
             BatchAction::PreserveOverride
+        } else if let Some(op) = existing
+            && state.preserve_mask
+        {
+            if *op == item.operation_with_saved_mask(op, preset, category)? {
+                BatchAction::Reuse
+            } else {
+                BatchAction::Update
+            }
+        } else if item.local_only {
+            BatchAction::Blocked
         } else if let Some(binding) = &item.semantic {
             regions = binding
                 .regions()
@@ -305,14 +295,14 @@ fn operations(
         if !sync.selects(slot.slot_id, PresetCategory::Retouch) {
             continue;
         }
-        let (existing, preserve) = planned_slot(revision, preset.id, slot.slot_id, sync);
+        let state = sync.slot_state(&revision.graph, preset.id, slot.slot_id, false);
         let mut reshape = BatchReshape {
             area: slot.area,
             mapping: None,
             dependencies: None,
             error: None,
         };
-        let action = if preserve {
+        let action = if state.preserve_operation {
             BatchAction::PreserveOverride
         } else if let Some(mapping) = mappings.get(&(photo.id, slot.slot_id)).copied() {
             reshape.mapping = Some(mapping.clone());
@@ -332,7 +322,7 @@ fn operations(
         };
         report.push(BatchOperation {
             slot: slot.slot_id,
-            operation: existing.map(|op| op.id),
+            operation: state.index.map(|index| revision.graph.operations[index].id),
             action,
             regions: vec![],
             reshape: Some(reshape),
@@ -424,6 +414,10 @@ impl Project {
             .as_ref()
             .map(|request| self.preset(request.preset, request.edition))
             .transpose()?;
+        let style = match &recipe {
+            Some(preset) => crate::style::defaults_in(&self.db, preset.id)?,
+            None => None,
+        };
         let sync = input
             .recipe
             .as_ref()
@@ -575,6 +569,7 @@ impl Project {
             created_at,
             updated_at: created_at,
             recipe,
+            style,
             sync,
             export_presets,
             photos,
@@ -862,6 +857,7 @@ impl Project {
                         Some(FrozenPresetDependencies {
                             regions: &dependencies,
                             reshapes: &reshapes,
+                            style: batch.style.as_ref(),
                         }),
                         Some(&recipe_request),
                     )?;
@@ -971,7 +967,7 @@ impl Project {
             .graph
             .operations
             .iter()
-            .filter(|op| op.enabled && op.strength > 0.0)
+            .filter(|op| op.enabled && revision.graph.operation_strength(op) > 0.0)
         {
             if let Adjustment::Retouch {
                 masks: Some(masks), ..

@@ -43,6 +43,7 @@ Run `openretouch --help`, then `openretouch <command> --help` or `openretouch <c
 | `op list`, `op add`, `op lens-profile`, `op exposure`, `op crop`, `op update`, `op move`, `op remove` | Read or edit a photo’s ordered graph |
 | `references import/list/show/remove`, `samples measure/save/list/show/match` | Manage reference photos, measure colors and apply explicit tone and chroma matching |
 | `presets create/import/export/validate/show/list/apply/synchronize/remove` | Capture and synchronize reusable global adjustments |
+| `styles create/list/show/history/apply/set/remove/compare` | Group photographic edits, adjust a collection, and compare strengths |
 | `profile` | Inspect a built-in output profile or custom ICC file |
 | `history list`, `history show`, `history undo`, `history redo` | Read immutable snapshots or move the current revision pointer |
 | `inspect image/roi/compare/operation/clipping/contact` | Review previews, native regions, revision and operation comparisons, clipping and contact sheets |
@@ -98,6 +99,31 @@ openretouch --json --project SOURCE.orp batch photos BATCH --limit 50 --offset 0
 - `output_errors` and `export_jobs` follow the order of `outputs`. After an interruption or a delivery failure with unchanged inputs, run `batch resume BATCH` or add `--photo PHOTO_UUID` to retry one photo. Resume verifies successful output checksums before reusing the existing job IDs. An already completed output whose file is missing or changed needs a new export request at an unused path.
 
 The runner handles one photo at a time. Set `OPENRETOUCH_MEMORY_MIB` to bound estimated raster allocations and `RAYON_NUM_THREADS` to limit rendering threads. Set `OPENRETOUCH_CACHE_MIB` to cap new disposable render cache writes in the project. Use 0 to disable writes. `OPENRETOUCH_STAGE_MIB` limits the size of each temporary encoded output. A file exceeding that limit is never published. Status reports include each photo’s elapsed time and render job IDs. Recipe and export errors do not discard completed work on other photos.
+
+### Adjust a collection with one style control
+
+Use `styles create NAME PHOTO --operations OP_A,OP_B --expect-revision REV` to group existing independent edits on a photo. Creation keeps their order, strengths, masks, and rendered appearance. Use the returned `definition.defaults.id` for further commands. To start from portable settings, import a typed `schema preset` definition with `presets import FILE`, then run `styles apply STYLE PHOTO_A,PHOTO_B`. The preset UUID is also the style UUID. Applying again uses the same slots and operation IDs. Batch plans that reference a registered style's preset pin its shared settings alongside its edition.
+
+First registration requires both the requested preset edition and the latest edition to support style strength. For example, if the latest edition adds a composition adjustment, `styles apply STYLE PHOTO --edition 1` can reject the registration with `unsupported`. You can still apply that composition edition through `presets apply`. Use a separate preset UUID to keep that recipe and register a photographic style alongside it.
+
+A style supports exposure, tone, curves, white balance, levels, color, grading, reference-match parameters, detail, and masked versions of photographic operations. Geometry, lens corrections, retouch, and external patches stay individually editable in the same graph. A style has its own enabled state. Its strength is a fraction from `0` (bypass) to `1` (authored appearance). A photo override wins over its saved shared setting. An active operation then uses its own strength times the effective group strength. Exposure blends in stops, detail scales the filter amount, and the other photographic operators blend their computed color result. Curve points, temperatures, filter radii, and mask geometry keep their authored values.
+
+Resolve and verify one subject role per photo before synchronizing localized slots. A preset can specify `"semantic":{"target":{"role":"portrait","region":"person"}}` on a photographic item. For `background` or `foreground`, set `"accept_proposals":true` to use scene segmentation from the analysis associated with that role. Review the resulting masks on every photo. To reuse a masked edit captured from a source photo, pass `--slots FILE` to `styles create` with entries from `schema style-capture`. Each entry names an `operation` and can supply a `semantic` binding for other photographs. The source keeps its existing photo-specific mask when shared parameters change. A captured masked slot without a portable binding needs that saved local mask. Add a binding in a new edition before applying that slot elsewhere.
+
+```sh
+openretouch --json --project session.orp styles compare STYLE PHOTO_A,PHOTO_B --cell 128 -o collection.png
+openretouch --json --project session.orp styles compare STYLE PHOTO_A --roi 800,600,256,192 -o detail.png
+openretouch --json --project session.orp styles set STYLE --strength 0.7 --expect-generation 1
+openretouch --json --project session.orp styles set STYLE PHOTO_A --strength 0.4 --expect-revision REV
+openretouch --json --project session.orp styles show STYLE PHOTO_A
+openretouch --json --project session.orp styles set STYLE PHOTO_A --reset-strength
+```
+
+- **Set or inspect.** Omit photos to assign an absolute shared value across all current instances in one transaction. Name photos to override the strength or enabled state only there. Use `--enabled false` to bypass a style and `--reset-enabled` to inherit the saved shared state again. A shared update keeps photo overrides. For selected photos, pass guarded `schema preset-targets` JSON with `--targets FILE`, or use one photo with `--expect-revision`. `styles show STYLE PHOTO` reports the pinned settings, authored parameters, effective operation strengths, override sources, and removed slots. `styles history STYLE` lists shared generations. Photo `history undo` and `history redo` restore the full saved instance for that photo.
+- **Update or remove.** For a new definition, keep the preset and slot IDs, increment `edition`, import with `--expect-edition`, and reapply to the intended photos. `op update/move/remove` records photo-specific overrides, including manual mask replacements. `styles apply --reset-operation-overrides` restores preset operation values such as strength while retaining the saved mask required by a local-only slot. The same rule applies to `recipe.sync.reset_overrides` in a batch. For selected slots, guarded targets, or a missing-region policy, use `styles apply STYLE --input FILE` with `schema semantic-preset-sync`. `styles remove STYLE PHOTO_A,PHOTO_B` removes the style-owned edits and their overrides on those photos. Independent edits remain in place.
+- **Compare.** The default columns are 0%, 30%, 50%, 70%, and 100%. Set `--strengths` for other values. Each row uses one pinned photo revision, and the columns replace the group's enabled state and strength for that render. Other adjustments and masks come from the pinned photo. A native ROI accepts a single photo and uses its edited output pixel grid at 1:1. Full-image views fit each panel to a `--cell` of 128–1600 pixels. Multi-photo sheets put the photo ID and percentage on separate lines beneath each image. Use `--revision REV` for one saved revision or `--targets FILE` with `schema style-render-targets` for different revisions by photo. The job's `plan.kind.targets` and `plan.kind.strengths` give the row and column order. `artifact.mappings` describes the image bounds and photo coordinates in that order, excluding captions. Accepted revisions stay unchanged.
+
+Strength changes use the saved masks. If an existing mask or anchored repair depends on pixels modified earlier in the graph, the usual dependency errors apply. Review that dependency before choosing new saved coverage or re-anchoring an edit.
 
 ### Reuse a qualified anatomical reshape
 

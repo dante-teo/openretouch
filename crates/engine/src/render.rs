@@ -353,6 +353,48 @@ impl Project {
                     cell: *cell,
                 }
             }
+            RenderInput::StyleComparison {
+                style,
+                targets,
+                strengths,
+                roi,
+                cell,
+            } => {
+                if !(1..=10).contains(&strengths.len())
+                    || targets.is_empty()
+                    || targets.len() > 200 / strengths.len()
+                    || !(128..=1600).contains(cell)
+                    || (roi.is_some() && targets.len() != 1)
+                {
+                    return Err(error(
+                        ErrorCode::InvalidArgument,
+                        "style comparison needs 1–10 strengths, up to 200 panels, and edge 128–1600; native ROI requires one photo",
+                    ));
+                }
+                if let Some(roi) = roi {
+                    check_size(roi.width, roi.height)?;
+                }
+                for &strength in strengths {
+                    crate::style::check_strength(strength)?;
+                }
+                let targets = targets
+                    .iter()
+                    .map(|target| {
+                        let target = self.target(&target.photo, &target.selection)?;
+                        revision_in(&self.db, target.photo_id, target.revision_id)?
+                            .graph
+                            .style(*style)?;
+                        Ok(target)
+                    })
+                    .collect::<Result<_>>()?;
+                RenderKind::StyleComparison {
+                    style: *style,
+                    targets,
+                    strengths: strengths.clone(),
+                    roi: *roi,
+                    cell: *cell,
+                }
+            }
         };
         Ok(RenderPlan {
             kind,
@@ -812,7 +854,9 @@ impl Project {
                 bits_per_sample,
                 draft_thumbnail: matches!(
                     job.plan.kind,
-                    RenderKind::Contact { .. } | RenderKind::MaskContact { .. }
+                    RenderKind::Contact { .. }
+                        | RenderKind::MaskContact { .. }
+                        | RenderKind::StyleComparison { roi: None, .. }
                 ),
                 color_interpretation,
                 icc_blake3,

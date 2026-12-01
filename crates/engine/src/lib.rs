@@ -24,6 +24,7 @@ mod retouch;
 mod review;
 mod sampling;
 mod selection;
+mod style;
 mod vision;
 mod watermark;
 
@@ -64,6 +65,7 @@ pub use sampling::{
 };
 
 pub use selection::*;
+pub use style::*;
 pub use vision::*;
 
 pub use watermark::{Watermark, WatermarkAnchor, WatermarkPosition, WatermarkWidth};

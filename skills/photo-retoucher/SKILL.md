@@ -57,6 +57,13 @@ Use `openretouch --json` for every machine call. If the executable is unavailabl
 4. Export approved revisions with separate settings for the master and each publishing destination. Use `export-presets import`, `watermarks import` and `export --preset`. Use an export-specific resize and watermarks when requested. Verify each file with `jobs verify` and inspect the actual result, including where the watermarks land on each photo.
 5. Use `project package DIRECTORY`, `project validate-package DIRECTORY` and `--project NEW.orp project restore DIRECTORY` to transfer the project with its retained history and materialized inputs. Use `--current-revision-only` when the recipient needs the active edits and original baselines. The package retains private inputs required by those edits. Compare a restored pinned export against the accepted file.
 
+## Tune a shared photographic style
+
+1. Keep individual exposure, white balance, composition and repairs outside the style. Use `styles create NAME PHOTO --operations OP_A,OP_B --expect-revision REV` to group existing photographic edits at their current appearance. Or use `schema preset`, import a portable definition, and run `styles apply STYLE PHOTO_A,PHOTO_B`. Use separately verified role masks on each photo. Review scene background proposals before relying on them.
+2. Run `styles compare STYLE PHOTO_A,PHOTO_B -o NEW.png` for a contact sheet. Use one photo and `--roi X,Y,W,H` for native pixels. Default strengths are 0%, 30%, 50%, 70%, and 100%. Read the pinned revisions, strengths, and mappings from the job and inspect the actual panels. Comparison keeps accepted revisions intact.
+3. Run `styles set STYLE --strength 0.7` to update the collection once. Give a photo ID to override the shared value and use `--reset-strength` on that photo to inherit it again. Inspect `styles show STYLE PHOTO` for effective strengths, masks and overrides. Use `history undo` or `history redo` to revisit an accepted photo state.
+4. Update a style by importing the next preset edition and reapplying it. First registration requires the latest preset edition to support style strength. Preserve low-level operation overrides unless a reset is intended. A reset retains the saved mask required by a local-only slot. Use `schema semantic-preset-sync` to reset selected slots or guard multiple photos. Strength changes use existing masks. Inspect any stale mask or repair dependency reported by the usual validation before proceeding.
+
 ## Handle failures
 
 - Reuse the exact same arguments and request ID when retrying an uncertain submission. Use a new key for a new intent. On `revision_conflict`, read the latest photo and graph before deciding whether to reapply an edit.

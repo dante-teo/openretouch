@@ -47,6 +47,633 @@ fn as_path(value: &Path) -> &str {
 }
 
 #[test]
+fn style_strength_preserves_pixels_and_photo_overrides_across_revisions() {
+    use serde_json::json;
+
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path();
+    let project = root.join("style.orp");
+    let source = root.join("input.png");
+    image::RgbImage::from_fn(32, 24, |x, y| image::Rgb([50 + x as u8, 80 + y as u8, 100]))
+        .save(&source)
+        .unwrap();
+    let source = as_path(&source);
+    ok(&project, &["project", "create"]);
+    let photos = ok(&project, &["import", source, source, source]);
+    let a = as_str(&photos[0]["short_id"]);
+    let b = as_str(&photos[1]["short_id"]);
+    let c = as_str(&photos[2]["short_id"]);
+    let exposure = |photo, ev| ok(&project, &["op", "exposure", photo, "--ev", ev]);
+    let base_a = exposure(a, "0.12");
+    let base_b = exposure(b, "-0.15");
+    let authored = exposure(a, "0.6");
+    let path = root.join("parameters.json");
+    let write = |value: Value| fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+    write(
+        json!({"type":"photographic","parameters":{"operator":"curve","channel":"master","points":[
+            {"input":0.0,"output":0.0},{"input":0.35,"output":0.48},{"input":1.0,"output":1.0}
+        ]}}),
+    );
+    let with_curve = ok(
+        &project,
+        &[
+            "op",
+            "add",
+            a,
+            "--parameters",
+            as_path(&path),
+            "--strength",
+            "0.8",
+        ],
+    );
+    let ids = format!(
+        "{},{}",
+        as_str(&authored["graph"]["operations"][1]["id"]),
+        as_str(&with_curve["graph"]["operations"][2]["id"])
+    );
+    let group = ok(
+        &project,
+        &[
+            "styles",
+            "create",
+            "Studio",
+            a,
+            "--operations",
+            &ids,
+            "--request-id",
+            "capture",
+        ],
+    );
+    let id = as_str(&group["definition"]["defaults"]["id"]);
+    let render = |photo, revision: &Value, name| {
+        let dest = root.join(format!("{name}.png"));
+        ok(
+            &project,
+            &[
+                "inspect",
+                "image",
+                photo,
+                "--revision",
+                as_str(revision),
+                "-o",
+                as_path(&dest),
+            ],
+        );
+        fs::read(dest).unwrap()
+    };
+    assert_eq!(
+        render(a, &with_curve["id"], "ungrouped"),
+        render(a, &group["instance"]["revision_id"], "grouped")
+    );
+
+    let apply = ok(&project, &["styles", "apply", id, b]);
+    assert_eq!(
+        apply[0]["revision"]["graph"]["operations"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    assert_eq!(apply, ok(&project, &["styles", "apply", id, b]));
+    assert_eq!(
+        base_a["graph"]["operations"][0],
+        with_curve["graph"]["operations"][0]
+    );
+    let target = &apply[0]["revision"]["graph"]["operations"][1];
+    let edited = ok(
+        &project,
+        &[
+            "op",
+            "update",
+            b,
+            as_str(&target["id"]),
+            "--strength",
+            "0.5",
+        ],
+    );
+    let per_photo = ok(
+        &project,
+        &[
+            "styles",
+            "set",
+            id,
+            b,
+            "--strength",
+            "0.4",
+            "--expect-revision",
+            as_str(&edited["id"]),
+        ],
+    );
+    let override_rev = as_str(&per_photo["revisions"][0]["revision_id"]);
+    let shared = ok(
+        &project,
+        &[
+            "styles",
+            "set",
+            id,
+            "--strength",
+            "0.7",
+            "--expect-generation",
+            "1",
+        ],
+    );
+    assert_eq!(shared["revisions"].as_array().unwrap().len(), 2);
+    write(json!([]));
+    assert_eq!(
+        invoke(
+            &project,
+            &[
+                "styles",
+                "set",
+                id,
+                "--targets",
+                as_path(&path),
+                "--strength",
+                "0.1",
+            ],
+            2,
+        )["error"]["message"],
+        "--targets must name at least one photo"
+    );
+    let inspect = |photo| ok(&project, &["styles", "show", id, photo]);
+    let b_style = inspect(b);
+    assert_eq!(b_style["instance"]["strength_source"], "photo_override");
+    assert_eq!(
+        b_style["instance"]["operations"][0]["parameter_source"],
+        "photo_override"
+    );
+    assert_eq!(
+        b_style["instance"]["operations"][0]["effective_strength"],
+        0.2
+    );
+    assert_eq!(
+        b_style["instance"]["operations"][1]["operation"]["adjustment"],
+        with_curve["graph"]["operations"][2]["adjustment"]
+    );
+    assert_eq!(inspect(a)["instance"]["strength"], 0.7);
+    assert_eq!(
+        invoke(
+            &project,
+            &[
+                "styles",
+                "set",
+                id,
+                b,
+                "--strength",
+                "0.2",
+                "--expect-revision",
+                override_rev
+            ],
+            4
+        )["error"]["code"],
+        "revision_conflict"
+    );
+    assert_eq!(
+        invoke(
+            &project,
+            &[
+                "styles",
+                "set",
+                id,
+                "--strength",
+                "0.2",
+                "--expect-generation",
+                "1"
+            ],
+            4
+        )["error"]["code"],
+        "revision_conflict"
+    );
+
+    let compare = root.join("compare.png");
+    let job = ok(
+        &project,
+        &[
+            "styles",
+            "compare",
+            id,
+            b,
+            "--roi",
+            "3,2,12,8",
+            "-o",
+            as_path(&compare),
+        ],
+    );
+    let rows = job["artifact"]["mappings"].as_array().unwrap();
+    let sheet = image::open(&compare).unwrap().to_rgb16();
+    let panels: Vec<_> = rows
+        .iter()
+        .map(|row| {
+            let area = &row["artifact"];
+            assert_eq!(area["width"], 12.0);
+            assert_eq!(area["height"], 8.0);
+            let x = area["x"].as_f64().unwrap() as u32;
+            let y = area["y"].as_f64().unwrap() as u32;
+            sheet.get_pixel(x + 3, y + 3)[0]
+        })
+        .collect();
+    assert!(panels.windows(2).all(|pair| pair[0] < pair[1]));
+    assert_eq!(inspect(b), b_style);
+    assert_eq!(
+        job["plan"]["kind"]["strengths"],
+        json!([0.0, 0.3, 0.5, 0.7, 1.0])
+    );
+
+    let zero = ok(&project, &["styles", "set", id, a, "--strength", "0"]);
+    let disabled = ok(
+        &project,
+        &[
+            "styles",
+            "set",
+            id,
+            a,
+            "--enabled",
+            "false",
+            "--reset-strength",
+        ],
+    );
+    let zero = render(a, &zero["revisions"][0]["revision_id"], "zero");
+    assert_eq!(
+        zero,
+        render(a, &disabled["revisions"][0]["revision_id"], "disabled")
+    );
+    assert_eq!(zero, render(a, &base_a["id"], "base"));
+    let restored = ok(&project, &["history", "undo", a]);
+    assert_eq!(inspect(a)["instance"]["revision_id"], restored["id"]);
+    assert_eq!(inspect(a)["instance"]["group"]["strength_override"], 0.0);
+    ok(&project, &["history", "redo", a]);
+    assert_eq!(inspect(a)["instance"]["enabled"], false);
+    ok(&project, &["project", "open"]);
+    assert_eq!(inspect(b), b_style);
+    assert_eq!(
+        ok(
+            &project,
+            &[
+                "styles",
+                "create",
+                "Studio",
+                a,
+                "--operations",
+                &ids,
+                "--request-id",
+                "capture"
+            ]
+        ),
+        group
+    );
+
+    let mut edition = group["definition"]["preset"].clone();
+    edition["edition"] = json!(2);
+    edition["items"][0]["adjustment"]["ev"] = json!(0.25);
+    write(edition);
+    ok(
+        &project,
+        &["presets", "import", as_path(&path), "--expect-edition", "1"],
+    );
+    ok(&project, &["styles", "apply", id, b]);
+    assert_eq!(
+        inspect(b)["instance"]["operations"][0]["operation"]["adjustment"]["ev"],
+        0.6
+    );
+    ok(
+        &project,
+        &["styles", "apply", id, b, "--reset-operation-overrides"],
+    );
+    assert_eq!(
+        inspect(b)["instance"]["operations"][0]["operation"]["adjustment"]["ev"],
+        0.25
+    );
+    assert_eq!(inspect(b)["instance"]["strength"], 0.4);
+    ok(&project, &["styles", "set", id, b, "--reset-strength"]);
+    assert_eq!(inspect(b)["instance"]["strength"], 0.7);
+
+    write(json!({"selection":{"include":{"ids":[photos[2]["id"]]}},"recipe":{"preset":id}}));
+    let plan = ok(&project, &["batch", "plan", as_path(&path)]);
+    assert_eq!(plan["style"]["generation"], 2);
+    let batch = as_str(&plan["id"]);
+    assert_eq!(
+        ok(&project, &["batch", "run", batch])["status"],
+        "completed"
+    );
+    assert_eq!(inspect(c)["instance"]["strength"], 0.7);
+    let removed = ok(&project, &["styles", "remove", id, b]);
+    assert_eq!(
+        removed[0]["graph"]["operations"],
+        base_b["graph"]["operations"]
+    );
+    ok(&project, &["project", "validate"]);
+}
+
+#[test]
+fn style_capture_keeps_the_manual_mask_and_rejects_spatial_operators() {
+    use serde_json::json;
+
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path();
+    let project = root.join("local-style.orp");
+    let source = root.join("input.png");
+    image::RgbImage::from_pixel(16, 12, image::Rgb([52, 82, 102]))
+        .save(&source)
+        .unwrap();
+    ok(&project, &["project", "create"]);
+    let photos = ok(&project, &["import", as_path(&source), as_path(&source)]);
+    let a = as_str(&photos[0]["short_id"]);
+    let b = as_str(&photos[1]["short_id"]);
+    let path = root.join("parameters.json");
+    let write = |value: Value| fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+    write(json!({"definition":{"type":"rectangle","rect":{"x":1,"y":1,"width":10,"height":9}}}));
+    let result = ok(&project, &["masks", "resolve", a, as_path(&path)]);
+    write(
+        json!({"definition":{"type":"brush","base":result["mask"]["id"],"erase":true,
+        "points":[{"x":4.5,"y":4.5}],"settings":{"radius":2.0,"hardness":1.0,"opacity":1.0,"flow":1.0,"spacing":0.25}}}),
+    );
+    let result = ok(&project, &["masks", "resolve", a, as_path(&path)]);
+    let mask = &result["mask"]["id"];
+    write(
+        json!({"type":"localized","parameters":{"operator":"exposure","ev":0.6},
+        "masks":{"target":mask}}),
+    );
+    let local = ok(&project, &["op", "add", a, "--parameters", as_path(&path)]);
+    let crop = ok(
+        &project,
+        &[
+            "op", "crop", a, "--x", "0", "--y", "0", "--width", "15", "--height", "10",
+        ],
+    );
+    let ops = &crop["graph"]["operations"];
+    assert_eq!(
+        invoke(
+            &project,
+            &[
+                "styles",
+                "create",
+                "Crop",
+                a,
+                "--operations",
+                as_str(&ops[1]["id"])
+            ],
+            5
+        )["error"]["code"],
+        "unsupported"
+    );
+    let captured = ok(
+        &project,
+        &[
+            "styles",
+            "create",
+            "Local",
+            a,
+            "--operations",
+            as_str(&ops[0]["id"]),
+        ],
+    );
+    let id = as_str(&captured["definition"]["defaults"]["id"]);
+    assert_eq!(
+        captured["definition"]["preset"]["items"][0]["local_only"],
+        true
+    );
+    assert_eq!(
+        invoke(&project, &["styles", "apply", id, b], 5)["error"]["code"],
+        "unsupported"
+    );
+    ok(&project, &["styles", "apply", id, a]);
+    ok(&project, &["styles", "set", id, "--strength", "0.3"]);
+    let current = ok(&project, &["history", "show", a]);
+    assert_eq!(current["graph"]["operations"][1], ops[1]);
+    assert_eq!(
+        current["graph"]["operations"][0]["adjustment"],
+        local["graph"]["operations"][0]["adjustment"]
+    );
+    let effective = root.join("effective.png");
+    ok(
+        &project,
+        &[
+            "masks",
+            "effective",
+            a,
+            as_str(&ops[0]["id"]),
+            "--transparent",
+            "-o",
+            as_path(&effective),
+        ],
+    );
+    let alpha = image::open(effective).unwrap().to_rgba16();
+    assert_eq!(alpha.get_pixel(4, 4)[3], 0);
+    assert_eq!(alpha.get_pixel(8, 5)[3], 19661);
+
+    let mut edition = captured["definition"]["preset"].clone();
+    edition["edition"] = json!(2);
+    edition["items"][0]["adjustment"]["parameters"]["ev"] = json!(0.8);
+    write(edition);
+    ok(
+        &project,
+        &["presets", "import", as_path(&path), "--expect-edition", "1"],
+    );
+    write(json!({"recipe": {"preset": id}}));
+    let planned = ok(&project, &["batch", "plan", as_path(&path), "--dry-run"]);
+    let action = |short_id| {
+        &planned["photos"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|photo| photo["short_id"] == short_id)
+            .unwrap()["operations"][0]["action"]
+    };
+    assert_eq!(action(a), "update");
+    assert_eq!(action(b), "blocked");
+    let applied = ok(&project, &["styles", "apply", id, a]);
+    let local = &applied[0]["revision"]["graph"]["operations"][0];
+    assert_eq!(local["preset"]["local_mask_override"], true);
+    assert_eq!(local["adjustment"]["masks"]["target"], *mask);
+    assert_eq!(local["adjustment"]["parameters"]["ev"], 0.8);
+
+    let operation_id = as_str(&local["id"]);
+    ok(
+        &project,
+        &["op", "update", a, operation_id, "--strength", "0.2"],
+    );
+    write(json!({"recipe": {"preset": id, "sync": {"reset_overrides": true}}}));
+    let planned = ok(&project, &["batch", "plan", as_path(&path), "--dry-run"]);
+    let source = planned["photos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|photo| photo["short_id"] == a)
+        .unwrap();
+    assert_eq!(source["operations"][0]["action"], "update");
+    let reset = ok(
+        &project,
+        &["styles", "apply", id, a, "--reset-operation-overrides"],
+    );
+    let restored = &reset[0]["revision"]["graph"]["operations"][0];
+    assert_eq!(restored, local);
+    assert_eq!(restored["adjustment"]["masks"]["target"], *mask);
+
+    ok(
+        &project,
+        &["op", "update", a, operation_id, "--strength", "0.4"],
+    );
+    write(json!({
+        "selection": {"include": {"ids": [a]}},
+        "recipe": {"preset": id, "sync": {"reset_overrides": true}},
+    }));
+    let plan = ok(&project, &["batch", "plan", as_path(&path)]);
+    let batch = ok(&project, &["batch", "run", as_str(&plan["id"])]);
+    assert_eq!(batch["status"], "completed");
+    assert_eq!(
+        ok(&project, &["history", "show", a])["graph"]["operations"][0],
+        *local
+    );
+
+    write(
+        json!({"stage":1,"definition":{"type":"flood","seed":{"x":8.5,"y":5.5},
+        "tolerance":0.08,"transition":0.02}}),
+    );
+    let dependent = ok(&project, &["masks", "resolve", a, as_path(&path)]);
+    write(
+        json!({"type":"localized","parameters":{"operator":"exposure","ev":0.1},
+        "masks":{"target":dependent["mask"]["id"]}}),
+    );
+    let accepted = ok(&project, &["op", "add", a, "--parameters", as_path(&path)]);
+    assert_eq!(
+        invoke(&project, &["styles", "set", id, "--strength", "0.5"], 4)["error"]["code"],
+        "stale_mask"
+    );
+    assert_eq!(ok(&project, &["history", "show", a])["id"], accepted["id"]);
+    assert_eq!(
+        ok(&project, &["styles", "show", id])["definition"]["defaults"]["strength"],
+        0.3
+    );
+}
+
+#[test]
+fn style_activation_checks_the_latest_preset_edition_before_registering() {
+    use serde_json::json;
+
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path();
+    let project = root.join("edition.orp");
+    let source = root.join("input.png");
+    image::RgbImage::new(16, 12).save(&source).unwrap();
+    ok(&project, &["project", "create"]);
+    let photos = ok(&project, &["import", as_path(&source)]);
+    let photo = as_str(&photos[0]["short_id"]);
+    let id = uuid::Uuid::new_v4().to_string();
+    let path = root.join("preset.json");
+    let write = |value: &Value| fs::write(&path, serde_json::to_vec(value).unwrap()).unwrap();
+    let mut preset = json!({
+        "id": id, "name": "Portrait", "version": 1, "edition": 1,
+        "items": [{
+            "slot_id": uuid::Uuid::new_v4(), "adjustment": {"type": "exposure", "ev": 0.2},
+            "enabled": true, "strength": 1.0,
+        }],
+    });
+    write(&preset);
+    ok(&project, &["presets", "import", as_path(&path)]);
+    preset["edition"] = json!(2);
+    preset["items"].as_array_mut().unwrap().push(json!({
+        "slot_id": uuid::Uuid::new_v4(), "enabled": true, "strength": 1.0,
+        "adjustment": {"type": "geometry", "parameters": {"flip_horizontal": true}},
+    }));
+    write(&preset);
+    ok(
+        &project,
+        &["presets", "import", as_path(&path), "--expect-edition", "1"],
+    );
+
+    assert_eq!(
+        invoke(
+            &project,
+            &["styles", "apply", &id, photo, "--edition", "1"],
+            5
+        )["error"]["code"],
+        "unsupported"
+    );
+    assert_eq!(ok(&project, &["styles", "list"]), json!([]));
+    assert_eq!(
+        ok(&project, &["photos", "show", photo])["current_revision"],
+        photos[0]["current_revision"]
+    );
+    let applied = ok(&project, &["presets", "apply", &id, photo]);
+    assert_eq!(
+        applied[0]["graph"]["operations"][1]["adjustment"]["type"],
+        "geometry"
+    );
+
+    preset["edition"] = json!(3);
+    preset["items"].as_array_mut().unwrap().pop();
+    write(&preset);
+    ok(
+        &project,
+        &["presets", "import", as_path(&path), "--expect-edition", "2"],
+    );
+    let activated = ok(&project, &["styles", "apply", &id, photo, "--edition", "1"]);
+    assert_eq!(activated[0]["revision"]["graph"]["styles"][0]["edition"], 1);
+}
+
+#[test]
+fn style_comparison_keeps_strength_labels_in_each_small_tile() {
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path();
+    let project = root.join("labels.orp");
+    let source = root.join("input.png");
+    image::RgbImage::new(16, 12).save(&source).unwrap();
+    ok(&project, &["project", "create"]);
+    let photos = ok(&project, &["import", as_path(&source), as_path(&source)]);
+    let a = as_str(&photos[0]["short_id"]);
+    let b = as_str(&photos[1]["short_id"]);
+    let edit = ok(&project, &["op", "exposure", a, "--ev", "0.5"]);
+    let style = ok(
+        &project,
+        &[
+            "styles",
+            "create",
+            "Portrait",
+            a,
+            "--operations",
+            as_str(&edit["graph"]["operations"][0]["id"]),
+        ],
+    );
+    let id = as_str(&style["definition"]["defaults"]["id"]);
+    ok(&project, &["styles", "apply", id, b]);
+    let compare = |photos, name| {
+        let dest = root.join(name);
+        ok(
+            &project,
+            &[
+                "styles",
+                "compare",
+                id,
+                photos,
+                "--cell",
+                "128",
+                "--strengths",
+                "0,0.12345,1",
+                "-o",
+                as_path(&dest),
+            ],
+        );
+        image::open(dest).unwrap().to_rgb16()
+    };
+    let single = compare(a, "single.png");
+    let sheet = compare(&format!("{a},{b}"), "sheet.png");
+    for column in 0..3 {
+        let x = column * 128;
+        let expected = image::imageops::crop_imm(&single, x, 133, 128, 8).to_image();
+        for row in 0..2 {
+            let y = row * 148;
+            let photo_id = image::imageops::crop_imm(&sheet, x, y + 130, 128, 8).to_image();
+            assert!(photo_id.pixels().any(|pixel| pixel[0] > 60_000));
+            let strength = image::imageops::crop_imm(&sheet, x, y + 139, 128, 8).to_image();
+            assert!(
+                strength == expected,
+                "strength label differs in row {row}, column {column}"
+            );
+        }
+    }
+}
+
+#[test]
 fn import_edit_inspect_undo_reopen_export() {
     let folder = tempfile::tempdir().unwrap();
     let root = folder.path();

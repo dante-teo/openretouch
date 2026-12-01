@@ -285,12 +285,15 @@ pub(super) fn frame(
     )?;
     let mut donors = vec![];
     let mut warp = None;
+    let strength = review.revision.graph.operation_strength(review.op) as f32;
     let patch = match &review.op.adjustment {
         Adjustment::Localized {
             masks, parameters, ..
         } => {
             let weights = selection::sample_local(review.project, &input, stage.geometry, masks)?;
-            Some(adjusted_frame(&input, review.op, parameters, weights)?)
+            Some(adjusted_frame(
+                &input, review.op, parameters, strength, weights,
+            )?)
         }
         Adjustment::Photographic {
             parameters,
@@ -298,7 +301,9 @@ pub(super) fn frame(
             ..
         } => {
             let weights = crate::pipeline::photographic_mask_weights(mask, &input, stage.geometry)?;
-            Some(adjusted_frame(&input, review.op, parameters, weights)?)
+            Some(adjusted_frame(
+                &input, review.op, parameters, strength, weights,
+            )?)
         }
         Adjustment::ExternalPatch { parameters, .. } => Some(crate::external::patch::review_patch(
             review.project,
@@ -364,10 +369,10 @@ fn adjusted_frame(
     input: &Raster,
     op: &Operation,
     settings: &Photographic,
+    strength: f32,
     mut weights: Vec<f32>,
 ) -> Result<ReviewPatch> {
     crate::resource::check_pixels(input.width, input.height, frame_bytes_per_pixel(op))?;
-    let strength = op.strength as f32;
     let mut output = Raster {
         pixels: input.pixels.clone(),
         width: input.width,
@@ -649,7 +654,7 @@ pub(super) fn scan(review: &OperationReview<'_>, intent: Option<IntentMasks<'_>>
         .iter()
         .copied()
         .find(|issue| matches!(issue, ExternalPatchSeam | HealingArtifact));
-    let strength = review.op.strength as f32;
+    let strength = review.revision.graph.operation_strength(review.op) as f32;
     let broad_boundary = match &review.op.adjustment {
         Adjustment::ExternalPatch { parameters, .. } if parameters.blend.feather_pixels >= 12.0 => {
             Some(

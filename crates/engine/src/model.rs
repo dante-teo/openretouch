@@ -484,6 +484,8 @@ pub struct Graph {
     pub operations: Vec<Operation>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub preset_removals: Vec<crate::PresetBinding>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub styles: Vec<crate::StyleGroup>,
 }
 
 impl Default for Graph {
@@ -493,6 +495,7 @@ impl Default for Graph {
             raw_develop: None,
             operations: Vec::new(),
             preset_removals: Vec::new(),
+            styles: Vec::new(),
         }
     }
 }
@@ -700,6 +703,13 @@ pub enum RenderKind {
         columns: u32,
         cell: u32,
     },
+    StyleComparison {
+        style: Uuid,
+        targets: Vec<RenderTarget>,
+        strengths: Vec<f64>,
+        roi: Option<PixelRegion>,
+        cell: u32,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Eq, Serialize)]
@@ -900,9 +910,9 @@ fn geometry_key(window: Rect, width: u32, height: u32) -> String {
     blake3::hash(text.as_bytes()).to_hex().to_string()
 }
 
-fn operation_stage(previous: &Stage, op: &Operation) -> Result<Stage> {
+fn operation_stage(previous: &Stage, op: &Operation, strength: f64) -> Result<Stage> {
     op.adjustment.validate_parameters(op.strength)?;
-    let mut active = op.enabled && op.strength > 0.0;
+    let mut active = op.enabled && strength > 0.0;
     let mut stage = previous.clone();
     stage.step = None;
     match &op.adjustment {
@@ -1062,7 +1072,7 @@ fn operation_stage(previous: &Stage, op: &Operation) -> Result<Stage> {
     if active {
         let mut hash = blake3::Hasher::new();
         hash.update(previous.key.as_bytes());
-        hash.update(&serde_json::to_vec(&(&op.adjustment, op.strength))?);
+        hash.update(&serde_json::to_vec(&(&op.adjustment, strength))?);
         if let Some(step) = stage.step {
             // Old geometry caches could contain extra resampling across a neutral edit.
             hash.update(b"geometry-fusion-v2");
@@ -1100,10 +1110,11 @@ pub(crate) fn stages(photo: &Photo, graph: &Graph) -> Result<Vec<Stage>> {
         }
         development.validate(&photo.asset_hash, photo.source.width, photo.source.height)?;
     }
+    graph.validate_styles()?;
     let mut stage = base_stage(photo, graph.raw_develop.as_ref());
     stages.push(stage.clone());
     for op in &graph.operations {
-        stage = operation_stage(&stage, op)?;
+        stage = operation_stage(&stage, op, graph.operation_strength(op))?;
         stages.push(stage.clone());
     }
     Ok(stages)
@@ -1129,7 +1140,7 @@ impl Graph {
             let stage = ops[..index]
                 .iter()
                 .try_fold(base_stage(photo, self.raw_develop.as_ref()), |stage, op| {
-                    operation_stage(&stage, op)
+                    operation_stage(&stage, op, self.operation_strength(op))
                 })?;
             let retouch = if let Adjustment::Retouch { parameters, .. } = adjustment {
                 crate::retouch::check_grid(parameters, &stage)?;
@@ -1299,6 +1310,13 @@ pub enum RenderInput {
         descending: bool,
         selection: Selection,
         columns: u32,
+        cell: u32,
+    },
+    StyleComparison {
+        style: Uuid,
+        targets: Vec<crate::StyleRenderTarget>,
+        strengths: Vec<f64>,
+        roi: Option<PixelRegion>,
         cell: u32,
     },
 }

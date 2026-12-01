@@ -90,6 +90,11 @@ enum Command {
         #[command(subcommand)]
         command: PresetsCommand,
     },
+    /// Group photographic edits under a shared strength and compare alternatives.
+    Styles {
+        #[command(subcommand)]
+        command: StylesCommand,
+    },
     /// Import, inspect, and remove reference photographs.
     References {
         #[command(subcommand)]
@@ -195,6 +200,10 @@ enum SchemaName {
     PresetSync,
     PresetTargets,
     SemanticPresetSync,
+    StyleCapture,
+    StyleChange,
+    StyleInspection,
+    StyleRenderTargets,
     Graph,
     Coordinates,
     Artifact,
@@ -974,6 +983,152 @@ enum PresetsCommand {
     },
 }
 
+#[derive(Args)]
+struct StylePhotos {
+    /// Comma-separated photo UUIDs or short IDs.
+    #[arg(value_delimiter = ',', conflicts_with = "targets")]
+    photos: Vec<String>,
+    /// JSON array of photos and optional expected revisions (schema preset-targets).
+    #[arg(long)]
+    targets: Option<PathBuf>,
+    /// Guard one positional photo.
+    #[arg(long)]
+    expect_revision: Option<Uuid>,
+}
+
+impl StylePhotos {
+    fn targets(self) -> Result<Vec<PresetTarget>> {
+        let from_file = self.targets.is_some();
+        let targets = preset_targets(self.photos, self.targets, self.expect_revision)?;
+        if from_file && targets.is_empty() {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                "--targets must name at least one photo",
+            ));
+        }
+        Ok(targets)
+    }
+}
+
+fn preset_targets(
+    photos: Vec<String>,
+    targets: Option<PathBuf>,
+    expect_revision: Option<Uuid>,
+) -> Result<Vec<PresetTarget>> {
+    if expect_revision.is_some() && photos.len() != 1 {
+        return Err(Error::new(
+            ErrorCode::InvalidArgument,
+            "--expect-revision is for one positional photo; use --targets for group guards",
+        ));
+    }
+    if let Some(path) = targets {
+        return read_json(&path);
+    }
+    Ok(photos
+        .into_iter()
+        .map(|photo| PresetTarget {
+            photo,
+            expect_revision,
+        })
+        .collect())
+}
+
+#[derive(Subcommand)]
+enum StylesCommand {
+    /// Group existing operations at their current strength and position.
+    Create {
+        name: String,
+        photo: String,
+        #[arg(
+            long,
+            value_delimiter = ',',
+            required_unless_present = "slots",
+            conflicts_with = "slots"
+        )]
+        operations: Vec<Uuid>,
+        /// Capture operations with optional portable semantic bindings (schema style-capture).
+        #[arg(long)]
+        slots: Option<PathBuf>,
+        #[command(flatten)]
+        guard: Guard,
+    },
+    List,
+    /// Show the definition or inspect one photo and its effective strengths.
+    Show {
+        id: Uuid,
+        photo: Option<String>,
+        #[arg(long, default_value = "current")]
+        revision: Selection,
+    },
+    /// List saved collection-wide settings. Use photo history for instance undo and redo.
+    History {
+        id: Uuid,
+    },
+    /// Apply a compatible preset as a style or update the existing instance.
+    Apply {
+        id: Uuid,
+        #[command(flatten)]
+        photos: StylePhotos,
+        #[arg(long)]
+        edition: Option<u32>,
+        /// Advanced target and synchronization options (schema semantic-preset-sync).
+        #[arg(long, conflicts_with_all = ["photos", "targets", "expect_revision", "reset_operation_overrides"])]
+        input: Option<PathBuf>,
+        #[arg(long)]
+        reset_operation_overrides: bool,
+    },
+    /// Assign absolute settings for all instances, or override them on selected photos.
+    Set {
+        id: Uuid,
+        #[command(flatten)]
+        photos: StylePhotos,
+        /// Strength from 0 to 1.
+        #[arg(long)]
+        strength: Option<f64>,
+        #[arg(long, value_parser = clap::value_parser!(bool))]
+        enabled: Option<bool>,
+        #[arg(long)]
+        reset_strength: bool,
+        #[arg(long)]
+        reset_enabled: bool,
+        #[arg(long, conflicts_with_all = ["strength", "enabled", "reset_strength", "reset_enabled"])]
+        change: Option<PathBuf>,
+        /// Reject a change if the shared settings have moved past this generation.
+        #[arg(long)]
+        expect_generation: Option<u32>,
+    },
+    /// Remove the style and its operations from selected photos.
+    Remove {
+        id: Uuid,
+        #[command(flatten)]
+        photos: StylePhotos,
+    },
+    /// Render alternative strengths from pinned revisions without accepting edits.
+    Compare {
+        id: Uuid,
+        #[arg(
+            value_delimiter = ',',
+            required_unless_present = "targets",
+            conflicts_with = "targets"
+        )]
+        photos: Vec<String>,
+        /// JSON with per-photo revision selections (schema style-render-targets).
+        #[arg(long, conflicts_with = "revision")]
+        targets: Option<PathBuf>,
+        #[arg(long, default_value = "current")]
+        revision: Selection,
+        #[arg(long, value_delimiter = ',', default_value = "0,0.3,0.5,0.7,1")]
+        strengths: Vec<f64>,
+        /// Tile edge for full-image views, 128–1600.
+        #[arg(long, default_value_t = 480)]
+        cell: u32,
+        #[command(flatten)]
+        roi: NativeRoi,
+        #[command(flatten)]
+        output: Output,
+    },
+}
+
 #[derive(Subcommand)]
 enum ReferencesCommand {
     Import { path: PathBuf },
@@ -1500,6 +1655,8 @@ fn capabilities() -> Capabilities {
             "reference_matching",
             "presets",
             "semantic_preset_sync",
+            "style_groups",
+            "style_strength_comparison",
             "persistent_soft_masks",
             "localized_adjustments",
             "mask_protection",
@@ -1590,6 +1747,10 @@ enum Response {
     Samples(Vec<NamedSample>),
     Preset(Preset),
     Presets(Vec<Preset>),
+    Style(StyleInspection),
+    Styles(Vec<StyleDefinition>),
+    StyleHistory(Vec<StyleDefaults>),
+    StyleUpdate(StyleUpdate),
     Revisions(Vec<Revision>),
     SemanticSync(Vec<SemanticSyncResult>),
     SavedPath(PathBuf),
@@ -1637,6 +1798,10 @@ fn schema(name: SchemaName) -> Result<Response> {
         SchemaName::PresetSync => schema_for!(PresetSync),
         SchemaName::PresetTargets => schema_for!(Vec<PresetTarget>),
         SchemaName::SemanticPresetSync => schema_for!(SemanticPresetSync),
+        SchemaName::StyleCapture => schema_for!(Vec<StyleCaptureSlot>),
+        SchemaName::StyleChange => schema_for!(StyleChange),
+        SchemaName::StyleInspection => schema_for!(StyleInspection),
+        SchemaName::StyleRenderTargets => schema_for!(Vec<StyleRenderTarget>),
         SchemaName::RawSettings => schema_for!(RawSettings),
         SchemaName::SampleInput => schema_for!(SampleInput),
         SchemaName::SampleRegion => schema_for!(SampleRegion),
@@ -2206,6 +2371,134 @@ fn run(cli: Cli) -> Result<Response> {
         Command::Profile { profile, icc } => {
             Ok(Response::Profile(select_profile(profile, icc)?.info()?))
         }
+        Command::Styles { command } => match command {
+            StylesCommand::Create {
+                name,
+                photo,
+                operations,
+                slots,
+                guard,
+            } => {
+                let slots: Vec<StyleCaptureSlot> = if let Some(path) = slots {
+                    read_json(&path)?
+                } else {
+                    operations
+                        .into_iter()
+                        .map(|operation| StyleCaptureSlot {
+                            operation,
+                            semantic: None,
+                        })
+                        .collect()
+                };
+                Ok(Response::Style(open()?.style_capture(
+                    name,
+                    &PresetTarget {
+                        photo,
+                        expect_revision: guard.expect_revision,
+                    },
+                    &slots,
+                    request,
+                )?))
+            }
+            StylesCommand::List => Ok(Response::Styles(open()?.style_list()?)),
+            StylesCommand::Show {
+                id,
+                photo,
+                revision,
+            } => Ok(Response::Style(open()?.style_inspect(
+                id,
+                photo.as_deref().map(|photo| (photo, &revision)),
+            )?)),
+            StylesCommand::History { id } => Ok(Response::StyleHistory(open()?.style_history(id)?)),
+            StylesCommand::Apply {
+                id,
+                photos,
+                edition,
+                input,
+                reset_operation_overrides,
+            } => {
+                let input: SemanticPresetSync = if let Some(path) = input {
+                    read_json(&path)?
+                } else {
+                    SemanticPresetSync {
+                        targets: photos.targets()?,
+                        sync: PresetSync {
+                            reset_overrides: reset_operation_overrides,
+                            ..Default::default()
+                        },
+                        missing: MissingRegionPolicy::Reject,
+                        reshape_mappings: vec![],
+                    }
+                };
+                Ok(Response::SemanticSync(
+                    open()?.style_apply(id, edition, &input, request)?,
+                ))
+            }
+            StylesCommand::Set {
+                id,
+                photos,
+                strength,
+                enabled,
+                reset_strength,
+                reset_enabled,
+                change,
+                expect_generation,
+            } => {
+                let change = match change {
+                    Some(path) => read_json(&path)?,
+                    None => StyleChange {
+                        strength,
+                        enabled,
+                        reset_strength,
+                        reset_enabled,
+                    },
+                };
+                Ok(Response::StyleUpdate(open()?.style_set(
+                    id,
+                    &photos.targets()?,
+                    &change,
+                    expect_generation,
+                    request,
+                )?))
+            }
+            StylesCommand::Remove { id, photos } => Ok(Response::Revisions(open()?.style_remove(
+                id,
+                &photos.targets()?,
+                request,
+            )?)),
+            StylesCommand::Compare {
+                id,
+                photos,
+                targets,
+                revision,
+                strengths,
+                cell,
+                roi,
+                output,
+            } => {
+                let targets = if let Some(path) = targets {
+                    read_json(&path)?
+                } else {
+                    photos
+                        .into_iter()
+                        .map(|photo| StyleRenderTarget {
+                            photo,
+                            selection: revision.clone(),
+                        })
+                        .collect()
+                };
+                render(
+                    RenderInput::StyleComparison {
+                        style: id,
+                        targets,
+                        strengths,
+                        roi: roi.roi,
+                        cell,
+                    },
+                    output,
+                )
+            }
+        },
         Command::Presets { command } => {
             if let PresetsCommand::Validate { file } = command {
                 let preset: Preset = read_json(&file)?;
@@ -2272,23 +2565,7 @@ fn run(cli: Cli) -> Result<Response> {
                     targets,
                     sync,
                 } => {
-                    if expect_revision.is_some() && photos.len() != 1 {
-                        return Err(Error::new(
-                            ErrorCode::InvalidArgument,
-                            "--expect-revision is for one positional photo; use --targets for group guards",
-                        ));
-                    }
-                    let targets: Vec<PresetTarget> = if let Some(path) = targets {
-                        read_json(&path)?
-                    } else {
-                        photos
-                            .into_iter()
-                            .map(|photo| PresetTarget {
-                                photo,
-                                expect_revision,
-                            })
-                            .collect()
-                    };
+                    let targets = preset_targets(photos, targets, expect_revision)?;
                     let sync = sync
                         .as_deref()
                         .map(read_json)

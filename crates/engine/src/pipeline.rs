@@ -541,7 +541,7 @@ impl Project {
             Some(checkpoint) => checkpoint,
             None => {
                 let has_detail = revision.graph.operations.iter().any(|op| {
-                    op.enabled && op.strength > 0.0 && matches!(&op.adjustment,
+                    op.enabled && revision.graph.operation_strength(op) > 0.0 && matches!(&op.adjustment,
                         Adjustment::Photographic { parameters: Photographic::Detail { amount, .. }, .. } | Adjustment::Localized { parameters: Photographic::Detail { amount, .. }, .. }
                             if *amount > 0.0)
                 });
@@ -560,6 +560,7 @@ impl Project {
             let previous = &stages[pass.start];
             let next = &stages[pass.end];
             let op = pass.operation;
+            let strength = revision.graph.operation_strength(op);
             match &op.adjustment {
                 Adjustment::LensProfile { .. } => {
                     let map = next
@@ -600,7 +601,7 @@ impl Project {
                     crate::adjustment::apply(
                         &mut raster,
                         parameters,
-                        op.strength as f32,
+                        strength as f32,
                         weights.as_deref(),
                     );
                 }
@@ -609,7 +610,7 @@ impl Project {
                 } => {
                     let weights =
                         crate::selection::sample_local(self, &raster, previous.geometry, masks)?;
-                    adjustment::apply(&mut raster, parameters, op.strength as f32, Some(&weights));
+                    adjustment::apply(&mut raster, parameters, strength as f32, Some(&weights));
                 }
                 Adjustment::Retouch { .. } => {
                     crate::retouch::apply(self, photo, &mut raster, op)?;
@@ -618,7 +619,7 @@ impl Project {
                     crate::external::patch::apply(self, &mut raster, previous, op)?;
                 }
                 Adjustment::Exposure { ev } => {
-                    adjustment::apply_exposure(&mut raster, *ev, op.strength, None);
+                    adjustment::apply_exposure(&mut raster, *ev, strength, None);
                 }
                 Adjustment::Crop { .. } => {
                     let incoming = u64::from(raster.width) * u64::from(raster.height);
@@ -784,6 +785,7 @@ impl Project {
             .position(|op| op.id == operation)
             .ok_or_else(|| error(ErrorCode::NotFound, "localized operation was not found"))?;
         let op = revision.graph.operations[index].clone();
+        let effective_strength = revision.graph.operation_strength(&op);
         let Adjustment::Localized {
             masks, parameters, ..
         } = &op.adjustment
@@ -799,7 +801,7 @@ impl Project {
         let (mut raster, mut mapping) =
             self.render_revision(&photo, &revision, None, None, None)?;
         let strength = if op.enabled && !parameters.neutral() {
-            op.strength as f32
+            effective_strength as f32
         } else {
             0.0
         };
@@ -953,6 +955,66 @@ impl Project {
                 }
                 Ok((result, mappings))
             }
+            RenderKind::StyleComparison {
+                style,
+                targets,
+                strengths,
+                roi,
+                cell,
+            } => self.style_comparison(*style, targets, strengths, *roi, *cell),
         }
+    }
+
+    fn style_comparison(
+        &self,
+        style: Uuid,
+        targets: &[RenderTarget],
+        strengths: &[f64],
+        roi: Option<PixelRegion>,
+        cell: u32,
+    ) -> Result<(Raster, Vec<Mapping>)> {
+        let (width, height) = roi.map_or((cell, cell), |roi| {
+            ((roi.width + 8).max(72), roi.height + 8)
+        });
+        let row_height = height + 20;
+        let mut result = canvas(
+            width * strengths.len() as u32,
+            row_height * targets.len() as u32,
+        )?;
+        let mut mappings = Vec::with_capacity(targets.len() * strengths.len());
+        for (row, target) in targets.iter().enumerate() {
+            let photo = self.photo(&target.photo_id.to_string())?;
+            let mut revision = revision_in(&self.db, photo.id, target.revision_id)?;
+            for (column, &strength) in strengths.iter().enumerate() {
+                let group = revision.graph.style_mut(style)?;
+                group.strength_override = Some(strength);
+                group.enabled_override = Some(true);
+                let (panel, mut mapping) = self.render_revision(
+                    &photo,
+                    &revision,
+                    None,
+                    roi,
+                    roi.is_none().then_some(cell - 8),
+                )?;
+                let x = column as u32 * width;
+                let y = row as u32 * row_height;
+                let left = x + (width - panel.width) / 2;
+                let top = y + (height - panel.height) / 2;
+                blit(&mut result, &panel, left, top);
+                let percent = format!("{:.3}", strength * 100.0);
+                let percent = percent.trim_end_matches('0').trim_end_matches('.');
+                let caption_y = if targets.len() == 1 {
+                    y + height + 5
+                } else {
+                    label(&mut result, &photo.short_id, x + 4, y + height + 2);
+                    y + height + 11
+                };
+                label(&mut result, &format!("{percent}%"), x + 4, caption_y);
+                mapping.artifact.x = f64::from(left);
+                mapping.artifact.y = f64::from(top);
+                mappings.push(mapping);
+            }
+        }
+        Ok((result, mappings))
     }
 }

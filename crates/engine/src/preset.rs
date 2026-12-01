@@ -104,6 +104,9 @@ pub struct PresetItem {
     pub adjustment: Adjustment,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub semantic: Option<SemanticBinding>,
+    /// A captured mask is photo-specific. Retain its existing override or supply a semantic binding in a new edition.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local_only: bool,
     pub enabled: bool,
     #[schemars(range(min = 0.0, max = 1.0))]
     pub strength: f64,
@@ -132,6 +135,8 @@ pub struct PresetBinding {
     pub edition: u32,
     pub category: PresetCategory,
     pub overridden: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local_mask_override: bool,
 }
 
 impl PresetBinding {
@@ -233,10 +238,12 @@ impl SemanticBinding {
         }
         for region in self.regions() {
             validate_role(&region.role)?;
-            if matches!(region.region, Region::Foreground | Region::Background) {
+            if matches!(region.region, Region::Foreground | Region::Background)
+                && !self.accept_proposals
+            {
                 return Err(Error::new(
                     ErrorCode::InvalidArgument,
-                    "this preset binding expects a region belonging to a subject role",
+                    "scene regions require accept_proposals and use the role's analysis",
                 ));
             }
         }
@@ -253,23 +260,61 @@ pub struct PresetSync {
     pub reset_overrides: bool,
 }
 
+pub(crate) struct PresetSlotState {
+    pub index: Option<usize>,
+    pub preserve_operation: bool,
+    pub preserve_mask: bool,
+}
+
+impl Graph {
+    pub(crate) fn preset_slot_index(&self, preset: Uuid, slot: Uuid) -> Option<usize> {
+        self.operations.iter().position(|op| {
+            op.preset
+                .as_ref()
+                .is_some_and(|binding| binding.matches_slot(preset, slot))
+        })
+    }
+}
+
 impl PresetSync {
     pub(crate) fn selects(&self, slot: Uuid, category: PresetCategory) -> bool {
         (self.categories.is_empty() || self.categories.contains(&category))
             && (self.slots.is_empty() || self.slots.contains(&slot))
     }
 
-    fn preserves_override(&self, graph: &Graph, preset: Uuid, slot: Uuid) -> bool {
-        !self.reset_overrides
-            && (graph
-                .preset_removals
-                .iter()
-                .any(|binding| binding.matches_slot(preset, slot))
+    pub(crate) fn slot_state(
+        &self,
+        graph: &Graph,
+        preset: Uuid,
+        slot: Uuid,
+        local_only: bool,
+    ) -> PresetSlotState {
+        let index = graph.preset_slot_index(preset, slot);
+        let existing = index.map(|index| &graph.operations[index]);
+        let binding = existing.and_then(|op| op.preset.as_ref());
+        let preserve_operation = !self.reset_overrides
+            && (binding.is_some_and(|binding| binding.overridden)
                 || graph
-                    .operations
+                    .preset_removals
                     .iter()
-                    .filter_map(|op| op.preset.as_ref())
-                    .any(|binding| binding.overridden && binding.matches_slot(preset, slot)))
+                    .any(|binding| binding.matches_slot(preset, slot)));
+        PresetSlotState {
+            index,
+            preserve_operation,
+            preserve_mask: existing.is_some_and(|op| self.preserves_mask(op, local_only)),
+        }
+    }
+
+    fn preserves_mask(&self, op: &Operation, local_only: bool) -> bool {
+        (local_only || !self.reset_overrides)
+            && op
+                .preset
+                .as_ref()
+                .is_some_and(|binding| binding.local_mask_override)
+            && matches!(
+                op.adjustment,
+                Adjustment::Localized { .. } | Adjustment::Photographic { mask: Some(_), .. }
+            )
     }
 }
 
@@ -296,6 +341,15 @@ impl Preset {
         let mut slots = HashSet::with_capacity(self.items.len());
         for item in &self.items {
             let category = PresetCategory::of(&item.adjustment)?;
+            if item.local_only
+                && (item.semantic.is_some()
+                    || !matches!(item.adjustment, Adjustment::Photographic { .. }))
+            {
+                return Err(Error::new(
+                    ErrorCode::InvalidArgument,
+                    "a local-only slot requires a photographic operator without a portable binding",
+                ));
+            }
             if item.slot_id.is_nil() || !slots.insert(item.slot_id) {
                 return Err(Error::new(
                     ErrorCode::InvalidArgument,
@@ -372,12 +426,45 @@ impl PresetItem {
                 edition: preset.edition,
                 category,
                 overridden: false,
+                local_mask_override: false,
             }),
         }
     }
+
+    pub(crate) fn operation_with_saved_mask(
+        &self,
+        existing: &Operation,
+        preset: &Preset,
+        category: PresetCategory,
+    ) -> Result<Operation> {
+        let mut operation = self.operation(existing.id, preset, category);
+        let mut adjustment = existing.adjustment.clone();
+        let replacement = photographic_parameters(&operation.adjustment);
+        match &mut adjustment {
+            Adjustment::Photographic {
+                parameters,
+                mask: Some(_),
+                ..
+            }
+            | Adjustment::Localized { parameters, .. } => *parameters = replacement,
+            _ => {
+                return Err(Error::new(
+                    ErrorCode::InvalidGraph,
+                    "captured style mask is missing",
+                ));
+            }
+        }
+        operation.adjustment = adjustment;
+        operation
+            .preset
+            .as_mut()
+            .expect("a preset item has a binding")
+            .local_mask_override = true;
+        Ok(operation)
+    }
 }
 
-fn preset_in(db: &Connection, id: Uuid, edition: Option<u32>) -> Result<Preset> {
+pub(crate) fn preset_in(db: &Connection, id: Uuid, edition: Option<u32>) -> Result<Preset> {
     let raw: String = db.query_row(
         "SELECT record FROM presets WHERE id = ?1 AND (?2 IS NULL OR edition = ?2) ORDER BY edition DESC LIMIT 1",
         params![id.to_string(), edition], |row| row.get(0)
@@ -500,6 +587,7 @@ impl Project {
                         slot_id: Uuid::new_v4(),
                         adjustment: op.adjustment,
                         semantic: None,
+                        local_only: false,
                         enabled: op.enabled,
                         strength: op.strength,
                     });
@@ -533,6 +621,9 @@ impl Project {
         let key = signature("presets import", &(&preset, expect_edition))?;
         self.mutation(request, &key, |tx| {
             preset.validate()?;
+            if crate::style::defaults_in(tx, preset.id)?.is_some() {
+                crate::style::validate_preset(&preset)?;
+            }
             let saved = preset_in(tx, preset.id, None);
             match saved {
                 Ok(existing) if existing == preset => return Ok(existing),
@@ -635,8 +726,32 @@ impl Project {
                         "use presets synchronize for presets with subject-role bindings or mapped reshapes",
                     ));
                 }
-                if synchronize(&preset, &mut revision.graph, sync, &HashMap::new(), false)? {
-                    stages(&photo, &revision.graph)?;
+                let old_ops = revision.graph.operations.clone();
+                let old_removals = revision.graph.preset_removals.clone();
+                synchronize(
+                    &preset,
+                    &mut revision.graph,
+                    sync,
+                    &HashMap::new(),
+                    false,
+                    MissingRegionPolicy::Reject,
+                )?;
+                let style = crate::style::defaults_in(tx, id)?;
+                let style_changed = if let Some(defaults) = style.as_ref() {
+                    crate::style::validate_preset(&preset)?;
+                    revision.graph.attach_style(&preset, defaults.clone())
+                } else {
+                    false
+                };
+                if style_changed
+                    || revision.graph.operations != old_ops
+                    || revision.graph.preset_removals != old_removals
+                {
+                    if style.is_some() {
+                        self.checked_stages(&photo, &revision)?;
+                    } else {
+                        stages(&photo, &revision.graph)?;
+                    }
                     revision = commit_revision(tx, revision)?;
                 }
                 revisions.push(revision);
@@ -678,7 +793,7 @@ fn validate_slot_history(db: &Connection, preset: &Preset) -> Result<()> {
     Ok(())
 }
 
-fn store(db: &Connection, preset: &Preset) -> Result<()> {
+pub(crate) fn store(db: &Connection, preset: &Preset) -> Result<()> {
     preset.validate()?;
     db.execute(
         "INSERT INTO presets(id, edition, record) VALUES (?1,?2,?3)",
@@ -697,14 +812,13 @@ fn synchronize(
     sync: &PresetSync,
     masks: &HashMap<Uuid, LocalMask>,
     preserve_unresolved: bool,
-) -> Result<bool> {
+    missing: MissingRegionPolicy,
+) -> Result<()> {
     let belongs = |binding: &PresetBinding| binding.preset_id == preset.id;
     let has_retouch = preset
         .items
         .iter()
         .any(|item| matches!(item.adjustment, Adjustment::Retouch { .. }));
-    let original_operations = graph.operations.clone();
-    let original_tombstones = graph.preset_removals.clone();
     if sync.reset_overrides {
         graph.preset_removals.retain(|binding| {
             !belongs(binding) || !sync.selects(binding.slot_id, binding.category)
@@ -720,27 +834,21 @@ fn synchronize(
     });
     for item in &preset.items {
         let category = PresetCategory::of(&item.adjustment)?;
-        if !sync.selects(item.slot_id, category)
-            || graph
-                .preset_removals
-                .iter()
-                .any(|binding| binding.matches_slot(preset.id, item.slot_id))
+        if !sync.selects(item.slot_id, category) {
+            continue;
+        }
+        let state = sync.slot_state(graph, preset.id, item.slot_id, item.local_only);
+        if state.preserve_operation {
+            continue;
+        }
+        let existing = state.index.map(|index| &mut graph.operations[index]);
+        let saved_mask = existing.as_ref().filter(|_| state.preserve_mask);
+        if item.local_only && saved_mask.is_none() && missing == MissingRegionPolicy::Reject {
+            return Err(missing_local_mask(item.slot_id));
+        }
+        if saved_mask.is_none()
+            && (item.local_only || item.semantic.is_some() && !masks.contains_key(&item.slot_id))
         {
-            continue;
-        }
-        let existing = graph.operations.iter_mut().find(|op| {
-            op.preset
-                .as_ref()
-                .is_some_and(|binding| binding.matches_slot(preset.id, item.slot_id))
-        });
-        if existing.as_ref().is_some_and(|op| {
-            op.preset
-                .as_ref()
-                .is_some_and(|b| b.overridden && !sync.reset_overrides)
-        }) {
-            continue;
-        }
-        if item.semantic.is_some() && !masks.contains_key(&item.slot_id) {
             if let Some(op) = existing
                 && !preserve_unresolved
             {
@@ -748,12 +856,18 @@ fn synchronize(
             }
             continue;
         }
-        let mut operation = item.operation(
-            existing.as_ref().map_or_else(Uuid::new_v4, |op| op.id),
-            preset,
-            category,
-        );
-        if let Some(masks) = masks.get(&item.slot_id) {
+        let mut operation = if let Some(op) = saved_mask {
+            item.operation_with_saved_mask(op, preset, category)?
+        } else {
+            item.operation(
+                existing.as_ref().map_or_else(Uuid::new_v4, |op| op.id),
+                preset,
+                category,
+            )
+        };
+        if saved_mask.is_none()
+            && let Some(masks) = masks.get(&item.slot_id)
+        {
             match &mut operation.adjustment {
                 Adjustment::Retouch {
                     masks: adjustment_masks,
@@ -763,14 +877,9 @@ fn synchronize(
                     operation.anchor = existing.as_ref().and_then(|op| op.anchor.clone());
                 }
                 adjustment => {
-                    let parameters = match adjustment {
-                        Adjustment::Photographic { parameters, .. } => parameters.clone(),
-                        Adjustment::Exposure { ev } => Photographic::Exposure { ev: *ev },
-                        _ => unreachable!("validated preset adjustment"),
-                    };
                     *adjustment = Adjustment::Localized {
                         version: 1,
-                        parameters,
+                        parameters: photographic_parameters(adjustment),
                         masks: masks.clone(),
                     };
                 }
@@ -806,6 +915,7 @@ fn synchronize(
                 item.slot_id == binding.slot_id
                     && (!preserve_unresolved
                         || item.semantic.is_none()
+                        || sync.preserves_mask(op, item.local_only)
                         || masks.contains_key(&item.slot_id))
             })
         {
@@ -817,7 +927,24 @@ fn synchronize(
     for (index, (_, _, op)) in indices.into_iter().zip(ordered) {
         graph.operations[index] = op;
     }
-    Ok(graph.operations != original_operations || graph.preset_removals != original_tombstones)
+    Ok(())
+}
+
+fn photographic_parameters(adjustment: &Adjustment) -> Photographic {
+    match adjustment {
+        Adjustment::Photographic { parameters, .. } => parameters.clone(),
+        Adjustment::Exposure { ev } => Photographic::Exposure { ev: *ev },
+        _ => unreachable!("validated preset adjustment"),
+    }
+}
+
+fn missing_local_mask(slot: Uuid) -> Error {
+    Error::new(
+        ErrorCode::Unsupported,
+        format!(
+            "slot {slot} requires its existing photo-specific mask or a portable semantic binding in the preset"
+        ),
+    )
 }
 
 #[derive(Clone, Debug, Deserialize, JsonSchema, Serialize, PartialEq)]
@@ -868,6 +995,7 @@ pub(crate) struct FrozenPresetDependencies<'a> {
         crate::RecipeReshapeMapping,
         Option<crate::ReshapeDependencies>,
     )],
+    pub style: Option<&'a crate::StyleDefaults>,
 }
 
 struct PreparedTarget {
@@ -909,12 +1037,21 @@ impl Project {
                     ),
                 ));
             }
-            let input = ResolveSelection {
-                definition: SelectionDefinition::SubjectRegion {
+            let definition = if matches!(key.region, Region::Foreground | Region::Background) {
+                SelectionDefinition::SceneRegion {
+                    analysis: analysis.id,
+                    region: key.region,
+                    accept_proposal: true,
+                }
+            } else {
+                SelectionDefinition::SubjectRegion {
                     subject,
                     region: key.region,
                     accept_proposal: true,
-                },
+                }
+            };
+            let input = ResolveSelection {
+                definition,
                 revision: Selection::Revision(analysis.input.revision_id),
                 stage: None,
                 amend: None,
@@ -960,19 +1097,37 @@ impl Project {
             let mut masks = HashMap::new();
             let mut issues = Vec::new();
             for item in &preset.items {
-                let Some(binding) = &item.semantic else {
+                if item.semantic.is_none() && !item.local_only {
                     continue;
-                };
+                }
                 let category = PresetCategory::of(&item.adjustment)?;
                 if !requested.sync.selects(item.slot_id, category) {
                     continue;
                 }
-                if requested
-                    .sync
-                    .preserves_override(&revision.graph, preset.id, item.slot_id)
-                {
+                let state = requested.sync.slot_state(
+                    &revision.graph,
+                    preset.id,
+                    item.slot_id,
+                    item.local_only,
+                );
+                if state.preserve_operation || state.preserve_mask {
                     continue;
                 }
+                let Some(binding) = &item.semantic else {
+                    let error = missing_local_mask(item.slot_id);
+                    if requested.missing == MissingRegionPolicy::Reject {
+                        return Err(error);
+                    }
+                    issues.push(SemanticSyncIssue {
+                        slot_id: item.slot_id,
+                        code: error.code,
+                        region_state: None,
+                        region: None,
+                        reshape_area: None,
+                        message: error.message,
+                    });
+                    continue;
+                };
                 let mut failed_region = None;
                 let result = (|| {
                     let mut resolve = |region: &SemanticRegion| {
@@ -1054,13 +1209,30 @@ impl Project {
         frozen: Option<FrozenPresetDependencies<'_>>,
         request: Option<&str>,
     ) -> Result<Vec<SemanticSyncResult>> {
+        self.synchronize_preset(id, edition, requested, frozen, false, request)
+    }
+
+    pub(crate) fn synchronize_preset(
+        &mut self,
+        id: Uuid,
+        edition: Option<u32>,
+        requested: &SemanticPresetSync,
+        frozen: Option<FrozenPresetDependencies<'_>>,
+        activate_style: bool,
+        request: Option<&str>,
+    ) -> Result<Vec<SemanticSyncResult>> {
         if !(1..=200).contains(&requested.targets.len()) {
             return Err(Error::new(
                 ErrorCode::InvalidArgument,
                 "semantic synchronization requires 1–200 photos",
             ));
         }
-        let key = signature("presets synchronize", &(id, edition, requested))?;
+        let command = if activate_style {
+            "styles apply"
+        } else {
+            "presets synchronize"
+        };
+        let key = signature(command, &(id, edition, requested))?;
         if let Some(result) = receipt(&self.db, request, &key)? {
             return Ok(result);
         }
@@ -1106,6 +1278,37 @@ impl Project {
             verify_frozen(&self.db, &self.photo(&requested.targets[0].photo)?)?;
         }
         let preset = self.preset(id, edition)?;
+        let previous_style = crate::style::defaults_in(&self.db, id)?;
+        if let Some(frozen) = &frozen
+            && frozen.style != previous_style.as_ref()
+        {
+            return Err(Error::new(
+                ErrorCode::RevisionConflict,
+                "style defaults changed after batch planning",
+            ));
+        }
+        let style = previous_style
+            .clone()
+            .or_else(|| activate_style.then(|| crate::StyleDefaults::initial(id)));
+        if style.is_some() {
+            crate::style::validate_preset(&preset)?;
+        }
+        let first_activation = activate_style && previous_style.is_none();
+        let (guard_edition, expected_edition) = if first_activation && edition.is_some() {
+            let latest = self.preset(id, None)?;
+            if latest.edition != preset.edition {
+                crate::style::validate_preset(&latest).map_err(|mut error| {
+                    error.message = format!(
+                        "latest preset edition {}: {}",
+                        latest.edition, error.message
+                    );
+                    error
+                })?;
+            }
+            (None, latest.edition)
+        } else {
+            (edition, preset.edition)
+        };
         let mappings = crate::preset_shape::index_mappings(&preset, &requested.reshape_mappings)?;
         let prepared = self.prepare_semantic(&preset, requested)?;
         let photos: HashSet<_> = prepared.iter().map(|target| target.photo.id).collect();
@@ -1131,7 +1334,11 @@ impl Project {
                 &requested.sync,
                 &target.masks,
                 frozen.is_some(),
+                requested.missing,
             )?;
+            let style_changed = style
+                .as_ref()
+                .is_some_and(|settings| revision.graph.attach_style(&preset, settings.clone()));
             let mut issues = std::mem::take(&mut target.issues);
             for index in 0..revision.graph.operations.len() {
                 let op = revision.graph.operations[index].clone();
@@ -1240,18 +1447,17 @@ impl Project {
                     requested
                         .sync
                         .selects(slot.slot_id, PresetCategory::Retouch)
-                        && !requested
-                            .sync
-                            .preserves_override(&revision.graph, id, slot.slot_id)
+                })
+                .filter_map(|slot| {
+                    let state = requested
+                        .sync
+                        .slot_state(&revision.graph, id, slot.slot_id, false);
+                    (!state.preserve_operation).then_some((slot, state.index))
                 })
                 .collect();
             let insertion = crate::preset_shape::reshape_insertion_index(&revision.graph);
-            reshape_slots.sort_by_cached_key(|slot| {
-                let index =
-                    crate::preset_shape::reshape_slot_index(&revision.graph, id, slot.slot_id);
-                (index.unwrap_or(insertion), index.is_none())
-            });
-            for slot in reshape_slots {
+            reshape_slots.sort_by_key(|(_, index)| (index.unwrap_or(insertion), index.is_none()));
+            for (slot, _) in reshape_slots {
                 let mapping = mappings.get(&(photo.id, slot.slot_id)).copied();
                 let qualification = mapping
                     .ok_or_else(crate::preset_shape::missing_mapping)
@@ -1284,12 +1490,13 @@ impl Project {
                     Err(error) => return Err(error),
                 }
             }
-            let changed = revision.graph.operations != old_ops
+            let changed = style_changed
+                || revision.graph.operations != old_ops
                 || revision.graph.preset_removals != old_removals;
             if frozen.is_some() {
                 self.validate_batch_revision(photo, &revision)?;
             } else {
-                if !qualifications.is_empty() {
+                if !qualifications.is_empty() || (style.is_some() && changed) {
                     self.checked_stages(photo, &revision)?;
                 } else if changed {
                     stages(photo, &revision.graph)?;
@@ -1302,11 +1509,23 @@ impl Project {
         }
 
         self.mutation(request, &key, |tx| {
-            if preset_in(tx, id, edition)?.edition != preset.edition {
+            if crate::style::defaults_in(tx, id)? != previous_style {
+                return Err(Error::new(
+                    ErrorCode::RevisionConflict,
+                    "style defaults changed during semantic resolution",
+                ));
+            }
+            if preset_in(tx, id, guard_edition)?.edition != expected_edition {
                 return Err(Error::new(
                     ErrorCode::RevisionConflict,
                     "preset edition changed during semantic resolution",
                 ));
+            }
+            if first_activation {
+                style
+                    .as_ref()
+                    .expect("an activated style has defaults")
+                    .store(tx)?;
             }
             let mut report = Vec::with_capacity(candidates.len());
             for (target, mut revision, issues, qualifications, changed) in candidates {

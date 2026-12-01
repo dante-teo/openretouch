@@ -131,14 +131,6 @@ pub(crate) fn missing_mapping() -> Error {
     )
 }
 
-pub(crate) fn reshape_slot_index(graph: &Graph, preset: Uuid, slot: Uuid) -> Option<usize> {
-    graph.operations.iter().position(|op| {
-        op.preset
-            .as_ref()
-            .is_some_and(|binding| binding.matches_slot(preset, slot))
-    })
-}
-
 pub(crate) fn reshape_insertion_index(graph: &Graph) -> usize {
     graph
         .operations
@@ -166,7 +158,7 @@ impl Project {
         mapping: &RecipeReshapeMapping,
     ) -> Result<ReshapeDependencies> {
         let dependencies = mapping.dependencies(&self.db, photo)?;
-        let index = reshape_slot_index(&revision.graph, preset.id, slot.slot_id);
+        let index = revision.graph.preset_slot_index(preset.id, slot.slot_id);
         let position = index.unwrap_or_else(|| reshape_insertion_index(&revision.graph));
         let mut prefix = revision.clone();
         prefix.graph.operations.truncate(position);
@@ -208,6 +200,7 @@ impl Project {
             edition: preset.edition,
             category: PresetCategory::Retouch,
             overridden: false,
+            local_mask_override: false,
         });
 
         if let Some(index) = index {
