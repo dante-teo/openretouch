@@ -674,6 +674,8 @@ pub enum RenderKind {
         mask: Uuid,
         roi: Option<PixelRegion>,
         transparent: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        boundary: bool,
     },
     EffectiveMask {
         target: RenderTarget,
@@ -1267,6 +1269,8 @@ pub enum RenderInput {
         mask: Uuid,
         roi: Option<PixelRegion>,
         transparent: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        boundary: bool,
     },
     EffectiveMask {
         photo: String,

@@ -2967,3 +2967,238 @@ fn batch_recipe_preserves_a_renderable_revision_when_an_update_would_stale_a_clo
         rerendered["artifact"]["blake3"]
     );
 }
+
+#[test]
+fn boundary_refinement_keeps_native_mask_patches_and_painted_corrections() {
+    use serde_json::json;
+
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path();
+    let project = root.join("masks.orp");
+    let source = root.join("input.png");
+    let photo = ImageBuffer::from_fn(24, 12, |x, _| {
+        if x < 12 {
+            Rgba([22000_u16, 16000, 15000, u16::MAX])
+        } else {
+            Rgba([19000_u16, 22000, 24000, u16::MAX])
+        }
+    });
+    DynamicImage::ImageRgba16(photo).save(&source).unwrap();
+    ok(&project, &["project", "create"]);
+    let imported = ok(&project, &["import", as_path(&source)]);
+    let photo = as_str(&imported[0]["short_id"]);
+    let request_path = root.join("mask.json");
+    let write = |definition| {
+        fs::write(
+            &request_path,
+            serde_json::to_vec(&json!({"definition": definition})).unwrap(),
+        )
+        .unwrap();
+    };
+    let resolve = |definition| {
+        write(definition);
+        let saved = ok(
+            &project,
+            &["masks", "resolve", photo, as_path(&request_path)],
+        );
+        as_str(&saved["mask"]["id"]).to_owned()
+    };
+    let export = |id: &str, name: &str| {
+        let path = root.join(name);
+        ok(&project, &["masks", "export", id, "-o", as_path(&path)]);
+        image::open(path).unwrap().into_luma16()
+    };
+    let base =
+        resolve(json!({"type":"rectangle","rect":{"x":2.0,"y":1.0,"width":8.0,"height":10.0}}));
+    let file = root.join("crop.png");
+    let roi = json!({"x":8,"y":4,"width":4,"height":3});
+    let middle = [0, 30000, 32768, u16::MAX];
+    ImageBuffer::from_fn(4, 3, |x, _| image::Luma([middle[x as usize]]))
+        .save(&file)
+        .unwrap();
+    let patch =
+        resolve(json!({"type":"patch","input":base,"path":file,"channel":"gray","roi":roi}));
+    write(
+        json!({"type":"patch","input":base,"path":file,"channel":"gray",
+                "roi":{"x":8,"y":4,"width":5,"height":3}}),
+    );
+    assert_eq!(
+        invoke(
+            &project,
+            &["masks", "resolve", photo, as_path(&request_path)],
+            2
+        )["error"]["code"],
+        "invalid_argument"
+    );
+    fs::remove_file(&file).unwrap();
+    let painted = resolve(json!({
+        "type":"brush","base":patch,"erase":true,
+        "points":[{"x":6.5,"y":5.5}],
+        "settings":{"radius":1.0,"hardness":1.0,"opacity":0.75,"flow":1.0,"spacing":0.2}
+    }));
+    let preserved =
+        resolve(json!({"type":"rectangle","rect":{"x":11.0,"y":3.0,"width":1.0,"height":1.0}}));
+    let refine = |replace_manual| {
+        resolve(json!({
+            "type":"refine","input":painted,"replace_manual":replace_manual,
+            "refinement":{"type":"boundary","profile":"silhouette","radius":2,
+                          "roi":{"x":5,"y":3,"width":10,"height":6},
+                          "preserve":preserved}
+        }))
+    };
+    let refined = refine(false);
+    let replaced = refine(true);
+    let original = export(&base, "base.png");
+    let patched = export(&patch, "patch.png");
+    let brushed = export(&painted, "painted.png");
+    let result = export(&refined, "refined.png");
+    let override_result = export(&replaced, "override.png");
+    for (x, y, pixel) in original.enumerate_pixels() {
+        let in_patch = (8..12).contains(&x) && (4..7).contains(&y);
+        let in_refinement = (5..15).contains(&x) && (3..9).contains(&y);
+        if in_patch {
+            assert_eq!(patched.get_pixel(x, y).0[0], middle[(x - 8) as usize]);
+        } else {
+            assert_eq!(patched.get_pixel(x, y), pixel);
+        }
+        if in_patch
+            || !in_refinement
+            || patched.get_pixel(x, y) != brushed.get_pixel(x, y)
+            || (x, y) == (11, 3)
+        {
+            assert_eq!(result.get_pixel(x, y), brushed.get_pixel(x, y), "{x},{y}");
+        }
+    }
+    assert_ne!(result, brushed);
+    assert_ne!(override_result.get_pixel(9, 5), brushed.get_pixel(9, 5));
+    assert_eq!(export(&patch, "historical.png"), patched);
+
+    let review = ok(
+        &project,
+        &["masks", "boundary", &refined, "--roi", "8,4,4,3"],
+    );
+    assert_eq!(review["transition_pixels"], 6);
+    assert_eq!(
+        review["mapping"]["source"],
+        json!({"x":8.0,"y":4.0,"width":4.0,"height":3.0})
+    );
+    assert_eq!(review["tiles"][0]["roi"], roi);
+    let overlay = root.join("boundary.png");
+    ok(
+        &project,
+        &[
+            "masks",
+            "overlay",
+            &refined,
+            "--boundary",
+            "--transparent",
+            "--roi",
+            "8,4,4,3",
+            "-o",
+            as_path(&overlay),
+        ],
+    );
+    let overlay = image::open(overlay).unwrap();
+    assert_eq!((overlay.width(), overlay.height()), (4, 3));
+
+    let path = resolve(json!({"type":"polygon","points":[
+        {"x":13.0,"y":3.0},{"x":15.0,"y":3.0},{"x":14.0,"y":5.0}
+    ]}));
+    let combined = resolve(json!({"type":"combine","operator":"union",
+                                  "inputs":[refined,path],"preserve":[path]}));
+    let combined_result = resolve(json!({"type":"refine","input":combined,
+        "refinement":{"type":"boundary","profile":"silhouette","radius":2}}));
+    let feathered = resolve(json!({"type":"refine","input":combined,
+        "refinement":{"type":"feather","radius":2}}));
+    let feathered_values = export(&feathered, "feathered.png");
+    let path_values = export(&path, "path.png");
+    let combined_values = export(&combined, "combined.png");
+    let combined_result_values = export(&combined_result, "combined-refined.png");
+    for (x, y, pixel) in path_values.enumerate_pixels() {
+        if pixel.0[0] > 0 {
+            assert_eq!(
+                combined_result_values.get_pixel(x, y),
+                combined_values.get_pixel(x, y)
+            );
+            assert_eq!(
+                feathered_values.get_pixel(x, y),
+                combined_values.get_pixel(x, y)
+            );
+        }
+    }
+    ok(&project, &["project", "validate"]);
+}
+
+#[test]
+fn boundary_memory_budget_counts_resident_masks_and_tile_scratch() {
+    use serde_json::json;
+
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path();
+    let project = root.join("masks.orp");
+    let source = root.join("input.png");
+    image::RgbImage::new(2048, 1024).save(&source).unwrap();
+    ok(&project, &["project", "create"]);
+    let imported = ok(&project, &["import", as_path(&source)]);
+    let photo = as_str(&imported[0]["short_id"]);
+    let warm = root.join("warm.png");
+    ok(
+        &project,
+        &[
+            "inspect",
+            "roi",
+            photo,
+            "--x",
+            "300",
+            "--y",
+            "180",
+            "--width",
+            "120",
+            "--height",
+            "120",
+            "-o",
+            as_path(&warm),
+        ],
+    );
+    let request = root.join("mask.json");
+    let write = |definition: &Value| {
+        fs::write(
+            &request,
+            serde_json::to_vec(&json!({"definition": definition})).unwrap(),
+        )
+        .unwrap();
+    };
+    let args = ["masks", "resolve", photo, as_path(&request)];
+    let resolve = |definition| {
+        write(&definition);
+        ok(&project, &args)["mask"]["id"].clone()
+    };
+    let base = resolve(
+        json!({"type":"rectangle","rect":{"x":300.0,"y":200.0,"width":800.0,"height":400.0}}),
+    );
+    let painted = resolve(json!({
+        "type":"brush","base":base,"erase":true,"points":[{"x":310.5,"y":220.5}],
+        "settings":{"radius":1.0,"hardness":1.0,"opacity":1.0,"flow":1.0,"spacing":0.2}
+    }));
+    let mut definition = json!({
+        "type":"refine","input":painted,
+        "refinement":{"type":"boundary","profile":"silhouette","radius":64,"preserve":base}
+    });
+    let run = |status| {
+        decode(
+            command(&project)
+                .args(args)
+                .env("OPENRETOUCH_MEMORY_MIB", "64")
+                .output()
+                .unwrap(),
+            status,
+        )
+    };
+    write(&definition);
+    let error = run(5);
+    assert_eq!(error["error"]["code"], "unsupported");
+    assert!(as_str(&error["error"]["message"]).contains("estimated raster memory"));
+    definition["refinement"]["roi"] = json!({"x":300,"y":180,"width":120,"height":120});
+    write(&definition);
+    run(0);
+}

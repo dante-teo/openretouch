@@ -75,7 +75,12 @@ Manual rectangles integrate exact area at pixel edges. Ellipses and polygon path
 | Feather and smooth | One or two separable box means on the clipped neighborhood |
 | Component filtering | 4-connected values at or above the threshold. Discard smaller components and sub-threshold values. Retained pixels keep their weights. Largest-component ties use scan order |
 | Hole fill | Set enclosed 4-connected components below the threshold to 1 if their pixel count fits the area limit. Exterior-connected components are preserved |
+| Native boundary | Profile-specific, tiled refinement reads color-managed source-resolution image samples. Tiles include a halo and share the original unmodified mask. An ROI bounds writes, and explicitly preserved pixels retain their original float coverage |
 | Edge-aware and guided | Bilateral smoothing in a local OKLab neighborhood, or a local linear fit to OKLab lightness with configurable regularization. The latter keeps uniform interior/exterior coverage outside its boundary band |
+
+The silhouette and skin profiles use the existing luminance-guided fit with default radii of 24 and 32 native pixels. The 24-pixel clothing profile blends that fit with a shorter full-OKLab projection. The 8-pixel hair profile fits coverage along the coarse boundary normal when both sides have strong mask samples and a visible color difference. The 10-pixel detail profile uses a narrow guided transition and keeps the core of thin details above the hard-protection threshold. A split in the skin classifier between body and face uses the best non-skin competitor for the combined `skin` region. The individual face and body regions retain their own margins.
+
+An imported mask patch replaces coverage only in its native rectangle and creates a new immutable asset. Refinement follows the dependency recipes to restore the values in those rectangles, brush footprints, verified bindings and designated path corrections. A verified binding locks its full grid until it enters a combination, where it locks its nonzero footprint. An explicit override releases the inherited locks for that pass. Boundary diagnostics count fractional transitions and 50% threshold crossings and return native crop mappings. The subject inspection reports model review and visibility.
 
 Color range selections use straight working color from a named full-grid stage before spatial edits. Luminance uses linear Rec.2020 Y. Hue and chroma use polar OKLab with a circular hue interval. Sample matching uses Euclidean distance in the selected color space, closest inclusion/exclusion samples and a cubic transition band. Flood fill uses 4-connected neighbors and OKLab distance from the seed. Fully transparent pixels carry zero color selection weight. Recipes inherit the color and semantic stage dependencies of their input masks.
 
@@ -338,7 +343,7 @@ A tolerance file can adjust the threshold for labeling numerical deltas. For exa
 
 Run writes the results it could collect and returns a nonzero exit status when a case or corpus check fails, is unsupported, or could not run. The five known quality misses make a v0.3.0 replay exit nonzero even when every case runs. Compare returns nonzero for a new regression, including loss of support for a case that ran at baseline and missed a quality check. Inspect both the case status and its individual checks. A case can meet its fixed quality and correctness bounds while an individual timing check exceeds tolerance.
 
-For a focused timing replay, include the cases that previously ran on the same photo. For example, add both `--case export-45mp` and `--case mask-lips` to match the original warmup for `mask-lips`. The runner executes the export first. A replay with only `--case mask-lips` can compare its mask measurements while its timings are marked `unevaluated`. The case record stores this order in `timing_predecessors`. For older results, compare uses available numbered CLI receipts to recover the order.
+For a focused timing replay, include the cases that previously ran on the same photo. For example, add both `--case export-45mp` and `--case mask-lips` to match the original warmup for `mask-lips`. The runner executes the export first. A replay with only `--case mask-lips` can compare its mask measurements while its timings are marked `unevaluated`. The case record stores this order in `timing_predecessors`. Compare also checks each preceding case’s refinement recipe and recorded semantic exposure or hard-protection renders. For older results, compare uses available numbered CLI receipts to recover the order.
 
 ### Read the evidence
 
@@ -375,3 +380,59 @@ The December 1, 2026 full replay verified all 34 fixture checksums and ran all 3
 The full comparison flagged 20 timing checks over tolerance, mostly in vision, with matching CLI and vision-worker checksums and recorded settings. Several checks share an inference result from the same photo. For example, the SAM encoder measurement went from 1.095 s to 1.467 s for the analysis shared by the lips, neck, and face cases. Check the individual timing results before counting how many operations slowed down. Repeat the timing comparison with the same workload order when a release decision depends on the result.
 
 Run `"$benchmark_python" -m unittest discover -s spikes/benchmark` to check the benchmark logic. Use the full replay to verify image results and timings. For prompted subjects, hard protections, and preset synchronization, run the validator in [R3 vision and mask validation](#r3-vision-and-mask-validation).
+
+## R8 native mask refinement
+
+R8 reuses every R7 case, source checksum, reference outline, and fixed quality floor. Its optional benchmark mode substitutes the corresponding boundary profile for the 24-pixel guided pass. The original R7 mode remains the default. To compare the two modes, use the same environment and fixture inputs described above.
+
+```sh
+benchmark_python=target/r3-vision-venv/bin/python
+benchmark=spikes/benchmark/benchmark.py
+"$benchmark_python" "$benchmark" run --cli target/release/openretouch \
+  --fixtures target/r7-fixtures --vision-config target/r7-vision.json \
+  --mask-refinement boundary --semantic-edits --output target/r8-current
+"$benchmark_python" "$benchmark" compare target/r8-current/results.json \
+  --output target/r8-comparison.json
+```
+
+Replay the release binary with `--semantic-edits` to compare the extra measurements against the legacy guided mode. The probe applies +0.5 EV through the refined mask and measures the mean OKLab change inside and outside the reference trace. It also measures missing coverage and soft leakage. In the lip case a second edit uses the refined mask as hard protection. The runner counts changed hard-protected pixels, reference pixels protected and non-reference pixels blocked.
+
+Each semantic case records an unscaled 16-bit `native-after.png`, a `native-edit-pair.png` for viewing, and a difference image. The lip case also saves `native-protected.png`. The immutable R7 comparison uses `guided_seconds` and `guided_peak_rss_bytes`. The R8 command records the corresponding `boundary_refinement_seconds` and `boundary_refinement_peak_rss_bytes`. Compare these two phases with matching workloads. The underlying inference has its own wall time, encoder and decoder duration, and peak worker RSS.
+
+### December 1, 2026 results
+
+The Apple M1 Max replay used the same R7 settings and verified all 34 fixture checksums. All 36 cases ran. The same five cases missed their fixed bounds, including both automatic hair-boundary cases. The other 31 passed. Both people in the paired portrait had the same measured scores and zero pixels of overlap at the 50% threshold in both runs. The cropped rear face still returned an explicit review state. The R3 validator also passed frontal laterality confirmation, prompted subject isolation, hard protection, preset synchronization, and frozen rendering.
+
+| Region | IoU R7 → R8 | Dice R7 → R8 | Boundary F R7 → R8 | Thresholded leakage R7 → R8 |
+| --- | ---: | ---: | ---: | ---: |
+| Lips | 0.8853 → 0.9179 | 0.9392 → 0.9572 | 0.7499 → 0.8362 | 1.51% → 2.81% |
+| Neck | 0.8708 → 0.8703 | 0.9309 → 0.9306 | 0.4952 → 0.5064 | 6.92% → 6.63% |
+| Face | 0.8075 → 0.8082 | 0.8935 → 0.8940 | 0.1156 → 0.1194 | 7.32% → 6.96% |
+| Curls | 0.7698 → 0.7674 | 0.8699 → 0.8684 | 0.2644 → 0.2900 | 7.88% → 7.94% |
+| Red flyaways | 0.6566 → 0.6532 | 0.7927 → 0.7902 | 0.4182 → 0.4390 | 1.02% → 1.03% |
+| Short hair | 0.5433 → 0.5647 | 0.7041 → 0.7218 | 0.3711 → 0.3543 | 8.02% → 8.37% |
+| Suit | 0.9579 → 0.9582 | 0.9785 → 0.9786 | 0.4040 → 0.4246 | 1.01% → 1.04% |
+| Rear garment | 0.9806 → 0.9804 | 0.9902 → 0.9901 | 0.6728 → 0.6810 | 1.01% → 1.07% |
+| Left person | 0.8592 → 0.8592 | 0.9243 → 0.9243 | 0.5516 → 0.5516 | 4.99% → 4.99% |
+| Right person | 0.9249 → 0.9249 | 0.9610 → 0.9610 | 0.7276 → 0.7276 | 1.63% → 1.63% |
+
+The lip edit reduced the mean color change outside the trace from 0.002844 to 0.001977 in OKLab. Missing traced lip area fell from 10.25% to 5.71%, and soft coverage leakage fell from 9.59% to 6.68%. Hard protection covered 94.29% of the traced lips, up from 89.75%. It blocked 1.33% of the rest of the measured crop, up from 0.68%. Every sampled hard-protected pixel was bit-exact in both renders. The short-hair outline and lip thresholded leakage exceeded the comparison's regression tolerances. The neck outline improved and the mean color change outside its trace rose from 0.001820 to 0.001911.
+
+For the five 45 MP masks, peak refinement RSS fell from about 2.04 GiB to 1.03–1.05 GiB. The lip, neck, face, and short-hair refinements went from 1.51–1.65 s to 0.98–1.26 s. The clothing blend took 2.82 s on the suit and 0.39 s on the rear garment, up from 1.98 s and 0.24 s. Cold worker time across the semantic photos was 2.18–2.30 s with 0.98–1.01 GiB peak RSS. Landmark timing exceeded the original tolerance for five photographs. A fresh replay of the identical R7 binary also recorded higher landmark times than the original capture. These are single runs with the same worker and models. The direct timings above are descriptive for cases whose preceding workloads differ. The comparison marks those cases unevaluated for performance.
+
+A local OpenCV graph-cut pilot used two iterations for all three hair images. It fixed foreground more than nine pixels inside the coarse mask and background more than 24 pixels outside it. Its curls result had more thresholded leakage than either automatic workflow. In the red-flyaway case, the externally corrected 16-bit crop reached 0.5179 boundary F and 0.6810 IoU after reintegration. The saved coverage survived a subsequent refinement pass exactly. The native exposure probe on that crop changed pixels outside the trace by a mean of 0.000781 OKLab, compared with 0.000755 in R7. The correction demonstrates the external mask workflow. Automatic strand recovery, individual fingers, wider shoulder and arm coverage, and strongly occluded or overlapping subjects still need photographic qualification.
+
+### Verification after the R8 review fixes
+
+The post-fix replay verified all 34 fixture checksums and ran all 36 cases. All 600 quality and correctness measurements matched the earlier R8 run. The direct comparison found no timing regressions. Of the 404 PNG evidence files, 403 matched byte for byte. The external-patch candidate had identical pixels and differed only in ImageMagick timestamps.
+
+The run passed 31 cases and still returned exit status 1 for five existing quality misses. `mask-afro-boundary` and `mask-red-flyaway-boundary` missed the boundary F floor. `skin-smooth` and `makeup-protected-smoothing` missed texture retention. `boundary-flyaway` missed the strand contrast check.
+
+The regression tests cover verified-region locks in combined masks and the 64 MiB memory limit. The full-image refinement exceeds that limit when the guide, masks, and working tile are counted together. The cropped request fits. The workspace tests, benchmark tests, R3 vision validator, and documented selection and external-edit examples passed.
+
+To check a follow-up for regressions, compare two R8 runs made with the same case order and options. Use the immutable R7 baseline for the original quality comparison.
+
+```sh
+"$benchmark_python" "$benchmark" compare target/r8-current/results.json \
+  --baseline target/r8-previous/results.json --output target/r8-regression-comparison.json
+```

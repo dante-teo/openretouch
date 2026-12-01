@@ -20,7 +20,7 @@ from PIL import Image, ImageDraw
 
 from benchlib import (CASES, CORPUS, HERE, RAW_FORMATS, ROOT, VERSION, CLI,
                       CliError, MissingDependency, compare, identity, metric, save, sha, verify_fixture)
-from measure import contact, mask_overlay, pixel_metrics, rgb16, save_rgb
+from measure import contact, lab, linear, mask_overlay, pixel_metrics, rgb16, save_rgb
 
 sys.path.insert(0, str(ROOT / "spikes/vision"))
 r3 = import_module("validate-r3")
@@ -168,7 +168,7 @@ class Source:
             shutil.rmtree(self.cache)
 
 
-def semantic(source, case, directory, result):
+def semantic(source, case, directory, result, args):
     analysis = source.analyze()
     ref = case["reference"]
     subject = r3.choose_subject(analysis["subjects"], ref["subject"])
@@ -192,7 +192,15 @@ def semantic(source, case, directory, result):
         metrics["expected_rejection_missing"] = metric(0, "correctness", "lower", bounds={"max": 0})
         return
     coarse = source.mask(item, "resolve-semantic")
-    refined = source.mask({"type": "refine", "input": coarse, "refinement": case["refinement"]}, "guided")
+    refinement = case["refinement"]
+    phase = "guided"
+    if args.mask_refinement == "boundary":
+        profile = {"person": "silhouette", "hair": "hair", "lips": "detail",
+                   "clothing": "clothing"}.get(ref["region"], "skin")
+        refinement = {"type": "boundary", "profile": profile}
+        phase = "boundary-refinement"
+    refined = source.mask({"type": "refine", "input": coarse, "refinement": refinement}, phase)
+    result["references"]["refinement"] = refinement
     boundary = ref.get("boundary_roi", ref.get("roi"))
     if not boundary:
         width, height = source.dimensions
@@ -209,10 +217,15 @@ def semantic(source, case, directory, result):
     annotation = np.asarray(traced, dtype=bool)
     for phase, mask in (("coarse", coarse), ("refined", refined)):
         values = source.mask_pixels(mask, roi, directory / f"{phase}.png")
-        score = r3.review_mask(values >= 32768, annotation, ref["tolerance_px"])
+        binary = values >= 32768
+        score = r3.review_mask(binary, annotation, ref["tolerance_px"])
+        if args.semantic_edits:
+            score["missing_fraction"] = float(np.count_nonzero(annotation & ~binary) / annotation.sum())
+            score["soft_leakage"] = float(values[~annotation].sum() / max(1, values.sum()))
         for key, value in score.items():
             name = f"{phase}_{key}"
-            metrics[name] = metric(value, "heuristic", "lower" if key == "leakage" else "higher",
+            lower = key in {"leakage", "missing_fraction", "soft_leakage"}
+            metrics[name] = metric(value, "heuristic", "lower" if lower else "higher",
                                    abs_tol=.005, bounds=case.get("bounds", {}).get(name))
     bx, by, bw, bh = boundary
     before = directory / "native-before.png"
@@ -225,6 +238,9 @@ def semantic(source, case, directory, result):
     ref_roi = annotation[by-y:by-y+bh, bx-x:bx-x+bw]
     save_rgb(directory / "difference.png", np.stack([refined_roi & ~ref_roi, refined_roi & ref_roi,
                                                      ref_roi & ~refined_roi], axis=2).astype(float))
+    if args.semantic_edits:
+        semantic_edit_probe(source, directory, result, rgb, ref_roi, refined_roi,
+                            protect_lips=ref["region"] == "lips")
     overlays = []
     for phase, mask in (("coarse", coarse), ("refined", refined)):
         output = directory / f"full-{phase}.png"
@@ -238,6 +254,54 @@ def semantic(source, case, directory, result):
     for offset, panel in zip((0, overlays[0].width), overlays):
         sheet.paste(panel, (offset, 0))
     sheet.save(directory / "full-pair.png")
+
+
+def semantic_edit_probe(source, directory, result, rgb, ref_roi, refined_roi, *, protect_lips):
+    references, metrics = result["references"], result["metrics"]
+    boundary, refined = references["roi"], references["refined_mask"]
+    size = tuple(boundary[2:])
+    # Probe pixel leakage with a real localized exposure adjustment at native size.
+    adjustment = {"type": "localized", "parameters": {"operator": "exposure", "ev": .5},
+                  "masks": {"target": refined, "accept_review": True}}
+    after = source.cli.request("add-semantic-adjustment", ("op", "add", source.photo, "--parameters"),
+                               adjustment, "--expect-revision", source.before)["id"]
+    output = directory / "native-after.png"
+    source.native("native-semantic-adjustment", after, boundary, output)
+    edited = rgb16(output, size)
+    delta = np.linalg.norm(lab(linear(edited)) - lab(linear(rgb)), axis=2)
+    outside = delta[~ref_roi]
+    inside = delta[ref_roi]
+    for name, value, direction in [
+        ("edit_outside_mean_oklab_delta", outside.mean() if outside.size else None, "lower"),
+        ("edit_inside_mean_oklab_delta", inside.mean() if inside.size else None, "observe"),
+    ]:
+        metrics[name] = metric(float(value) if value is not None else None, "heuristic", direction,
+                               abs_tol=.0001)
+    changed = np.any(rgb != edited, axis=2)
+    # Quantized coverage of 0 or 1 can include an unquantized sub-LSB weight.
+    # The exact flat-field locality and hard protections are separately tested by R7.
+    metrics["edit_no_visible_change"] = metric(int(not changed.any()), "correctness", "lower", bounds={"max": 0})
+    save_rgb(directory / "native-edit-difference.png", np.repeat(np.clip(delta * 8, 0, 1)[..., None], 3, axis=2))
+    save_rgb(directory / "native-edit-pair.png", np.concatenate([rgb, edited], axis=1) / 65535)
+    references["semantic_adjustment_revision"] = after
+    source.set_original()
+    if protect_lips:
+        target = source.mask({"type": "rectangle", "rect": rect(boundary)})
+        adjustment["masks"] = {"target": target, "accept_review": True,
+                               "protections": [{"mask": refined, "mode": "hard", "strength": 1}]}
+        protected = source.cli.request("add-semantic-protection", ("op", "add", source.photo, "--parameters"),
+                                       adjustment, "--expect-revision", source.before)["id"]
+        output = directory / "native-protected.png"
+        source.native("native-semantic-protection", protected, boundary, output)
+        same = (rgb16(output, size) == rgb).all(axis=2)
+        metrics["hard_protection_changed_pixels"] = metric(int(np.count_nonzero(refined_roi & ~same)),
+                                                           "correctness", "lower", bounds={"max": 0})
+        metrics["protection_reference_covered_fraction"] = metric(float(refined_roi[ref_roi].mean()),
+                                                                   "heuristic", "higher", abs_tol=.005)
+        metrics["protection_nonreference_blocked_fraction"] = metric(float(refined_roi[~ref_roi].mean()),
+                                                                    "heuristic", "lower", abs_tol=.005)
+        references["semantic_protection_revision"] = protected
+        source.set_original()
 
 
 def edit(source, case, directory, result):
@@ -440,7 +504,7 @@ def global_edit(source, case, directory, result):
     capture_pixels(source, case, directory, result, after)
 
 
-def run_case(source, name, case, root, result):
+def run_case(source, name, case, root, result, args):
     directory = root / "cases" / name
     directory.mkdir(parents=True)
     start = len(source.cli.events)
@@ -450,7 +514,7 @@ def run_case(source, name, case, root, result):
                                     roi=case.get("roi"), project=str(source.cli.project.relative_to(root)))
         kind = case["kind"]
         if kind == "semantic":
-            semantic(source, case, directory, result)
+            semantic(source, case, directory, result, args)
         elif kind in ("global", "raw", "render"):
             global_edit(source, case, directory, result)
         else:
@@ -480,6 +544,7 @@ def run_case(source, name, case, root, result):
         phase = entry["phase"]
         if phase not in {"add-retouch", "retouch-report", "resolve-semantic", "guided", "feather", "semantic-warm",
                          "semantic-cold", "native-after", "cold-export", "warm-export", "warm-native-64mib",
+                         "boundary-refinement", "native-semantic-adjustment", "native-semantic-protection",
                          "raw-develop", "external-apply", "external-prepare", "reshape", "cold-native",
                          "warm-native", "add-photographic"}:
             continue
@@ -569,7 +634,7 @@ def execute(args):
         print(f"{photo}: verified and imported {source.dimensions}", file=sys.stderr, flush=True)
         for index, name in enumerate(names):
             cases[name]["timing_predecessors"] = names[:index]
-            run_case(source, name, CASES[name], root, cases[name])
+            run_case(source, name, CASES[name], root, cases[name], args)
         try:
             preview = preview_dir / f"{photo}.png"
             source.preview(preview)
@@ -607,6 +672,10 @@ def main():
     run.add_argument("--fixtures", type=Path, required=True)
     run.add_argument("--fetch", action="store_true", help="fetch missing originals and verify SHA-256")
     run.add_argument("--vision-config", type=Path)
+    run.add_argument("--mask-refinement", choices=("guided", "boundary"), default="guided",
+                     help="Use the original R7 recipe or run the R8 refinement on the same traces")
+    run.add_argument("--semantic-edits", action="store_true",
+                     help="Render and measure a native localized adjustment for each semantic mask")
     run.add_argument("--engine-commit", help="source commit of the binary passed to --cli")
     run.add_argument("--output", type=Path, required=True, help="new output directory")
     fetch = commands.add_parser("fetch", help="fetch and verify all licensed originals")

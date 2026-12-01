@@ -1,3 +1,4 @@
+mod boundary;
 mod evaluate;
 mod storage;
 
@@ -10,8 +11,8 @@ use uuid::Uuid;
 use crate::{CoordinateSystem, Error, ErrorCode, PixelRegion, Point, Rect, Result, Selection};
 
 pub(crate) use storage::{
-    check_local, check_photo, load, mask_in, mask_mapping, sample, sample_local, statistics,
-    validate_local_refs,
+    boundary_signal, check_local, check_photo, load, mask_in, mask_mapping, sample, sample_local,
+    statistics, validate_local_refs,
 };
 
 #[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
@@ -40,13 +41,23 @@ pub enum SelectionDefinition {
         path: PathBuf,
         channel: MaskChannel,
     },
+    Patch {
+        input: Uuid,
+        path: PathBuf,
+        channel: MaskChannel,
+        roi: PixelRegion,
+    },
     Combine {
         operator: MaskOperator,
         inputs: Vec<Uuid>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        preserve: Vec<Uuid>,
     },
     Refine {
         input: Uuid,
         refinement: Refinement,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        replace_manual: bool,
     },
     Color {
         range: ColorRange,
@@ -180,12 +191,29 @@ pub enum Refinement {
         #[schemars(range(min = 0.000001, max = 1.0))]
         epsilon: f32,
     },
+    Boundary {
+        profile: BoundaryProfile,
+        #[schemars(range(min = 1, max = 64))]
+        radius: Option<u32>,
+        roi: Option<PixelRegion>,
+        preserve: Option<Uuid>,
+    },
     EdgeAware {
         #[schemars(range(min = 1, max = 8))]
         radius: u32,
         #[schemars(range(min = 0.001, max = 1.0))]
         color_sigma: f32,
     },
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BoundaryProfile {
+    Silhouette,
+    Skin,
+    Clothing,
+    Hair,
+    Detail,
 }
 
 #[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
@@ -341,6 +369,24 @@ pub struct MaskExport {
     pub bit_depth: u8,
     pub mapping: crate::Mapping,
     pub mask: ResolvedMask,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
+pub struct MaskBoundary {
+    pub mask: Uuid,
+    pub status: MaskStatus,
+    pub mapping: crate::Mapping,
+    pub bounds: Option<PixelRegion>,
+    pub transition_pixels: u64,
+    pub edge_pixels: u64,
+    pub tiles: Vec<MaskBoundaryTile>,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
+pub struct MaskBoundaryTile {
+    pub roi: PixelRegion,
+    pub transition_pixels: u64,
+    pub edge_pixels: u64,
 }
 
 impl LocalMask {

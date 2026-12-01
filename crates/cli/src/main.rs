@@ -198,6 +198,7 @@ enum SchemaName {
     SelectionDefinition,
     ResolveSelection,
     Mask,
+    MaskBoundary,
     LocalMask,
     VisionConfig,
     AnalyzePhoto,
@@ -264,6 +265,12 @@ enum MasksCommand {
         #[arg(long, default_value = "current")]
         revision: Selection,
     },
+    /// Locate coverage transitions and threshold edges on the native mask grid.
+    Boundary {
+        id: Uuid,
+        #[command(flatten)]
+        area: NativeRoi,
+    },
     /// Export a native 16-bit grayscale PNG with linear coverage samples.
     Export {
         id: Uuid,
@@ -279,6 +286,9 @@ enum MasksCommand {
         area: NativeRoi,
         #[arg(long)]
         transparent: bool,
+        /// Highlight the fractional-coverage band and the 50% contour.
+        #[arg(long)]
+        boundary: bool,
         #[command(flatten)]
         output: Output,
     },
@@ -1378,6 +1388,8 @@ fn capabilities() -> Capabilities {
             "mask_protection",
             "mask_inspection",
             "mask_algebra",
+            "native_mask_boundary_refinement",
+            "cropped_mask_patches",
             "source_color_selections",
             "operation_comparison",
             "clipping_visualization",
@@ -1465,6 +1477,7 @@ enum Response {
     SavedPath(PathBuf),
     Profile(ProfileInfo),
     Mask(MaskInspection),
+    MaskBoundary(MaskBoundary),
     Masks(Vec<ResolvedMask>),
     MaskExport(MaskExport),
     VisionModels(VisionCapabilities),
@@ -1518,6 +1531,7 @@ fn schema(name: SchemaName) -> Result<Response> {
         SchemaName::SelectionDefinition => schema_for!(SelectionDefinition),
         SchemaName::ResolveSelection => schema_for!(ResolveSelection),
         SchemaName::Mask => schema_for!(ResolvedMask),
+        SchemaName::MaskBoundary => schema_for!(MaskBoundary),
         SchemaName::LocalMask => schema_for!(LocalMask),
         SchemaName::VisionConfig => schema_for!(VisionConfig),
         SchemaName::AnalyzePhoto => schema_for!(AnalyzePhoto),
@@ -1686,6 +1700,9 @@ fn run(cli: Cli) -> Result<Response> {
             MasksCommand::Show { id, revision } => {
                 Ok(Response::Mask(open()?.inspect_mask(id, &revision)?))
             }
+            MasksCommand::Boundary { id, area } => {
+                Ok(Response::MaskBoundary(open()?.mask_boundary(id, area.roi)?))
+            }
             MasksCommand::Export { id, output, area } => Ok(Response::MaskExport(
                 open()?.export_mask(id, &output, area.roi)?,
             )),
@@ -1693,12 +1710,14 @@ fn run(cli: Cli) -> Result<Response> {
                 id,
                 area,
                 transparent,
+                boundary,
                 output,
             } => render(
                 RenderInput::MaskEvidence {
                     mask: id,
                     roi: area.roi,
                     transparent,
+                    boundary,
                 },
                 output,
             ),

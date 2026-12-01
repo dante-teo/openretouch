@@ -421,6 +421,10 @@ struct Plane<'a> {
 }
 impl Plane<'_> {
     fn value(&self, x: f64, y: f64, channel: usize) -> f32 {
+        self.sample(x, y, |pixel| pixel[channel])
+    }
+
+    fn sample(&self, x: f64, y: f64, value: impl Fn(&[f32]) -> f32) -> f32 {
         let (w, h, c) = (
             self.grid.width as usize,
             self.grid.height as usize,
@@ -429,7 +433,10 @@ impl Plane<'_> {
         let x = (x * w as f64 - 0.5).clamp(0.0, (w - 1) as f64);
         let y = (y * h as f64 - 0.5).clamp(0.0, (h - 1) as f64);
         let (x0, y0) = (x as usize, y as usize);
-        let at = |x, y| self.values[(y * w + x) * c + channel];
+        let at = |x, y| {
+            let start = (y * w + x) * c;
+            value(&self.values[start..start + c])
+        };
         let lerp = |a: f32, b: f32, t: f64| a + (b - a) * t as f32;
         lerp(
             lerp(at(x0, y0), at((x0 + 1).min(w - 1), y0), x.fract()),
@@ -440,6 +447,19 @@ impl Plane<'_> {
             ),
             y.fract(),
         )
+    }
+}
+
+// The worker stores each score minus its strongest competitor. When face
+// or body skin wins, every other stored margin is relative to that winner.
+// Compare the combined region against its strongest non-skin competitor
+// before interpolating so a face/body seam cannot create a gap in Skin.
+fn skin_margin(margins: &[f32]) -> f32 {
+    let skin = margins[2].max(margins[3]);
+    if skin < 0.0 {
+        skin
+    } else {
+        -margins[0].max(margins[1]).max(margins[4]).max(margins[5])
     }
 }
 
@@ -532,10 +552,14 @@ fn model_mask(
             if instance == 0.0 && subject.is_some() {
                 return 0.0;
             }
-            let class = class_ids
-                .iter()
-                .map(|&c| coverage(classes.value(x, y, c), 0.3))
-                .fold(0.0_f32, f32::max);
+            let class = if region == Region::Skin {
+                coverage(classes.sample(x, y, skin_margin), 0.3)
+            } else {
+                class_ids
+                    .iter()
+                    .map(|&c| coverage(classes.value(x, y, c), 0.3))
+                    .fold(0.0_f32, f32::max)
+            };
             match region {
                 Region::Background => class.min(1.0 - instance),
                 Region::Foreground => (1.0 - class).max(instance),
@@ -981,6 +1005,27 @@ fn tint_pixel(pixel: &mut [f32; 4], rgb: [f32; 3], alpha: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn combined_skin_has_no_gap_when_body_and_face_skin_compete() {
+        let grid = EvidenceGrid {
+            width: 2,
+            height: 1,
+            channels: 6,
+            blake3: String::new(),
+        };
+        let values = [
+            -0.6, -0.8, 0.1, -0.1, -0.4, -0.9, -0.6, -0.8, -0.1, 0.1, -0.4, -0.9,
+        ];
+        let plane = Plane {
+            grid: &grid,
+            values: &values,
+        };
+        assert_eq!(plane.value(0.5, 0.5, 2), 0.0);
+        assert_eq!(plane.value(0.5, 0.5, 3), 0.0);
+        assert_eq!(coverage(plane.sample(0.5, 0.5, skin_margin), 0.3), 1.0);
+        assert_eq!(skin_margin(&[-0.6, -0.8, -0.2, -0.1, 0.1, -0.9]), -0.1);
+    }
 
     #[test]
     fn subject_side_requires_confirmation_and_swap_updates_anatomy_independently() {

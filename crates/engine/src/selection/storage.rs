@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     fs::{self, File},
     io::{self, BufReader, BufWriter, Read, Write},
     path::Path,
@@ -11,7 +12,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use tempfile::NamedTempFile;
 
 use super::{
-    evaluate::{Grid, evaluate, needs_raster},
+    evaluate::{Grid, brush_stroke, evaluate, needs_raster},
     *,
 };
 use crate::{
@@ -346,6 +347,17 @@ pub(crate) fn statistics(values: &[f32], width: u32) -> (Option<PixelRegion>, u6
     (bounds, nonzero, sum / values.len() as f64)
 }
 
+// Fractional coverage is an inspection hint, independent of model confidence.
+pub(crate) fn boundary_signal(values: &[f32], i: usize, width: usize) -> (bool, bool) {
+    let weight = values[i];
+    let selected = weight >= 0.5;
+    let edge = (i % width + 1 < width && (values[i + 1] >= 0.5) != selected)
+        || values
+            .get(i + width)
+            .is_some_and(|&v| (v >= 0.5) != selected);
+    ((0.1..=0.9).contains(&weight), edge)
+}
+
 fn stage_anchor(revision: Uuid, index: usize, stage: &Stage) -> MaskStage {
     MaskStage {
         revision_id: revision,
@@ -367,6 +379,82 @@ pub(crate) fn mask_mapping(mask: &ResolvedMask, area: PixelRegion) -> Mapping {
         bypass_operation: None,
         artifact_unit_to_source: None,
     }
+}
+
+fn lock_coverage(locks: &mut Option<Vec<bool>>, coverage: Vec<f32>) {
+    locks
+        .get_or_insert_with(|| vec![false; coverage.len()])
+        .par_iter_mut()
+        .zip(coverage)
+        .for_each(|(locked, value)| *locked |= value > 0.0);
+}
+
+// Follow only the mask being edited. A preservation mask is a constraint on
+// one refinement, so its own history does not become part of the edited mask.
+fn manual_locks(
+    project: &Project,
+    id: Uuid,
+    photo: &Photo,
+    grid: &Grid,
+) -> Result<Option<Vec<bool>>> {
+    let mut pending = vec![(id, false)];
+    let mut visited = HashSet::new();
+    let mut locks = None;
+    while let Some((id, combined)) = pending.pop() {
+        if !visited.insert((id, combined)) {
+            continue;
+        }
+        let mask = mask_in(&project.db, id)?;
+        check_photo(&mask, photo)?;
+        let recipe = recipe_in(&project.db, mask.recipe)?;
+        match recipe.definition {
+            SelectionDefinition::Patch { input, roi, .. } => {
+                let roi = grid.checked_roi(roi)?;
+                let locked = locks.get_or_insert_with(|| vec![false; grid.len()]);
+                for row in locked
+                    .chunks_exact_mut(grid.width)
+                    .skip(roi.y as usize)
+                    .take(roi.height as usize)
+                {
+                    row[roi.x as usize..(roi.x + roi.width) as usize].fill(true);
+                }
+                pending.push((input, combined));
+            }
+            SelectionDefinition::Brush {
+                base: Some(base),
+                points,
+                settings,
+                ..
+            } => {
+                if settings.opacity > 0.0 {
+                    let stroke = brush_stroke(grid, &points, settings)?;
+                    lock_coverage(&mut locks, stroke);
+                }
+                pending.push((base, combined));
+            }
+            SelectionDefinition::Refine { input, .. } => pending.push((input, combined)),
+            SelectionDefinition::Combine {
+                inputs, preserve, ..
+            } => {
+                for id in preserve {
+                    let correction = mask_in(&project.db, id)?;
+                    check_photo(&correction, photo)?;
+                    lock_coverage(&mut locks, load(project, &correction)?);
+                }
+                pending.extend(inputs.into_iter().map(|id| (id, true)));
+            }
+            SelectionDefinition::SubjectRegion { .. } if !mask.dependencies.is_empty() => {
+                if !combined {
+                    return Ok(Some(vec![true; grid.len()]));
+                }
+                // A verified input contributes its footprint to a composite.
+                // Its empty pixels must leave other inputs free to be refined.
+                lock_coverage(&mut locks, load(project, &mask)?);
+            }
+            _ => {}
+        }
+    }
+    Ok(locks)
 }
 
 impl Project {
@@ -423,8 +511,49 @@ impl Project {
         let anchor = stage_anchor(revision.id, index, stage);
         let (width, height) = (photo.source.width, photo.source.height);
         count(width, height)?;
-        resource::check_pixels(width, height, if read_pixels { 56 } else { 24 })?;
-        let raster = if read_pixels {
+        let grid = Grid::new(width, height);
+        let is_boundary = matches!(
+            command.definition,
+            SelectionDefinition::Refine {
+                refinement: Refinement::Boundary { .. },
+                ..
+            }
+        );
+        resource::check_pixels(
+            width,
+            height,
+            if is_boundary {
+                32
+            } else if read_pixels {
+                56
+            } else {
+                24
+            },
+        )?;
+        let locks = if let SelectionDefinition::Refine {
+            input,
+            replace_manual: false,
+            ..
+        } = command.definition
+        {
+            manual_locks(self, input, &photo, &grid)?
+        } else {
+            None
+        };
+        let raster = if let SelectionDefinition::Refine {
+            refinement:
+                Refinement::Boundary {
+                    profile,
+                    radius,
+                    roi: Some(roi),
+                    ..
+                },
+            ..
+        } = command.definition
+        {
+            let guide = super::boundary::guide_area(&grid, profile, radius, roi)?;
+            Some(self.render_prefix_region(&photo, revision.clone(), index, guide)?)
+        } else if read_pixels {
             Some(
                 self.render_prefix_scaled(&photo, revision.clone(), index, None)?
                     .0,
@@ -433,7 +562,6 @@ impl Project {
             self.open_verified_source(&photo)?;
             None
         };
-        let grid = Grid::new(width, height);
         let mut model_analysis = Vec::new();
         let mut dependencies = Vec::new();
         let mut color_dependencies = Vec::new();
@@ -484,7 +612,7 @@ impl Project {
             }
             resolved.values
         } else {
-            evaluate(&command.definition, &grid, raster.as_ref(), |id| {
+            let load_input = |id| {
                 let record = mask_in(&self.db, id)?;
                 check_photo(&record, &photo)?;
                 if record.anchor.transform_id != stage.transform_id
@@ -501,7 +629,7 @@ impl Project {
                     dependencies.push(id);
                 }
                 for dep in &record.color_dependencies {
-                    if !color_dependencies.iter().any(|x| x == dep) {
+                    if !color_dependencies.contains(dep) {
                         color_dependencies.push(dep.clone());
                     }
                 }
@@ -524,7 +652,14 @@ impl Project {
                 }
                 review |= record.status == MaskStatus::NeedsReview;
                 load(self, &record)
-            })?
+            };
+            evaluate(
+                &command.definition,
+                &grid,
+                raster.as_ref(),
+                locks.as_deref(),
+                load_input,
+            )?
         };
         let stale_dependencies = color_dependencies
             .iter()
@@ -621,6 +756,75 @@ impl Project {
         })
     }
 
+    pub fn mask_boundary(&self, id: Uuid, roi: Option<PixelRegion>) -> Result<MaskBoundary> {
+        let mask = mask_in(&self.db, id)?;
+        let grid = Grid::new(mask.width, mask.height);
+        let area = grid.checked_roi(roi.unwrap_or(PixelRegion {
+            x: 0,
+            y: 0,
+            width: mask.width,
+            height: mask.height,
+        }))?;
+        resource::check_pixels(mask.width, mask.height, 12)?;
+        let values = load(self, &mask)?;
+        let mut tiles = Vec::new();
+        let mut transition_pixels = 0;
+        let mut edge_pixels = 0;
+        let (mut left, mut top, mut right, mut bottom) = (mask.width, mask.height, 0, 0);
+        for y in (area.y..area.y + area.height).step_by(128) {
+            for x in (area.x..area.x + area.width).step_by(128) {
+                let width = 128.min(area.x + area.width - x);
+                let height = 128.min(area.y + area.height - y);
+                let mut tile = MaskBoundaryTile {
+                    roi: PixelRegion {
+                        x,
+                        y,
+                        width,
+                        height,
+                    },
+                    transition_pixels: 0,
+                    edge_pixels: 0,
+                };
+                for py in y..y + height {
+                    for px in x..x + width {
+                        let (soft, edge) = boundary_signal(
+                            &values,
+                            py as usize * grid.width + px as usize,
+                            grid.width,
+                        );
+                        tile.transition_pixels += u64::from(soft);
+                        tile.edge_pixels += u64::from(edge);
+                        if soft || edge {
+                            left = left.min(px);
+                            top = top.min(py);
+                            right = right.max(px + 1);
+                            bottom = bottom.max(py + 1);
+                        }
+                    }
+                }
+                if tile.transition_pixels + tile.edge_pixels > 0 {
+                    transition_pixels += tile.transition_pixels;
+                    edge_pixels += tile.edge_pixels;
+                    tiles.push(tile);
+                }
+            }
+        }
+        Ok(MaskBoundary {
+            mask: id,
+            status: mask.status,
+            mapping: mask_mapping(&mask, area),
+            bounds: (transition_pixels + edge_pixels > 0).then(|| PixelRegion {
+                x: left,
+                y: top,
+                width: right - left,
+                height: bottom - top,
+            }),
+            transition_pixels,
+            edge_pixels,
+            tiles,
+        })
+    }
+
     pub fn export_mask(
         &self,
         id: Uuid,
@@ -693,5 +897,101 @@ impl Project {
             mapping: mask_mapping(&mask, area),
             mask,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ImportMode;
+    use serde_json::json;
+
+    #[test]
+    fn verified_region_only_locks_its_footprint_after_combining() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.png");
+        image::RgbImage::new(16, 8).save(&source).unwrap();
+        let root = dir.path().join("test.orp");
+        Project::create(&root, None).unwrap();
+        let mut project = Project::open(&root).unwrap();
+        let photo = project
+            .import(&[source], ImportMode::Copy, None)
+            .unwrap()
+            .remove(0);
+        let resolve = |project: &mut Project, definition| {
+            let request = serde_json::from_value(json!({"definition": definition})).unwrap();
+            project
+                .resolve_mask(&photo.short_id, request, None)
+                .unwrap()
+        };
+
+        let bound = resolve(
+            &mut project,
+            json!({
+                "type":"rectangle", "rect":{"x":2.0,"y":2.0,"width":2.0,"height":3.0}
+            }),
+        );
+        let body = resolve(
+            &mut project,
+            json!({
+                "type":"rectangle", "rect":{"x":9.0,"y":2.0,"width":4.0,"height":3.0}
+            }),
+        );
+        // Seed the snapshot produced by resolving an already bound subject region.
+        // Its coverage comes from the immutable mask recorded as its dependency.
+        let mut verified = resolve(&mut project, json!(bound.recipe.definition));
+        verified.recipe.definition = SelectionDefinition::SubjectRegion {
+            subject: Uuid::new_v4(),
+            region: crate::Region::Lips,
+            accept_proposal: false,
+        };
+        verified.mask.dependencies.push(bound.mask.id);
+        project
+            .db
+            .execute(
+                "UPDATE selection_recipes SET record = ?1 WHERE id = ?2 AND version = ?3",
+                params![
+                    serde_json::to_string(&verified.recipe).unwrap(),
+                    verified.recipe.id.to_string(),
+                    verified.recipe.version
+                ],
+            )
+            .unwrap();
+        project
+            .db
+            .execute(
+                "UPDATE resolved_masks SET record = ?1 WHERE id = ?2",
+                params![
+                    serde_json::to_string(&verified.mask).unwrap(),
+                    verified.mask.id.to_string()
+                ],
+            )
+            .unwrap();
+
+        let feather = |project: &mut Project, input| {
+            resolve(
+                project,
+                json!({
+                    "type":"refine","input":input,"refinement":{"type":"feather","radius":1}
+                }),
+            )
+            .mask
+        };
+        let direct = feather(&mut project, verified.mask.id);
+        assert_eq!(direct.asset_blake3, verified.mask.asset_blake3);
+
+        let combined = resolve(
+            &mut project,
+            json!({
+                "type":"combine","operator":"union","inputs":[verified.mask.id,body.mask.id]
+            }),
+        )
+        .mask;
+        let refined = feather(&mut project, combined.id);
+        let values = load(&project, &refined).unwrap();
+        let value = |x: usize, y: usize| values[y * 16 + x];
+        assert_eq!(value(2, 2), 1.0);
+        let unverified_edge = value(9, 2);
+        assert!(unverified_edge > 0.0 && unverified_edge < 1.0);
     }
 }

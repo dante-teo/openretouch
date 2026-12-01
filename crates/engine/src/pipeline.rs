@@ -418,6 +418,18 @@ impl Project {
         self.render_revision(photo, &revision, None, None, max_edge)
     }
 
+    pub(crate) fn render_prefix_region(
+        &self,
+        photo: &Photo,
+        mut revision: Revision,
+        stage: usize,
+        roi: PixelRegion,
+    ) -> Result<Raster> {
+        revision.graph.operations.truncate(stage);
+        self.render_revision(photo, &revision, None, Some(roi), None)
+            .map(|(raster, _)| raster)
+    }
+
     pub(crate) fn checked_stages(&self, photo: &Photo, revision: &Revision) -> Result<Vec<Stage>> {
         let stages = stages(photo, &revision.graph)?;
         for (index, op) in revision.graph.operations.iter().enumerate() {
@@ -634,6 +646,7 @@ impl Project {
         roi: Option<PixelRegion>,
         max_edge: Option<u32>,
         transparent: bool,
+        boundary: bool,
     ) -> Result<(Raster, Mapping)> {
         let mask = crate::selection::mask_in(&self.db, id)?;
         let photo = self.photo(&mask.photo_id.to_string())?;
@@ -691,10 +704,21 @@ impl Project {
                 .enumerate()
                 .for_each(|(row, dst)| {
                     let start = (row + area.y as usize) * mask.width as usize + area.x as usize;
-                    for (pixel, &weight) in dst
-                        .iter_mut()
-                        .zip(&weights[start..start + area.width as usize])
-                    {
+                    for (column, pixel) in dst.iter_mut().enumerate() {
+                        let i = start + column;
+                        let weight = if boundary {
+                            let (soft, edge) =
+                                crate::selection::boundary_signal(&weights, i, mask.width as usize);
+                            if edge {
+                                1.0
+                            } else if soft {
+                                0.65
+                            } else {
+                                0.0
+                            }
+                        } else {
+                            weights[i]
+                        };
                         mask_pixel(pixel, weight, transparent);
                     }
                 });
@@ -715,7 +739,8 @@ impl Project {
         )?;
         let mut mappings = Vec::with_capacity(masks.len());
         for (index, &id) in masks.iter().enumerate() {
-            let (thumb, mut mapping) = self.mask_evidence(id, None, Some(cell - 8), false)?;
+            let (thumb, mut mapping) =
+                self.mask_evidence(id, None, Some(cell - 8), false, false)?;
             let x = index as u32 % columns * cell;
             let y = index as u32 / columns * row_height;
             let left = x + (cell - thumb.width) / 2;
@@ -870,8 +895,10 @@ impl Project {
                 mask,
                 roi,
                 transparent,
+                boundary,
             } => {
-                let (raster, mapping) = self.mask_evidence(*mask, *roi, None, *transparent)?;
+                let (raster, mapping) =
+                    self.mask_evidence(*mask, *roi, None, *transparent, *boundary)?;
                 Ok((raster, vec![mapping]))
             }
             RenderKind::MaskContact {

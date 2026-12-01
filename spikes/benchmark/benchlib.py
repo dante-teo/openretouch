@@ -160,7 +160,13 @@ def timing_history(cases, name):
         previous = cases.get(predecessor)
         if previous is None or "error" in previous:
             return None
-        history.append((predecessor, previous["fingerprint"]))
+        references = previous.get("references", {})
+        refinement = references.get("refinement", CASES.get(predecessor, {}).get("refinement"))
+        # Revision IDs vary across runs. Their presence identifies probes
+        # that rendered and populated the stage cache before this case.
+        probes = ("semantic_adjustment_revision" in references,
+                  "semantic_protection_revision" in references)
+        history.append((predecessor, previous["fingerprint"], refinement, probes))
     return history
 
 
@@ -201,7 +207,7 @@ def compare(baseline, current, overrides):
         old_history = timing_history(baseline["cases"], name) if compatible else None
         matching_history = old_history is not None and old_history == timing_history(current["cases"], name)
         case_conditions = conditions and matching_history
-        timed_cases = [name] + [predecessor for predecessor, _ in old_history or []]
+        timed_cases = [name] + [predecessor for predecessor, *_ in old_history or []]
         case_kinds = {CASES.get(case_name, {}).get("kind") for case_name in timed_cases}
         if "raw" in case_kinds:
             case_conditions &= old_conditions["raw"] == new_conditions["raw"]

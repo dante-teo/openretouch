@@ -238,6 +238,7 @@ impl Project {
                 mask,
                 roi,
                 transparent,
+                boundary,
             } => {
                 crate::selection::mask_in(&self.db, *mask)?;
                 if *transparent && request.format == OutputFormat::Jpeg {
@@ -250,6 +251,7 @@ impl Project {
                     mask: *mask,
                     roi: *roi,
                     transparent: *transparent,
+                    boundary: *boundary,
                 }
             }
             RenderInput::EffectiveMask {

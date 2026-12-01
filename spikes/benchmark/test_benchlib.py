@@ -106,6 +106,29 @@ class ComparisonTests(unittest.TestCase):
         self.assertIn("preceding workloads", row["checks"]["seconds"]["reason"])
         self.assertEqual(row["checks"]["leakage"]["status"], "within_tolerance")
 
+    def test_semantic_workload_changes_invalidate_only_following_timings(self):
+        baseline = report()
+        before = baseline["cases"].pop("example")
+        baseline["cases"]["mask-lips"] = before
+        baseline["cases"]["mask-neck"] = {**deepcopy(before), "timing_predecessors": ["mask-lips"]}
+        current = deepcopy(baseline)
+        current["cases"]["mask-lips"]["references"] = {"semantic_adjustment_revision": "edit-a"}
+        for previous, comparable in [
+            ({}, False),
+            ({"semantic_adjustment_revision": "edit-b"}, True),
+            ({"semantic_adjustment_revision": "edit-b", "semantic_protection_revision": "protection"}, False),
+            ({"semantic_adjustment_revision": "edit-b", "refinement": {"type": "boundary"}}, False),
+        ]:
+            with self.subTest(previous=previous):
+                baseline["cases"]["mask-lips"]["references"] = previous
+                cases = compare(baseline, current, {})["cases"]
+                self.assertTrue(cases["mask-lips"]["comparable_performance_conditions"])
+                row = cases["mask-neck"]
+                self.assertEqual(row["comparable_performance_conditions"], comparable)
+                self.assertEqual(row["checks"]["seconds"]["status"],
+                                 "within_tolerance" if comparable else "unevaluated")
+                self.assertEqual(row["checks"]["leakage"]["status"], "within_tolerance")
+
     def test_performance_is_unevaluated_when_reference_hardware_differs(self):
         baseline = report()
         current = deepcopy(baseline)

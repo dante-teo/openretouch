@@ -38,7 +38,7 @@ Run `openretouch --help`, then `openretouch <command> --help` or `openretouch <c
 | `raw develop` | Reprocess the original RAW with saved, complete development settings |
 | `vision models`, `install`, `check`, `analyze`, `overlay` | Inspect and run explicitly installed local CPU vision models |
 | `subjects show`, `bind-role`, `bind-region`, `correct-laterality` | Review subject evidence and record per-photo confirmations |
-| `masks resolve`, `show`, `list`, `export`, `overlay`, `effective`, `contact` | Resolve, inspect and export persistent soft masks |
+| `masks resolve`, `show`, `list`, `boundary`, `export`, `overlay`, `effective`, `contact` | Resolve, inspect and export persistent soft masks |
 | `external prepare/import/show/list/compare/decide/apply/inspect/evidence` | Exchange image files with external tools and review or apply editable patches |
 | `op list`, `op add`, `op lens-profile`, `op exposure`, `op crop`, `op update`, `op move`, `op remove` | Read or edit a photo’s ordered graph |
 | `references import/list/show/remove`, `samples measure/save/list/show/match` | Manage reference photos, measure colors and apply explicit tone and chroma matching |
@@ -235,11 +235,51 @@ Save the ID at `result.data.mask.id`. Pass `expect_revision` and a distinct requ
 | `polygon`, `bezier` | A closed freeform outline from points or cubic segments |
 | `brush` | A stroke with radius, hardness, opacity, flow, spacing and per-point pressure. Set `erase:true` and provide an existing `base` mask to erase. Use a single-edge or multi-point path |
 | `import` | Raw grayscale coverage or the alpha channel of a JPEG/PNG/TIFF supported by the image decoder, with exactly the upright source dimensions. Use `channel:"gray"` or `"alpha"` |
-| `combine`, `refine` | Saved mask IDs and an algebra or refinement operation. Use `guided` or `edge_aware` to use native image evidence near the boundary |
+| `patch` | Replace the coverage of an existing `input` inside an integer source-pixel `roi`. Supply the local file as `path` with `channel:"gray"` or `"alpha"`. Its dimensions must match the crop exactly |
+| `combine`, `refine` | Saved mask IDs and an algebra or refinement operation. Use `dilate`, `erode` or `feather` independently. Use `boundary`, `guided` or `edge_aware` to fit coverage to image evidence |
 | `color`, `flood` | Linear Rec.2020 luminance, OKLab hue or chroma, sampled color distance, or a connected region starting at a pixel |
 | `subject_region`, `scene_region` | A saved subject region or analysis background/foreground. Pass `accept_proposal:true` to resolve a model proposal for review |
 
 Color, flood and guided selections read the full source grid at `stage`. Stage zero is the developed source. Stage one includes the first operation. Choose a stage before cropping or warping. Point, rectangular mean, and explicit value samples support OKLab, clipped encoded sRGB and linear Rec.2020. Use inclusive ranges and a transition width to select highlights, midtones, shadows, or neighboring colors. Combine a color mask with an anatomical mask using `intersection` to constrain its reach.
+
+### Refine and repair a mask boundary
+
+Use `masks boundary MASK --roi X,Y,W,H` to get a source-coordinate bounding box, per-tile counts, and the crop mapping. A transition pixel has coverage between 0.10 and 0.90. An edge pixel has a neighbor to the right or below on the other side of 50% coverage. These measures flag areas to inspect. The mask's review status and `subjects show` describe model uncertainty and visibility. Use `masks overlay MASK --boundary --roi X,Y,W,H -o boundary.png` to see the same areas at native size.
+
+Save a refinement request and pass it to `masks resolve PHOTO FILE`. Choose `skin` for broad face or body skin edges, `clothing` for garment edges, `hair` for hairlines, `detail` for small features such as lips, and `silhouette` for a whole person. Each profile has a default radius. Set `radius` to 1–64 source pixels to change the search neighborhood. Omit `roi` to inspect and refine the whole grid. The memory estimate includes the mask buffers, guide raster and working tile. If the estimate exceeds the budget, narrow `roi` around the boundary. This reduces guide and tile memory. The mask buffers still cover the full source grid.
+
+```json
+{
+  "definition": {
+    "type":"refine",
+    "input":"MASK_UUID",
+    "refinement":{
+      "type":"boundary",
+      "profile":"skin",
+      "roi":{"x":200,"y":300,"width":512,"height":400},
+      "preserve":"OPTIONAL_PRESERVATION_MASK_UUID"
+    }
+  }
+}
+```
+
+Omit `preserve` if there is no additional mask to lock at 50% coverage. Refinement automatically retains pixels from a brush applied over a base, a saved patch, a verified anatomical binding, or a correction explicitly marked in the mask algebra. A verified region locks its full grid when refined on its own. In a combination it locks only its nonzero coverage. To mark a path correction, add its input ID to a `preserve` array in the `combine` recipe. This retains the combined value wherever that path has coverage. Set `replace_manual:true` on the outer `refine` object to release inherited locks for that pass. Later refinement passes preserve the updated values in those regions by default. Earlier mask IDs remain available. Use the image stage that produced the proposal or the stage where you drew the correction.
+
+For external correction, export the region with `masks export MASK --roi 200,300,512,400 -o coverage.png` and open its 16-bit grayscale image in any mask editing tool. Keep the crop size and upright orientation. Use the origin and size in the export's source mapping to reintegrate the corrected file.
+
+```json
+{
+  "definition":{
+    "type":"patch",
+    "input":"MASK_UUID",
+    "path":"corrected.png",
+    "channel":"gray",
+    "roi":{"x":200,"y":300,"width":512,"height":400}
+  }
+}
+```
+
+The new mask copies the input coverage outside the crop. Review it as an overlay and with a real localized edit before binding or using it as hard protection.
 
 An adjustment can use any R2 photographic operator with a mask. Save this example as `local.json` and substitute the IDs.
 
@@ -280,7 +320,7 @@ The wheels supply the two native libraries. OpenRetouch launches a Rust binary f
 1. Run `vision analyze PHOTO INPUT.json` with `{"installation":"INSTALLATION_UUID"}`. To correct a missed or overlapping instance, supply one prompt object per candidate in `prompts`. A prompt has a source-pixel `bounds` rectangle and/or `positive` points, plus optional `negative` points. The analysis keeps the old subject IDs available. An analysis request can include `timeout_seconds` and a caller-supplied `cancel_id` for `vision cancel ID`.
 2. Inspect `vision overlay ANALYSIS --max-edge 1200 -o subjects.png`. Add `--semantic` for class colors or use `--roi X,Y,W,H` in place of the preview edge for native evidence. Read the label legend from the artifact. Use `subjects show PHOTO SUBJECT` for pose and face landmarks, overlap, detection provenance, and region states.
 3. Use `subjects bind-role PHOTO FILE` with `{"subject":"SUBJECT_UUID","name":"client"}`. Bind each photo independently. Use `subjects correct-laterality PHOTO FILE` with `{"subject":"SUBJECT_UUID","laterality":"model"}` after checking the anatomical side, or `"swap"` if reversed. `"unknown"` removes the confirmation. Keep sides unknown when the pose is ambiguous.
-4. Resolve the chosen region and inspect its native boundary. Refine, paint, erase or import a mask where needed. Use `subjects bind-region PHOTO FILE` with `{"subject":"SUBJECT_UUID","region":"neck","mask":"VERIFIED_MASK_UUID"}` to confirm the corrected region. Use `mask:null` to remove that binding. Hair strands, accessories, makeup, eyelashes and natural marks need manual review or protection. A model region with insufficient visibility evidence returns an explicit state.
+4. Resolve the chosen region and inspect its native boundary. Use the [boundary workflow](#refine-and-repair-a-mask-boundary) to refine, paint, erase or patch the mask where needed. Use `subjects bind-region PHOTO FILE` with `{"subject":"SUBJECT_UUID","region":"neck","mask":"VERIFIED_MASK_UUID"}` to confirm the corrected region. Use `mask:null` to remove that binding. Hair strands, accessories, makeup, eyelashes and natural marks need manual review or protection. A model region with insufficient visibility evidence returns an explicit state.
 5. For role-based sync, add `"semantic":{"target":{"role":"client","region":"neck"}}` to a portable preset item containing a normal global adjustment. A binding can include exclusions or hard/soft protections by role and region. By default synchronization requires verified masks. Set `accept_proposals:true` only when the workflow explicitly allows model proposals. Import the preset, then run `presets synchronize PRESET_UUID SYNC.json` with `{"missing":"skip","targets":[{"photo":"PHOTO_A"},{"photo":"PHOTO_B"}]}`. `"reject"` rolls back the photo revisions on a missing region. `"skip"` reports the slot and leaves it inactive. Both policies preserve per-photo overrides unless `sync.reset_overrides` is enabled.
 
 Use `schema analyze-photo`, `bind-role`, `bind-region`, `correct-subject`, and `semantic-preset-sync` for the JSON contracts. The recorded mask and source stage are sufficient to reopen and render an accepted edit without inference. [Vision measurements and scope](ARCHITECTURE.md#r3-vision-and-mask-validation)

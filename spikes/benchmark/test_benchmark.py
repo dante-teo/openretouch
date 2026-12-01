@@ -1,5 +1,6 @@
 """Tests for case reporting when a CLI command fails mid-run."""
 
+from argparse import Namespace
 from contextlib import redirect_stderr
 from io import StringIO
 import json
@@ -31,7 +32,8 @@ class CaseReportingTests(unittest.TestCase):
             case = CASES["mask-lips"]
             result = case_record(case)
             with patch("benchlib.subprocess.run", side_effect=commands), redirect_stderr(StringIO()):
-                run_case(source, "mask-lips", case, root, result)
+                run_case(source, "mask-lips", case, root, result,
+                         Namespace(mask_refinement="guided", semantic_edits=False))
 
             self.assertEqual(result["status"], "failed")
             self.assertEqual(result["error"]["code"], "inference")

@@ -16,7 +16,9 @@ pub(super) fn needs_raster(definition: &SelectionDefinition) -> bool {
         SelectionDefinition::Color { .. }
             | SelectionDefinition::Flood { .. }
             | SelectionDefinition::Refine {
-                refinement: Refinement::EdgeAware { .. } | Refinement::Guided { .. },
+                refinement: Refinement::EdgeAware { .. }
+                    | Refinement::Guided { .. }
+                    | Refinement::Boundary { .. },
                 ..
             }
     )
@@ -57,6 +59,16 @@ impl Grid {
             return Err(argument("sample point must be inside a source pixel"));
         }
         Ok(p.y as usize * self.width + p.x as usize)
+    }
+
+    pub fn checked_roi(&self, roi: PixelRegion) -> Result<PixelRegion> {
+        if Rect::from(roi).fits(self.frame()) {
+            Ok(roi)
+        } else {
+            Err(argument(
+                "mask ROI must be nonempty and fit the native source grid",
+            ))
+        }
     }
 
     fn edges(&self, rect: Rect) -> (usize, usize, usize, usize) {
@@ -170,6 +182,7 @@ pub(super) fn evaluate(
     definition: &SelectionDefinition,
     grid: &Grid,
     raster: Option<&Raster>,
+    manual_locks: Option<&[bool]>,
     mut input: impl FnMut(Uuid) -> Result<Vec<f32>>,
 ) -> Result<Vec<f32>> {
     match definition {
@@ -236,7 +249,30 @@ pub(super) fn evaluate(
             brush(grid, old, points, *settings, *erase)
         }
         SelectionDefinition::Import { path, channel } => import(path, grid, *channel),
-        SelectionDefinition::Combine { operator, inputs } => {
+        SelectionDefinition::Patch {
+            input: id,
+            path,
+            channel,
+            roi,
+        } => {
+            grid.checked_roi(*roi)?;
+            let mut out = input(*id)?;
+            let patch = import(path, &Grid::new(roi.width, roi.height), *channel)?;
+            for (dst, src) in out
+                .chunks_exact_mut(grid.width)
+                .skip(roi.y as usize)
+                .zip(patch.chunks_exact(roi.width as usize))
+            {
+                let left = roi.x as usize;
+                dst[left..left + src.len()].copy_from_slice(src);
+            }
+            Ok(out)
+        }
+        SelectionDefinition::Combine {
+            operator,
+            inputs,
+            preserve,
+        } => {
             let valid = match operator {
                 MaskOperator::Invert => inputs.len() == 1,
                 MaskOperator::Subtract | MaskOperator::Exclusive => inputs.len() == 2,
@@ -244,6 +280,11 @@ pub(super) fn evaluate(
             };
             if !valid {
                 return Err(argument("mask algebra received the wrong number of inputs"));
+            }
+            if preserve.len() > inputs.len() || preserve.iter().any(|id| !inputs.contains(id)) {
+                return Err(argument(
+                    "preserved correction masks must be inputs to the combination",
+                ));
             }
             let mut out = input(inputs[0])?;
             if matches!(operator, MaskOperator::Invert) {
@@ -261,7 +302,43 @@ pub(super) fn evaluate(
         SelectionDefinition::Refine {
             input: id,
             refinement,
-        } => refine(grid, input(*id)?, *refinement, raster),
+            ..
+        } => {
+            let values = input(*id)?;
+            if let Refinement::Boundary {
+                profile,
+                radius,
+                roi,
+                preserve,
+            } = *refinement
+            {
+                let preserve = preserve.map(input).transpose()?;
+                return super::boundary::refine(
+                    grid,
+                    values,
+                    raster.expect("boundary raster"),
+                    profile,
+                    radius,
+                    roi,
+                    super::boundary::Locks {
+                        explicit: preserve.as_deref(),
+                        manual: manual_locks,
+                    },
+                );
+            }
+            let original = manual_locks.map(|_| values.clone());
+            let mut refined = refine(grid, values, *refinement, raster)?;
+            if let Some((locks, original)) = manual_locks.zip(original) {
+                refined.par_iter_mut().zip(locks).zip(original).for_each(
+                    |((value, locked), prior)| {
+                        if *locked {
+                            *value = prior;
+                        }
+                    },
+                );
+            }
+            Ok(refined)
+        }
         SelectionDefinition::Color { range } => color(grid, raster.expect("color raster"), range),
         SelectionDefinition::Flood {
             seed,
@@ -313,6 +390,23 @@ fn brush(
     points: &[StrokePoint],
     s: BrushSettings,
     erase: bool,
+) -> Result<Vec<f32>> {
+    let stroke = brush_stroke(grid, points, s)?;
+    values.par_iter_mut().zip(stroke).for_each(|(old, v)| {
+        let w = v * s.opacity;
+        *old = if erase {
+            *old * (1.0 - w)
+        } else {
+            *old + (1.0 - *old) * w
+        };
+    });
+    Ok(values)
+}
+
+pub(super) fn brush_stroke(
+    grid: &Grid,
+    points: &[StrokePoint],
+    s: BrushSettings,
 ) -> Result<Vec<f32>> {
     if !(1..=16_384).contains(&points.len())
         || !(0.5..=4096.0).contains(&s.radius)
@@ -393,15 +487,7 @@ fn brush(
     if tail {
         stamp(*points.last().expect("nonempty stroke"))?;
     }
-    values.par_iter_mut().zip(stroke).for_each(|(old, v)| {
-        let w = v * s.opacity;
-        *old = if erase {
-            *old * (1.0 - w)
-        } else {
-            *old + (1.0 - *old) * w
-        };
-    });
-    Ok(values)
+    Ok(stroke)
 }
 
 fn import(path: &Path, grid: &Grid, channel: MaskChannel) -> Result<Vec<f32>> {
@@ -414,7 +500,7 @@ fn import(path: &Path, grid: &Grid, channel: MaskChannel) -> Result<Vec<f32>> {
     let image = reader.decode()?;
     if (image.width() as usize, image.height() as usize) != (grid.width, grid.height) {
         return Err(argument(
-            "imported mask dimensions must exactly match the source-oriented photo",
+            "imported mask dimensions must exactly match the source grid or patch ROI",
         ));
     }
     match (channel, image) {
@@ -589,6 +675,7 @@ fn refine(
             threshold,
             max_area,
         } => components(grid, values, threshold, max_area, false, true),
+        Refinement::Boundary { .. } => unreachable!("boundary inputs are resolved separately"),
         Refinement::Guided { radius, epsilon } => {
             guided(grid, values, raster.expect("guide raster"), radius, epsilon)
         }
@@ -661,7 +748,7 @@ fn components(
     Ok(values)
 }
 
-fn rgb(pixel: [f32; 4]) -> Option<[f32; 3]> {
+pub(super) fn rgb(pixel: [f32; 4]) -> Option<[f32; 3]> {
     let [r, g, b, a] = pixel;
     (a > 0.0).then(|| [r / a, g / a, b / a])
 }
@@ -730,7 +817,7 @@ fn edge(
         .collect())
 }
 
-fn guided(
+pub(super) fn guided(
     grid: &Grid,
     values: Vec<f32>,
     raster: &Raster,
