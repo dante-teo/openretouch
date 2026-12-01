@@ -1348,7 +1348,7 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
 name = "openretouch"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "clap",
  "image",
@@ -1363,7 +1363,7 @@ dependencies = [
 
 [[package]]
 name = "openretouch-engine"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "blake3",
  "bytemuck",
