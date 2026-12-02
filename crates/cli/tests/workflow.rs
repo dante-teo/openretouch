@@ -47,6 +47,77 @@ fn as_path(value: &Path) -> &str {
 }
 
 #[test]
+fn skill_install_writes_the_bundled_skill_in_the_current_directory() {
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().canonicalize().unwrap();
+    let project = root.join("working folder");
+    fs::create_dir(&project).unwrap();
+    let destination = project.join(".agents/skills/photo-retoucher/SKILL.md");
+    let bundle = include_str!("../../../skills/photo-retoucher/SKILL.md");
+
+    for _ in 0..2 {
+        let response = decode(
+            cli()
+                .current_dir(&project)
+                .args(["--json", "skill", "install"])
+                .output()
+                .unwrap(),
+            0,
+        );
+        assert_eq!(response["result"]["kind"], "saved_path");
+        assert_eq!(response["result"]["data"], as_path(&destination));
+        assert_eq!(fs::read_to_string(&destination).unwrap(), bundle);
+    }
+    assert!(!root.join(".agents").exists());
+}
+
+#[test]
+fn skill_install_for_claude_preserves_a_custom_skill_until_forced() {
+    let folder = tempfile::tempdir().unwrap();
+    let destination = folder
+        .path()
+        .join(".claude/skills/photo-retoucher/SKILL.md");
+    let mut install = cli();
+    install
+        .current_dir(folder.path())
+        .args(["--json", "skill", "install", "--agent", "claude"]);
+
+    decode(install.output().unwrap(), 0);
+    assert!(destination.is_file());
+    assert!(!folder.path().join(".agents").exists());
+    fs::write(&destination, "custom skill").unwrap();
+
+    let collision = decode(install.output().unwrap(), 4);
+    assert_eq!(collision["error"]["code"], "output_collision");
+    assert_eq!(fs::read_to_string(&destination).unwrap(), "custom skill");
+
+    decode(install.arg("--force").output().unwrap(), 0);
+    assert_eq!(
+        fs::read_to_string(&destination).unwrap(),
+        include_str!("../../../skills/photo-retoucher/SKILL.md")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn skill_install_rejects_a_symlinked_agent_directory() {
+    let project = tempfile::tempdir().unwrap();
+    let external = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(external.path(), project.path().join(".agents")).unwrap();
+
+    let collision = decode(
+        cli()
+            .current_dir(project.path())
+            .args(["--json", "skill", "install"])
+            .output()
+            .unwrap(),
+        4,
+    );
+    assert_eq!(collision["error"]["code"], "output_collision");
+    assert!(!external.path().join("skills").exists());
+}
+
+#[test]
 fn style_strength_preserves_pixels_and_photo_overrides_across_revisions() {
     use serde_json::json;
 

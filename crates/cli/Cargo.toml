@@ -12,8 +12,8 @@ serde.workspace = true
 serde_json.workspace = true
 schemars.workspace = true
 uuid.workspace = true
+tempfile = "3"
 
 [dev-dependencies]
 jsonschema = { version = "0.38", default-features = false }
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "tiff"] }
-tempfile = "3"

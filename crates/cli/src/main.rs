@@ -12,6 +12,8 @@ use serde::Serialize;
 use serde_json::Value;
 use uuid::Uuid;
 
+mod skill;
+
 const PROTOCOL: u32 = 1;
 
 #[derive(Parser)]
@@ -44,6 +46,11 @@ enum Command {
     Schema {
         #[arg(value_enum, default_value_t = SchemaName::Response)]
         name: SchemaName,
+    },
+    /// Install the bundled Photo Retoucher skill for a project.
+    Skill {
+        #[command(subcommand)]
+        command: skill::SkillCommand,
     },
     /// Create, open, or check a project.
     Project {
@@ -1848,6 +1855,7 @@ fn capabilities() -> Capabilities {
         ],
         optional_vision: VisionCapabilities::discover(),
         supported: vec![
+            "skill_install",
             "jpeg_import",
             "png_import",
             "tiff_import",
@@ -2160,6 +2168,9 @@ fn run(cli: Cli) -> Result<Response> {
             }
         }
         Command::Schema { name } => schema(name),
+        Command::Skill {
+            command: skill::SkillCommand::Install { agent, force },
+        } => Ok(Response::SavedPath(skill::install(agent, force)?)),
         Command::Retouch { command } => match command {
             RetouchCommand::Hair { command } => match command {
                 HairCommand::Detect { target, parameters } => {

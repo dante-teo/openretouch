@@ -23,6 +23,18 @@ cargo build --release --locked
 export PATH="$PWD/target/release:$PATH"
 ```
 
+## Install the Photo Retoucher skill
+
+With `openretouch` on your PATH, run this from the folder you open in Codex.
+
+```sh
+openretouch skill install
+```
+
+This writes the bundled skill to `.agents/skills/photo-retoucher/SKILL.md` in the current folder. For Claude Code, run `openretouch skill install --agent claude` to write `.claude/skills/photo-retoucher/SKILL.md`.
+
+The installer runs offline. Repeating an identical install succeeds. If an existing skill differs, use `--force` to replace its `SKILL.md` with the bundled version. With `--json`, the command returns the absolute file path as `result.data` with kind `saved_path`.
+
 ## Start a project
 
 ```sh
@@ -41,6 +53,7 @@ Run `openretouch --help`, then `openretouch <command> --help` or `openretouch <c
 | Command | Purpose |
 | --- | --- |
 | `doctor`, `capabilities`, `schema` | Check linked runtimes, discover features and publish JSON Schema |
+| `skill install` | Install the bundled Photo Retoucher skill in the current folder |
 | `project create`, `project info`, `project validate`, `project migrate-operations` | Manage a `.orp` directory and verify original bytes and revision integrity |
 | `project size`, `project clean` | Measure project storage, preview reclaimable files, and apply a verified cleanup plan |
 | `project package`, `project validate-package`, `project restore` | Verify and relocate a portable project directory |
