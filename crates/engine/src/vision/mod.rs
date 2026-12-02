@@ -10,7 +10,7 @@ use crate::{MaskStage, PixelRegion, Point, Rect, Selection};
 
 pub(crate) use regions::{
     draw_semantics, draw_subjects, evidence_legend, region_binding, resolve_region, resolve_scene,
-    subject_laterality, validate_role,
+    subject_laterality, subject_silhouette, validate_role,
 };
 pub use runtime::{ModelManifest, RuntimeManifest, VisionCapabilities};
 pub(crate) use runtime::{analysis_in, subject_in, subject_role, validate_evidence};

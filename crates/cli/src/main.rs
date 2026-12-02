@@ -229,6 +229,9 @@ enum SchemaName {
     BlemishRepairs,
     UpperArmReshape,
     ContourReshape,
+    ContourProposalRequest,
+    ContourProposals,
+    ExposureRepair,
     ExternalRequest,
     ExternalManifest,
     ImportExternal,
@@ -1228,6 +1231,11 @@ enum RetouchViewArg {
     Difference,
     Displacement,
     Grid,
+    Protection,
+    Constraints,
+    Silhouette,
+    ExposedBackground,
+    UnresolvedRepair,
     Donors,
     RepairBoundary,
     RepairSeams,
@@ -1253,6 +1261,11 @@ impl From<RetouchViewArg> for RetouchView {
             RetouchViewArg::Difference => Self::Difference,
             RetouchViewArg::Displacement => Self::Displacement,
             RetouchViewArg::Grid => Self::Grid,
+            RetouchViewArg::Protection => Self::Protection,
+            RetouchViewArg::Constraints => Self::Constraints,
+            RetouchViewArg::Silhouette => Self::Silhouette,
+            RetouchViewArg::ExposedBackground => Self::ExposedBackground,
+            RetouchViewArg::UnresolvedRepair => Self::UnresolvedRepair,
             RetouchViewArg::Donors => Self::Donors,
             RetouchViewArg::RepairBoundary => Self::RepairBoundary,
             RetouchViewArg::RepairSeams => Self::RepairSeams,
@@ -1297,7 +1310,14 @@ enum RetouchCommand {
         #[command(flatten)]
         output: Output,
     },
-    /// Compile a verified face, waist or leg contour into editable liquify strokes.
+    /// Suggest native contour segments and constraints from existing subject evidence.
+    ProposeContour {
+        #[command(flatten)]
+        target: Target,
+        #[arg(value_name = "FILE")]
+        parameters: PathBuf,
+    },
+    /// Compile a verified facial or body contour into editable liquify strokes.
     Reshape {
         photo: String,
         #[arg(value_name = "FILE")]
@@ -1307,6 +1327,14 @@ enum RetouchCommand {
     },
     /// Compile a verified upper-arm contour into editable liquify strokes.
     UpperArm {
+        photo: String,
+        #[arg(value_name = "FILE")]
+        parameters: PathBuf,
+        #[command(flatten)]
+        guard: Guard,
+    },
+    /// Apply R13 reconstruction to an authored region exposed by the previous reshape.
+    RepairExposure {
         photo: String,
         #[arg(value_name = "FILE")]
         parameters: PathBuf,
@@ -1762,6 +1790,8 @@ fn capabilities() -> Capabilities {
             "frequency_separation",
             "dodge_and_burn",
             "liquify",
+            "constrained_liquify",
+            "contour_proposals",
             "retouch_evidence",
             "blemish_review",
             "flyaway_review",
@@ -1834,6 +1864,7 @@ enum Response {
     VisionCanceled(Uuid),
     Subject(SubjectInspection),
     RetouchReport(RetouchReport),
+    ContourProposals(ContourProposals),
     Blemishes(BlemishSet),
     Flyaways(FlyawaySet),
     ExternalPreparation(ExternalPreparation),
@@ -1901,6 +1932,9 @@ fn schema(name: SchemaName) -> Result<Response> {
         SchemaName::BlemishRepairs => schema_for!(Vec<BlemishRepair>),
         SchemaName::UpperArmReshape => schema_for!(UpperArmReshape),
         SchemaName::ContourReshape => schema_for!(ContourReshape),
+        SchemaName::ContourProposalRequest => schema_for!(ContourProposalRequest),
+        SchemaName::ContourProposals => schema_for!(ContourProposals),
+        SchemaName::ExposureRepair => schema_for!(ExposureRepair),
         SchemaName::ExternalRequest => schema_for!(ExternalRequest),
         SchemaName::ExternalManifest => schema_for!(ExternalManifest),
         SchemaName::ImportExternal => schema_for!(ImportExternal),
@@ -2032,6 +2066,13 @@ fn run(cli: Cli) -> Result<Response> {
                 },
                 output,
             ),
+            RetouchCommand::ProposeContour { target, parameters } => {
+                Ok(Response::ContourProposals(open()?.propose_contour(
+                    &target.photo,
+                    &target.revision,
+                    read_json(&parameters)?,
+                )?))
+            }
             RetouchCommand::Reshape {
                 photo,
                 parameters,
@@ -2047,6 +2088,16 @@ fn run(cli: Cli) -> Result<Response> {
                 parameters,
                 guard,
             } => Ok(Response::Revision(open()?.reshape_upper_arm(
+                &photo,
+                read_json(&parameters)?,
+                guard.expect_revision,
+                request,
+            )?)),
+            RetouchCommand::RepairExposure {
+                photo,
+                parameters,
+                guard,
+            } => Ok(Response::Revision(open()?.repair_reshape_exposure(
                 &photo,
                 read_json(&parameters)?,
                 guard.expect_revision,

@@ -450,6 +450,21 @@ impl Plane<'_> {
     }
 }
 
+pub(crate) fn subject_silhouette<'a>(
+    project: &Project,
+    subject: &'a Subject,
+    size: (u32, u32),
+) -> Result<impl Fn(Point) -> f32 + Sync + 'a> {
+    let values = grid(project, &subject.mask_logits)?;
+    Ok(move |p: Point| {
+        let plane = Plane {
+            grid: &subject.mask_logits,
+            values: &values,
+        };
+        plane.value(p.x / f64::from(size.0), p.y / f64::from(size.1), 0)
+    })
+}
+
 // The worker stores each score minus its strongest competitor. When face
 // or body skin wins, every other stored margin is relative to that winner.
 // Compare the combined region against its strongest non-skin competitor

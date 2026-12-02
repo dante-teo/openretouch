@@ -176,6 +176,15 @@ impl Stroke {
     }
 
     pub(super) fn rasterize(&self, area: Area, size: (u32, u32)) -> Vec<f32> {
+        self.rasterize_with(area, size, |dab, point| self.dab_weight(dab, point))
+    }
+
+    pub(super) fn rasterize_with(
+        &self,
+        area: Area,
+        size: (u32, u32),
+        weight: impl Fn(BrushPoint, Point) -> f32,
+    ) -> Vec<f32> {
         let mut ink = vec![0.0; area.len()];
         for dab in self.dabs() {
             let dab_area = Area::bounds(
@@ -187,7 +196,7 @@ impl Stroke {
                 for i in 0..part.len() {
                     let (x, y) = part.xy(i);
                     let index = area.index(x, y).expect("intersection lies in brush area");
-                    let w = self.dab_weight(dab, part.point(i));
+                    let w = weight(dab, part.point(i));
                     ink[index] += (1.0 - ink[index]) * w;
                 }
             }

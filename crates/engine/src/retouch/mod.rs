@@ -3,6 +3,7 @@ mod blemish;
 mod brush;
 mod contour;
 mod evidence;
+mod exposure_repair;
 mod hair;
 pub(crate) mod harmonize;
 mod inpaint;
@@ -12,6 +13,7 @@ mod reshape;
 mod texture;
 mod tone;
 mod warp;
+mod warp_refine;
 
 use std::collections::HashSet;
 
@@ -28,8 +30,12 @@ use crate::{
 
 pub use blemish::*;
 pub use brush::{Brush, BrushPoint, Stroke};
-pub use contour::{ContourGeometry, ContourMeasurement, ContourReshape, LegSegment, ReshapeRegion};
+pub use contour::{
+    ContourConflict, ContourEdge, ContourGeometry, ContourMeasurement, ContourProposalRequest,
+    ContourProposals, ContourReshape, LegSegment, ReshapeRegion, WidthMeasurement, WidthTarget,
+};
 pub use evidence::RetouchView;
+pub use exposure_repair::ExposureRepair;
 pub use hair::*;
 pub use harmonize::{
     Harmonization, HarmonizationReference, HarmonizationReport, HarmonizationSource, ReferenceTone,
@@ -43,6 +49,9 @@ pub use reshape::{
 pub use texture::{TextureRefinement, TextureReport, TextureSource};
 pub use tone::{Frequency, SkinCorrection, SkinReference};
 pub use warp::{LiquifyMode, LiquifyStroke};
+pub use warp_refine::{
+    WarpConstraints, WarpControlMeasurement, WarpRefinement, WarpRegion, WarpStrokeMeasurement,
+};
 
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(tag = "tool", rename_all = "snake_case", deny_unknown_fields)]
@@ -86,6 +95,8 @@ pub enum Retouch {
         max_displacement: f32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         anatomy: Option<AnatomyGeometry>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        constraints: Option<WarpConstraints>,
     },
 }
 
@@ -119,6 +130,10 @@ impl Retouch {
         } else {
             op.strength
         }
+    }
+
+    pub(crate) fn is_liquify(&self) -> bool {
+        matches!(self, Self::Liquify { .. })
     }
 
     pub(crate) fn validate(&self, masks: Option<&LocalMask>) -> Result<()> {
@@ -191,6 +206,7 @@ impl Retouch {
                 strokes,
                 max_displacement,
                 anatomy,
+                constraints,
             } => {
                 if !(0.25..=256.0).contains(max_displacement) {
                     return Err(invalid(
@@ -203,6 +219,9 @@ impl Retouch {
                 }
                 if let Some(anatomy) = anatomy {
                     anatomy.validate()?;
+                }
+                if let Some(constraints) = constraints {
+                    constraints.validate()?;
                 }
             }
         }
@@ -587,6 +606,8 @@ pub struct WarpDiagnostics {
     pub mean_displacement: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anatomy: Option<AnatomyMeasurement>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refinement: Option<WarpRefinement>,
 }
 
 #[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
@@ -624,6 +645,7 @@ struct Patch {
     ink: Vec<f32>,
     field: Option<Vec<[f32; 2]>>,
     repair_issues: Vec<RepairIssue>,
+    unresolved_repair: Option<Vec<bool>>,
     reused_donor_strokes: usize,
     harmonization: Option<HarmonizationReport>,
     recovery_input_stage_key: Option<String>,
@@ -644,6 +666,7 @@ impl Patch {
             ink: vec![0.0; area.len()],
             field: None,
             repair_issues: vec![],
+            unresolved_repair: None,
             reused_donor_strokes: 0,
             harmonization: None,
             recovery_input_stage_key: None,
@@ -1100,6 +1123,15 @@ fn make_patch(
             .max()
             .unwrap_or(0),
         Retouch::Liquify {
+            strokes,
+            max_displacement,
+            ..
+        } if *version == 2 => warp_refine::halo(warp::transition_motion(
+            strokes,
+            strength,
+            *max_displacement,
+        )),
+        Retouch::Liquify {
             max_displacement, ..
         } => max_displacement.ceil() as u32 + warp::transition_width(*max_displacement) + 2,
         _ => 0,
@@ -1121,8 +1153,16 @@ fn make_patch(
         0
     };
     let scratch_per_pixel = if *version >= 2 { 100 } else { 48 };
+    let extended_scratch = if *version == 2 && parameters.is_liquify() {
+        12
+    } else {
+        8
+    };
     crate::resource::check_bytes(
-        readonly + mask_memory + scratch_per_pixel * area.len() as u64 + 8 * extended.len() as u64,
+        readonly
+            + mask_memory
+            + scratch_per_pixel * area.len() as u64
+            + extended_scratch * extended.len() as u64,
     )?;
     let coverage = weights(project, masks.as_ref(), extended, size)?;
     let mut patch = Patch::new(input, area);
@@ -1233,15 +1273,30 @@ fn make_patch(
             strokes,
             max_displacement,
             anatomy,
+            constraints,
         } => {
+            if constraints.as_ref().is_some_and(|c| {
+                c.anchors
+                    .iter()
+                    .chain(c.lines.iter().flatten())
+                    .any(|&p| !in_frame(p, size.0, size.1))
+            }) {
+                return Err(invalid(
+                    "liquify constraints must lie on the native image grid",
+                ));
+            }
             warp = Some(warp::apply(
                 input,
                 &mut patch,
                 &coverage,
                 strokes,
                 strength,
-                *max_displacement,
-                anatomy.as_ref(),
+                warp::WarpOptions {
+                    maximum: *max_displacement,
+                    anatomy: anatomy.as_ref(),
+                    refined: *version == 2,
+                    constraints: constraints.as_ref(),
+                },
             )?)
         }
     }

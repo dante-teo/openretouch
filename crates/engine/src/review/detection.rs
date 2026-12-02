@@ -840,6 +840,108 @@ pub(super) fn scan(review: &OperationReview<'_>, intent: Option<IntentMasks<'_>>
         }
     }
     if let Some(warp) = frame.warp {
+        if let Some(refinement) = &warp.refinement {
+            let maximum_attenuation = refinement
+                .strokes
+                .iter()
+                .filter(|stroke| stroke.requested_step_pixels > 0.05)
+                .map(|stroke| 1.0 - stroke.protected_step_pixels / stroke.requested_step_pixels)
+                .fold(0.0_f32, f32::max);
+            let control_error = refinement
+                .strokes
+                .iter()
+                .filter_map(|stroke| {
+                    let control = stroke.control.as_ref()?;
+                    let request = (control.source.x - control.requested_destination.x)
+                        .hypot(control.source.y - control.requested_destination.y);
+                    (request > 0.05).then_some(
+                        (control.destination_error_pixels.unwrap_or(request) / request).min(1.0)
+                            as f32,
+                    )
+                })
+                .fold(0.0_f32, f32::max);
+            let loss = (1.0 - refinement.field_scale)
+                .max(maximum_attenuation)
+                .max(control_error);
+            let maximum_line = refinement
+                .line_displacement_pixels
+                .iter()
+                .copied()
+                .fold(0.0_f64, f64::max);
+            if loss > 0.05
+                || refinement.strain_review_cells > 0
+                || !refinement.unresolved_contour_points.is_empty()
+                || maximum_line > 0.15
+            {
+                let peak = loss.max(
+                    (1.0 - refinement.minimum_principal_stretch)
+                        .max(refinement.maximum_principal_stretch - 1.0),
+                );
+                result.candidates.push(Candidate {
+                    issue: GeometricDeformation,
+                    assessment: Uncertain,
+                    region: refinement
+                        .attenuated_regions
+                        .iter()
+                        .min_by(|a, b| a.field_scale.total_cmp(&b.field_scale))
+                        .map_or(area, |r| r.bounds),
+                    measurement: ReviewMeasurement {
+                        samples: refinement.assessed_cells,
+                        sample_stride: 1,
+                        mean_magnitude: f64::from(loss),
+                        peak_magnitude: peak,
+                        magnitude_unit: "constrained_field_diagnostics".into(),
+                        details: BTreeMap::from([
+                            ("minimum_jacobian".into(), f64::from(warp.min_jacobian)),
+                            ("maximum_jacobian".into(), f64::from(warp.max_jacobian)),
+                            (
+                                "applied_field_scale".into(),
+                                f64::from(refinement.field_scale),
+                            ),
+                            (
+                                "maximum_explicit_control_error_fraction".into(),
+                                f64::from(control_error),
+                            ),
+                            (
+                                "minimum_principal_stretch".into(),
+                                f64::from(refinement.minimum_principal_stretch),
+                            ),
+                            (
+                                "maximum_principal_stretch".into(),
+                                f64::from(refinement.maximum_principal_stretch),
+                            ),
+                            (
+                                "strain_review_cells".into(),
+                                refinement.strain_review_cells as f64,
+                            ),
+                            (
+                                "unscaled_foldover_cells".into(),
+                                refinement.unscaled_foldover_cells as f64,
+                            ),
+                            (
+                                "unscaled_out_of_bounds_samples".into(),
+                                refinement.unscaled_out_of_bounds_samples as f64,
+                            ),
+                            (
+                                "protected_footprints_before_scaling".into(),
+                                refinement.unscaled_protected_footprints as f64,
+                            ),
+                            (
+                                "protection_attenuated_pixels".into(),
+                                refinement.protection_attenuated_pixels as f64,
+                            ),
+                            (
+                                "unresolved_contour_point_count".into(),
+                                refinement.unresolved_contour_points.len() as f64,
+                            ),
+                            ("maximum_line_displacement_pixels".into(), maximum_line),
+                        ]),
+                    },
+                });
+            }
+            return Ok(result);
+        }
+
         let compression = 1.0 - warp.min_jacobian;
         let expansion = warp.max_jacobian - 1.0;
         let severity = compression.max(expansion);

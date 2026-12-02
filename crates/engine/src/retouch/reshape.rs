@@ -87,6 +87,13 @@ impl AnatomyGeometry {
         }
     }
 
+    pub(super) fn anchors(&self) -> Box<dyn Iterator<Item = Point> + '_> {
+        match self {
+            Self::UpperArm(g) => Box::new([g.shoulder, g.elbow].into_iter()),
+            Self::Contour(g) => Box::new(g.anchors.iter().chain(&g.axis).copied()),
+        }
+    }
+
     pub(super) fn requested(&self) -> f32 {
         match self {
             Self::UpperArm(g) => g.requested_inward_pixels,
@@ -101,10 +108,13 @@ impl AnatomyGeometry {
         }
     }
 
-    pub(super) fn measure(&self, field: impl Fn(Point) -> [f32; 2]) -> Result<AnatomyMeasurement> {
+    pub(super) fn measure(
+        &self,
+        forward: impl Fn(Point) -> Result<Point>,
+    ) -> Result<AnatomyMeasurement> {
         match self {
-            Self::UpperArm(g) => g.measure(field).map(AnatomyMeasurement::UpperArm),
-            Self::Contour(g) => g.measure(field).map(AnatomyMeasurement::Contour),
+            Self::UpperArm(g) => g.measure(forward).map(AnatomyMeasurement::UpperArm),
+            Self::Contour(g) => g.measure(forward).map(AnatomyMeasurement::Contour),
         }
     }
 }
@@ -115,6 +125,28 @@ impl AnatomyMeasurement {
             Self::UpperArm(m) => (&m.before, &m.after),
             Self::Contour(m) => (&m.before, &m.after),
         }
+    }
+
+    pub(super) fn unresolved(&self, geometry: &AnatomyGeometry) -> Vec<usize> {
+        let (before, after) = self.contours();
+        let axis = match geometry {
+            AnatomyGeometry::UpperArm(g) => [g.shoulder, g.elbow],
+            AnatomyGeometry::Contour(g) => g.axis,
+        };
+        let requested = geometry.requested();
+        let [a, b] = axis;
+        let length = distance(a, b);
+        let offset =
+            |p: Point| ((p.y - a.y) * (b.x - a.x) - (p.x - a.x) * (b.y - a.y)).abs() / length;
+        let tolerance = f64::from(requested * 0.05).max(0.05);
+        before
+            .iter()
+            .zip(after)
+            .enumerate()
+            .filter_map(|(i, (&a, &b))| {
+                ((offset(a) - offset(b) - f64::from(requested)).abs() > tolerance).then_some(i)
+            })
+            .collect()
     }
 
     fn range(&self) -> (f64, f64) {
@@ -193,6 +225,51 @@ pub(super) fn push_stroke(center: Point, vector: [f32; 2], radius: f32) -> Liqui
     }
 }
 
+pub(super) fn reshape_radius(
+    points: &[Point],
+    index: usize,
+    radius: f32,
+    shift: f32,
+) -> Result<f32> {
+    let center = points[index];
+    let nearest = points
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != index)
+        .map(|(_, &point)| distance(center, point) as f32)
+        .fold(f32::INFINITY, f32::min);
+    // Keep another target's translated position out of this brush, while
+    // allowing its taper to overlap between the two contours.
+    let radius = radius.min(nearest - 2.0 * shift.abs() - 1.5);
+    if radius < 8.0 || shift.abs() > 0.18 * radius {
+        return Err(review(
+            "contour controls are too close for the requested movement; space the points or reduce the shift",
+        ));
+    }
+    Ok(radius)
+}
+
+pub(super) fn prior_warp_areas(
+    revision: &Revision,
+    size: (u32, u32),
+) -> impl Iterator<Item = Area> + '_ {
+    revision
+        .graph
+        .operations
+        .iter()
+        .filter(|op| op.enabled && op.strength > 0.0)
+        .filter_map(|op| match &op.adjustment {
+            Adjustment::Retouch {
+                parameters: Retouch::Liquify { strokes, .. },
+                ..
+            } => Some(strokes),
+            _ => None,
+        })
+        .flatten()
+        .filter(|s| s.stroke.active())
+        .filter_map(move |s| s.stroke.area(size))
+}
+
 pub(super) fn qualify_reshape(
     project: &Project,
     photo: &Photo,
@@ -200,14 +277,16 @@ pub(super) fn qualify_reshape(
     strokes: Vec<LiquifyStroke>,
     geometry: AnatomyGeometry,
     masks: LocalMask,
+    maximum: Option<f32>,
 ) -> Result<Operation> {
     let requested = geometry.requested();
     let adjustment = Adjustment::Retouch {
-        version: 1,
+        version: 2,
         parameters: Retouch::Liquify {
             strokes,
-            max_displacement: requested * 1.7,
+            max_displacement: maximum.unwrap_or(1.7 * requested.abs()),
             anatomy: Some(geometry),
+            constraints: None,
         },
         masks: Some(masks),
         group: None,
@@ -237,7 +316,11 @@ pub(super) fn qualify_reshape(
         .ok_or_else(|| review("contour has no accepted deformation"))?;
     let (minimum, maximum) = result.range();
     let requested = f64::from(requested);
-    if minimum < 0.70 * requested || maximum > 1.4 * requested {
+    let ratio = [minimum / requested, maximum / requested];
+    if ratio
+        .into_iter()
+        .any(|fraction| !(0.70..=1.4).contains(&fraction))
+    {
         return Err(review(format!(
             "requested {requested:.2} px inward, measured {minimum:.2}–{maximum:.2} px; review transition mask and contour",
         )));
@@ -293,10 +376,13 @@ impl ArmGeometry {
         ([x, y], [-y, x], length)
     }
 
-    pub(super) fn measure(&self, field: impl Fn(Point) -> [f32; 2]) -> Result<ArmMeasurement> {
+    pub(super) fn measure(
+        &self,
+        forward: impl Fn(Point) -> Result<Point>,
+    ) -> Result<ArmMeasurement> {
         let mut joint = 0.0_f64;
         for point in [self.shoulder, self.elbow] {
-            joint = joint.max(distance(point, forward_point(point, &field)?));
+            joint = joint.max(distance(point, forward(point)?));
         }
         if joint > 0.15 {
             return Err(review("upper arm field conflicts with a joint anchor"));
@@ -307,7 +393,8 @@ impl ArmGeometry {
         let after = self
             .contour
             .iter()
-            .map(|&p| forward_point(p, &field))
+            .copied()
+            .map(forward)
             .collect::<Result<Vec<_>>>()?;
         let changes: Vec<_> = self
             .contour
@@ -364,21 +451,6 @@ impl Project {
                 "upper arm requires a current subject analysis and confirmed laterality",
             ));
         }
-        if revision.graph.operations.iter().any(|op| {
-            op.enabled
-                && op.strength > 0.0
-                && matches!(
-                    op.adjustment,
-                    Adjustment::Retouch {
-                        parameters: Retouch::Liquify { .. },
-                        ..
-                    }
-                )
-        }) {
-            return Err(review(
-                "an earlier nonlinear edit changed anatomy; review and edit the original liquify field",
-            ));
-        }
         let side = usize::from(input.side == BodySide::Right)
             ^ usize::from(inspection.laterality == Laterality::Swap);
         let joint = |index| {
@@ -397,15 +469,16 @@ impl Project {
         geometry.validate()?;
         let size = (photo.source.width, photo.source.height);
         let (axis, normal, length) = geometry.axes();
-        let radius = f64::from(input.radius);
+        let prior: Vec<_> = prior_warp_areas(revision, size).collect();
         let amount = f64::from(input.inward_pixels);
-        if !(8.0..=512.0).contains(&input.radius) || amount > radius * 0.18 {
+        if !(8.0..=512.0).contains(&input.radius) || amount > f64::from(input.radius) * 0.18 {
             return Err(invalid(
                 "upper arm requires an 8–512 px radius and an inward shift at most 18% of the radius",
             ));
         }
         let mut strokes = Vec::new();
         for (i, &point) in geometry.contour.iter().enumerate() {
+            let radius = reshape_radius(&geometry.contour, i, input.radius, input.inward_pixels)?;
             let (dx, dy) = (point.x - geometry.shoulder.x, point.y - geometry.shoulder.y);
             let along = (dx * axis[0] + dy * axis[1]) / length;
             let across = dx * normal[0] + dy * normal[1];
@@ -416,20 +489,28 @@ impl Project {
             };
             let admissible = in_frame(point, size.0, size.1)
                 && (0.18..=0.82).contains(&along)
-                && (length * 0.035..=length * 0.32).contains(&across.abs())
-                && [geometry.shoulder, geometry.elbow]
-                    .into_iter()
-                    .all(|joint| distance(center, joint) > radius + 2.0)
-                && geometry.contour[..i]
-                    .iter()
-                    .all(|&other| distance(point, other) > radius * 0.75);
+                && (length * 0.035..=length * 0.32).contains(&across.abs());
             if !admissible {
                 return Err(review(
-                    "upper-arm contour is ambiguous, too close to a joint or overlaps another authored sample",
+                    "upper-arm point is outside the qualified contour; check shoulder, elbow and native visible edge",
                 ));
             }
-            let support =
-                Area::bounds(std::iter::once(center), radius + amount + 4.0, size).unwrap();
+            let support = Area::bounds(
+                std::iter::once(center),
+                f64::from(radius) + amount + 4.0,
+                size,
+            )
+            .ok_or_else(|| review("upper-arm influence is outside the source"))?;
+            if prior.iter().any(|a| {
+                support.intersection(*a).is_some()
+                    || [geometry.shoulder, geometry.elbow]
+                        .iter()
+                        .any(|p| a.index(p.x.floor() as u32, p.y.floor() as u32).is_some())
+            }) {
+                return Err(review(
+                    "an earlier liquify edit intersects this arm or its joint anchors",
+                ));
+            }
             if analysis.subjects.iter().any(|other| {
                 other.id != input.subject
                     && other
@@ -440,7 +521,7 @@ impl Project {
                     "upper-arm influence overlaps another subject's possible coverage",
                 ));
             }
-            strokes.push(push_stroke(center, vector, input.radius));
+            strokes.push(push_stroke(center, vector, radius));
         }
         let operation = qualify_reshape(
             self,
@@ -449,6 +530,7 @@ impl Project {
             strokes,
             AnatomyGeometry::UpperArm(geometry),
             input.masks,
+            None,
         )?;
         Ok((operation, inspection.laterality))
     }

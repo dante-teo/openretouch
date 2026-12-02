@@ -1,4 +1,8 @@
+mod proposal;
+
 use schemars::JsonSchema;
+
+pub use proposal::{ContourConflict, ContourEdge, ContourProposalRequest, ContourProposals};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -9,10 +13,12 @@ use crate::{
 };
 
 use super::{
-    Area, Retouch,
+    Area,
     brush::distance,
     in_frame, invalid,
-    reshape::{BodySide, forward_point, pose_anchor, push_stroke, qualify_reshape},
+    reshape::{
+        BodySide, pose_anchor, prior_warp_areas, push_stroke, qualify_reshape, reshape_radius,
+    },
     review,
 };
 
@@ -29,6 +35,17 @@ pub enum ReshapeRegion {
     Face,
     Waist,
     Leg { side: BodySide, segment: LegSegment },
+    UpperArm { side: BodySide },
+    Forearm { side: BodySide },
+    Shoulder { side: BodySide },
+    Hip { side: BodySide },
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(tag = "unit", rename_all = "snake_case", deny_unknown_fields)]
+pub enum WidthTarget {
+    Pixels { change: f32 },
+    Percent { change: f32 },
 }
 
 #[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
@@ -39,12 +56,24 @@ pub struct ContourReshape {
     /// Verified points on the visible outer edge in source pixels.
     #[schemars(length(min = 1, max = 5))]
     pub contour: Vec<Point>,
-    #[schemars(range(min = 0.5, max = 40.0))]
+    /// Positive moves inward, negative moves outward. Omit for a width target.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    #[schemars(range(min = -40.0, max = 40.0))]
     pub inward_pixels: f32,
+    /// A signed width delta across two opposing points at the same cross section.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width_target: Option<WidthTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 0.25, max = 256.0))]
+    pub maximum_displacement: Option<f32>,
     #[schemars(range(min = 8.0, max = 512.0))]
     pub radius: f32,
     /// The reviewed area where surrounding visible pixels can transition.
     pub masks: LocalMask,
+}
+
+fn is_zero(value: &f32) -> bool {
+    *value == 0.0
 }
 
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
@@ -71,6 +100,18 @@ pub struct ContourMeasurement {
     pub before: Vec<Point>,
     pub after: Vec<Point>,
     pub anchors: Vec<Point>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<WidthMeasurement>,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
+pub struct WidthMeasurement {
+    pub before_pixels: f64,
+    pub after_pixels: f64,
+    pub requested_change_pixels: f64,
+    pub achieved_change_pixels: f64,
+    pub requested_change_percent: f64,
+    pub achieved_change_percent: f64,
 }
 
 #[derive(Clone, Copy)]
@@ -96,6 +137,21 @@ impl Axis {
         })
     }
 
+    fn point(self, along: f64, across: f64) -> Point {
+        Point {
+            x: self.origin.x + along * self.length * self.along[0] + across * self.normal[0],
+            y: self.origin.y + along * self.length * self.along[1] + across * self.normal[1],
+        }
+    }
+
+    fn local_width(self, points: &[Point]) -> Option<f64> {
+        let [first, second] = points else { return None };
+        let (a, x) = self.project(*first);
+        let (b, y) = self.project(*second);
+        (x * y < 0.0 && ((a - b) * self.length).abs() <= 3.0_f64.max(0.03 * self.length))
+            .then_some((x - y).abs())
+    }
+
     fn project(self, p: Point) -> (f64, f64) {
         let (dx, dy) = (p.x - self.origin.x, p.y - self.origin.y);
         (
@@ -116,7 +172,7 @@ impl ContourGeometry {
     pub(super) fn validate(&self) -> Result<()> {
         if !(1..=5).contains(&self.contour.len())
             || !(2..=64).contains(&self.anchors.len())
-            || !(0.5..=40.0).contains(&self.requested_inward_pixels)
+            || !(0.5..=40.0).contains(&self.requested_inward_pixels.abs())
             || self
                 .axis
                 .iter()
@@ -130,13 +186,16 @@ impl ContourGeometry {
         Ok(())
     }
 
-    pub(super) fn measure(&self, field: impl Fn(Point) -> [f32; 2]) -> Result<ContourMeasurement> {
+    pub(super) fn measure(
+        &self,
+        forward: impl Fn(Point) -> Result<Point>,
+    ) -> Result<ContourMeasurement> {
         let axis = Axis::new(self.axis)?;
         let maximum_anchor_motion_pixels = self
             .anchors
             .iter()
             .chain(&self.axis)
-            .map(|&p| forward_point(p, &field).map(|q| distance(p, q)))
+            .map(|&p| forward(p).map(|q| distance(p, q)))
             .try_fold(0.0_f64, |maximum, motion| {
                 motion.map(|motion| maximum.max(motion))
             })?;
@@ -148,7 +207,8 @@ impl ContourGeometry {
         let after = self
             .contour
             .iter()
-            .map(|&p| forward_point(p, &field))
+            .copied()
+            .map(forward)
             .collect::<Result<Vec<_>>>()?;
         let change: Vec<_> = self
             .contour
@@ -156,6 +216,19 @@ impl ContourGeometry {
             .zip(&after)
             .map(|(&a, &b)| axis.project(a).1.abs() - axis.project(b).1.abs())
             .collect();
+        let width = axis.local_width(&self.contour).map(|before_pixels| {
+            let after_pixels = (axis.project(after[0]).1 - axis.project(after[1]).1).abs();
+            let requested_change_pixels = -2.0 * f64::from(self.requested_inward_pixels);
+            let achieved_change_pixels = after_pixels - before_pixels;
+            WidthMeasurement {
+                before_pixels,
+                after_pixels,
+                requested_change_pixels,
+                achieved_change_pixels,
+                requested_change_percent: 100.0 * requested_change_pixels / before_pixels,
+                achieved_change_percent: 100.0 * achieved_change_pixels / before_pixels,
+            }
+        });
         Ok(ContourMeasurement {
             subject: self.subject,
             region: self.region,
@@ -167,6 +240,7 @@ impl ContourGeometry {
             before: self.contour.clone(),
             after,
             anchors: self.anchors.clone(),
+            width,
         })
     }
 }
@@ -177,6 +251,7 @@ struct Anatomy {
     width: f64,
     outline: Vec<Point>,
     nearby_limbs: Vec<[Point; 2]>,
+    side_sign: Option<f64>,
 }
 
 impl Anatomy {
@@ -242,9 +317,10 @@ impl Anatomy {
                     width,
                     outline,
                     nearby_limbs: vec![],
+                    side_sign: None,
                 })
             }
-            ReshapeRegion::Waist => {
+            ReshapeRegion::Waist | ReshapeRegion::Shoulder { .. } | ReshapeRegion::Hip { .. } => {
                 let (a, b, c, d) = (required(11)?, required(12)?, required(23)?, required(24)?);
                 let axis = [midpoint(a, b), midpoint(c, d)];
                 let frame = Axis::new(axis)?;
@@ -260,6 +336,18 @@ impl Anatomy {
                         "waist requires a distinguishable torso and hip axis",
                     ));
                 }
+                let side_sign = match region {
+                    ReshapeRegion::Hip { side } | ReshapeRegion::Shoulder { side } => {
+                        let n = side_index(side, laterality)?;
+                        let joint = if matches!(region, ReshapeRegion::Hip { .. }) {
+                            [c, d][n]
+                        } else {
+                            [a, b][n]
+                        };
+                        Some(frame.project(joint).1.signum())
+                    }
+                    _ => None,
+                };
                 let nearby_limbs = [[13, 15], [14, 16]]
                     .into_iter()
                     .filter_map(|[i, j]| Some([pose(i)?, pose(j)?]))
@@ -270,16 +358,11 @@ impl Anatomy {
                     width: shoulders.max(hips),
                     outline: vec![],
                     nearby_limbs,
+                    side_sign,
                 })
             }
             ReshapeRegion::Leg { side, segment } => {
-                if laterality == Laterality::Unknown {
-                    return Err(review(
-                        "leg reshaping requires confirmed anatomical laterality",
-                    ));
-                }
-                let n = usize::from(side == BodySide::Right)
-                    ^ usize::from(laterality == Laterality::Swap);
+                let n = side_index(side, laterality)?;
                 let [start, end] = match segment {
                     LegSegment::Thigh => [23, 25],
                     LegSegment::LowerLeg => [25, 27],
@@ -304,6 +387,36 @@ impl Anatomy {
                     width: length,
                     outline: vec![],
                     nearby_limbs,
+                    side_sign: None,
+                })
+            }
+            ReshapeRegion::UpperArm { side } | ReshapeRegion::Forearm { side } => {
+                let n = side_index(side, laterality)?;
+                let [start, end] = if matches!(region, ReshapeRegion::UpperArm { .. }) {
+                    [11, 13]
+                } else {
+                    [13, 15]
+                };
+                let axis = [required(start + n)?, required(end + n)?];
+                let width = Axis::new(axis)?.length;
+                let other = n ^ 1;
+                let nearby_limbs = [[11, 13], [13, 15]]
+                    .into_iter()
+                    .filter_map(|[a, b]| Some([pose(a + other)?, pose(b + other)?]))
+                    .collect();
+                let mut anchors = axis.to_vec();
+                anchors.extend(
+                    [11, 13, 15, 17, 19, 21]
+                        .into_iter()
+                        .filter_map(|i| pose(i + n)),
+                );
+                Ok(Self {
+                    axis,
+                    anchors,
+                    width,
+                    outline: vec![],
+                    nearby_limbs,
+                    side_sign: None,
                 })
             }
         }
@@ -311,6 +424,9 @@ impl Anatomy {
 
     fn qualifies(&self, region: ReshapeRegion, point: Point, frame: Axis) -> bool {
         let (length, offset) = frame.project(point);
+        if self.side_sign.is_some_and(|side| side * offset <= 0.0) {
+            return false;
+        }
         let offset = offset.abs() / self.width;
         match region {
             ReshapeRegion::Face => {
@@ -327,6 +443,15 @@ impl Anatomy {
             ReshapeRegion::Waist => {
                 (0.49..=0.95).contains(&length) && (0.24..=0.85).contains(&offset)
             }
+            ReshapeRegion::Shoulder { .. } => {
+                (-0.10..=0.23).contains(&length) && (0.40..=0.85).contains(&offset)
+            }
+            ReshapeRegion::Hip { .. } => {
+                (0.74..=1.20).contains(&length) && (0.30..=0.85).contains(&offset)
+            }
+            ReshapeRegion::UpperArm { .. } | ReshapeRegion::Forearm { .. } => {
+                (0.18..=0.82).contains(&length) && (0.035..=0.32).contains(&offset)
+            }
             ReshapeRegion::Leg { segment, .. } => {
                 (0.18..=0.82).contains(&length)
                     && (0.035..=match segment {
@@ -339,7 +464,14 @@ impl Anatomy {
     }
 }
 
-fn segment_distance(point: Point, [a, b]: [Point; 2]) -> f64 {
+fn side_index(side: BodySide, laterality: Laterality) -> Result<usize> {
+    if laterality == Laterality::Unknown {
+        return Err(review("reshape requires confirmed anatomical laterality"));
+    }
+    Ok(usize::from(side == BodySide::Right) ^ usize::from(laterality == Laterality::Swap))
+}
+
+pub(super) fn segment_distance(point: Point, [a, b]: [Point; 2]) -> f64 {
     let (dx, dy) = (b.x - a.x, b.y - a.y);
     let fraction = (((point.x - a.x) * dx + (point.y - a.y) * dy) / (dx * dx + dy * dy).max(1e-9))
         .clamp(0.0, 1.0);
@@ -380,11 +512,13 @@ impl Project {
     ) -> Result<(Operation, Laterality)> {
         if !(1..=5).contains(&input.contour.len())
             || !(8.0..=512.0).contains(&input.radius)
-            || !(0.5..=40.0).contains(&input.inward_pixels)
-            || input.inward_pixels > input.radius * 0.18
+            || input
+                .maximum_displacement
+                .is_some_and(|limit| !(0.25..=256.0).contains(&limit))
+            || (input.width_target.is_some() && input.inward_pixels != 0.0)
         {
             return Err(invalid(
-                "reshape needs 1–5 contour points, an 8–512 px radius and a 0.5–40 px shift up to 18% of radius",
+                "reshape needs 1–5 contour points, an 8–512 px radius, and either a contour shift or a width target",
             ));
         }
         let inspection = self.inspect_subject(&photo.id.to_string(), input.subject)?;
@@ -403,32 +537,34 @@ impl Project {
         let size = (photo.source.width, photo.source.height);
         let anatomy = Anatomy::from_subject(subject, inspection.laterality, input.region, size)?;
         let frame = Axis::new(anatomy.axis)?;
-        let amount = f64::from(input.inward_pixels);
-        let radius = f64::from(input.radius);
-        if amount > anatomy.width * 0.055 {
-            return Err(review(
-                "requested narrowing is too large for the landmark span; reduce the inward distance",
+        let inward_pixels = if let Some(target) = input.width_target {
+            let width = frame.local_width(&input.contour).ok_or_else(|| {
+                review("width targets need two opposing contour points at the same cross section")
+            })?;
+            let change = match target {
+                WidthTarget::Pixels { change } => f64::from(change),
+                WidthTarget::Percent { change } => width * f64::from(change) / 100.0,
+            };
+            (-0.5 * change) as f32
+        } else {
+            input.inward_pixels
+        };
+        let amount = f64::from(inward_pixels);
+        if !(0.5..=40.0).contains(&inward_pixels.abs()) || inward_pixels.abs() > 0.18 * input.radius
+        {
+            return Err(invalid(
+                "reshape requires 0.5–40 px movement per side and at most 18% of radius",
             ));
         }
-        let prior: Vec<_> = revision
-            .graph
-            .operations
-            .iter()
-            .filter(|op| op.enabled && op.strength > 0.0)
-            .filter_map(|op| match &op.adjustment {
-                crate::Adjustment::Retouch {
-                    parameters: Retouch::Liquify { strokes, .. },
-                    ..
-                } => Some(strokes),
-                _ => None,
-            })
-            .flatten()
-            .filter(|s| s.stroke.active())
-            .filter_map(|s| s.stroke.area(size))
-            .collect();
-
+        if amount.abs() > anatomy.width * 0.055 {
+            return Err(review(
+                "requested contour movement is too large for the landmark span; reduce the inward distance",
+            ));
+        }
+        let prior: Vec<_> = prior_warp_areas(revision, size).collect();
         let mut strokes = Vec::new();
         for (i, &point) in input.contour.iter().enumerate() {
+            let radius = reshape_radius(&input.contour, i, input.radius, inward_pixels)?;
             if !in_frame(point, size.0, size.1) || !anatomy.qualifies(input.region, point, frame) {
                 return Err(review(
                     "point is outside the qualified anatomical contour; check the selected region and the native image",
@@ -440,31 +576,21 @@ impl Project {
                 x: point.x + f64::from(vector[0]),
                 y: point.y + f64::from(vector[1]),
             };
-            let near_anchor = anatomy
-                .anchors
-                .iter()
-                .chain(&anatomy.axis)
-                .any(|&p| distance(center, p) <= radius + 2.0);
-            if near_anchor
-                || input.contour[..i]
-                    .iter()
-                    .any(|&other| distance(point, other) <= radius + amount)
-            {
-                return Err(review(
-                    "reshape is too close to a protected landmark or to another contour point",
-                ));
-            }
             if anatomy
                 .nearby_limbs
                 .iter()
-                .any(|&segment| segment_distance(center, segment) <= radius + 4.0)
+                .any(|&segment| segment_distance(center, segment) <= f64::from(radius) + 4.0)
             {
                 return Err(review(
                     "reshape influence intersects another limb; choose a visible, separate contour",
                 ));
             }
-            let support = Area::bounds(std::iter::once(center), radius + amount + 4.0, size)
-                .ok_or_else(|| review("reshape influence is outside the source"))?;
+            let support = Area::bounds(
+                std::iter::once(center),
+                f64::from(radius) + amount.abs() + 4.0,
+                size,
+            )
+            .ok_or_else(|| review("reshape influence is outside the source"))?;
             if prior.iter().any(|area| {
                 support.intersection(*area).is_some()
                     || anatomy
@@ -487,7 +613,7 @@ impl Project {
                     "reshape influence overlaps another subject's possible coverage",
                 ));
             }
-            strokes.push(push_stroke(center, vector, input.radius));
+            strokes.push(push_stroke(center, vector, radius));
         }
         let geometry = ContourGeometry {
             subject: input.subject,
@@ -496,7 +622,7 @@ impl Project {
             axis: anatomy.axis,
             anchors: anatomy.anchors,
             contour: input.contour,
-            requested_inward_pixels: input.inward_pixels,
+            requested_inward_pixels: inward_pixels,
         };
         let operation = qualify_reshape(
             self,
@@ -505,6 +631,7 @@ impl Project {
             strokes,
             super::reshape::AnatomyGeometry::Contour(geometry),
             input.masks,
+            input.maximum_displacement,
         )?;
         Ok((operation, inspection.laterality))
     }
@@ -615,6 +742,23 @@ mod tests {
             point.x *= 2.0;
             point.y *= 2.0;
         }
+        let logits = (0..256 * 256)
+            .flat_map(|i| {
+                let x = (f64::from(i % 256) + 0.5) * 240.0 / 256.0;
+                let margin = ((x - 66.0).min(174.0 - x)).clamp(-8.0, 8.0) as f32;
+                margin.to_le_bytes()
+            })
+            .collect::<Vec<_>>();
+        let blake3 = blake3::hash(&logits).to_string();
+        let evidence = root.join("vision-v1");
+        std::fs::create_dir_all(&evidence).unwrap();
+        std::fs::write(evidence.join(&blake3), logits).unwrap();
+        subject.mask_logits = EvidenceGrid {
+            blake3,
+            width: 256,
+            height: 256,
+            channels: 1,
+        };
         let subject_id = subject.id;
         let analysis = VisionAnalysis {
             version: 1,
@@ -682,6 +826,31 @@ mod tests {
                 ],
             )
             .unwrap();
+
+        let proposals = project
+            .propose_contour(
+                &photo.short_id,
+                &Selection::Current,
+                ContourProposalRequest {
+                    subject: subject_id,
+                    region: ReshapeRegion::Face,
+                    radius: 14.0,
+                },
+            )
+            .unwrap();
+        assert_eq!(proposals.revision, photo.initial_revision);
+        assert!(!proposals.segments.is_empty());
+        assert!(
+            proposals
+                .segments
+                .iter()
+                .flatten()
+                .all(|edge| edge.inward_direction[0].abs() > 0.99)
+        );
+        assert_eq!(
+            project.photo(&photo.short_id).unwrap().current_revision,
+            photo.initial_revision
+        );
 
         let mask = project
             .resolve_mask(
@@ -899,6 +1068,69 @@ mod tests {
             project.photo(&photo.short_id).unwrap().current_revision,
             revised[0].revision.id
         );
+
+        let accepted = &revised[0].revision;
+        let target = project
+            .resolve_mask(
+                &photo.short_id,
+                ResolveSelection {
+                    revision: Selection::Revision(accepted.id),
+                    stage: Some(2),
+                    definition: SelectionDefinition::Rectangle {
+                        rect: Rect {
+                            x: 173.0,
+                            y: 159.0,
+                            width: 1.0,
+                            height: 3.0,
+                        },
+                    },
+                    amend: None,
+                    expect_revision: None,
+                },
+                None,
+            )
+            .unwrap()
+            .mask
+            .id;
+        let exposure: crate::ExposureRepair = serde_json::from_value(serde_json::json!({
+            "reshape": accepted.graph.operations[1].id,
+            "strokes": [{"id": Uuid::new_v4(), "brush": {"radius": 1.5},
+                         "path": [{"x": 173.5, "y": 160.5}]}],
+            "masks": {"target": target}
+        }))
+        .unwrap();
+        let repaired = project
+            .repair_reshape_exposure(
+                &photo.short_id,
+                exposure.clone(),
+                Some(accepted.id),
+                Some("exposure-repair"),
+            )
+            .unwrap();
+        assert_eq!(repaired.graph.operations[..2], accepted.graph.operations);
+        assert_eq!(repaired.graph.operations.len(), 3);
+        let info = project
+            .retouch_report(
+                &photo.short_id,
+                &Selection::Current,
+                repaired.graph.operations[2].id,
+            )
+            .unwrap();
+        assert_eq!(info.version, 2);
+        assert!(info.changed_pixels > 0);
+        assert!(info.repair_issues.is_empty());
+        assert_eq!(
+            project
+                .repair_reshape_exposure(
+                    &photo.short_id,
+                    exposure,
+                    Some(accepted.id),
+                    Some("exposure-repair"),
+                )
+                .unwrap()
+                .id,
+            repaired.id
+        );
     }
 
     #[test]
@@ -961,6 +1193,7 @@ mod tests {
 
     #[test]
     fn contour_measurement_uses_the_inverse_field_and_pins_landmarks() {
+        use crate::retouch::reshape::forward_point;
         let geometry = ContourGeometry {
             subject: Uuid::new_v4(),
             analysis: Uuid::new_v4(),
@@ -972,18 +1205,29 @@ mod tests {
         };
         let measured = geometry
             .measure(|p| {
-                let dx = if p.y != 55.0 {
-                    0.0
-                } else if p.x < 50.0 {
-                    -3.0
-                } else {
-                    3.0
-                };
-                [dx, 0.0]
+                forward_point(p, &|q| {
+                    let dx = if q.y != 55.0 {
+                        0.0
+                    } else if q.x < 50.0 {
+                        -3.0
+                    } else {
+                        3.0
+                    };
+                    [dx, 0.0]
+                })
             })
             .unwrap();
         assert_eq!(measured.maximum_anchor_motion_pixels, 0.0);
         assert!((measured.mean_inward_pixels - 3.0).abs() < 1e-6);
-        assert!(geometry.measure(|_| [1.0, 0.0]).is_err());
+        let width = measured.width.unwrap();
+        assert_eq!(width.before_pixels, 40.0);
+        assert!((width.after_pixels - 34.0).abs() < 1e-6);
+        assert!((width.achieved_change_percent + 15.0).abs() < 1e-6);
+        assert_eq!(width.requested_change_pixels, -6.0);
+        assert!(
+            geometry
+                .measure(|p| forward_point(p, &|_| [1.0, 0.0]))
+                .is_err()
+        );
     }
 }

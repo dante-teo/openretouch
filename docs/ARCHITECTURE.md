@@ -662,3 +662,48 @@ The median warm-input native crop took 3.3% less wall time than the v0.8.0 relea
 The unchanged R7 replay ran all 36 cases and verified all 34 originals. It reproduced the five existing misses and found no new quality or correctness failures. Eleven vision timing checks exceeded the immutable baseline tolerance. All eleven also exceeded it on the pre-R12 release with the same vision worker and models.
 
 The two-photo R8 style run applied separate saved regional masks with the R11 harmonization slot still active. Halving the shared style halved the measured luminance correction on both photos. With the vision worker offline, reapplication retained both revisions and a photo-local texture override. At zero strength the native renders matched the originals exactly. R9 review reported zero protected or outside-mask violations for the texture slots. The workspace passed all 85 Rust tests and all 17 Python benchmark tests.
+
+## R15 constrained liquify
+
+The existing retouch operation accepts liquify version 2. A saved version 1 operation still uses its original field builder, protection transition, validation bounds and bilinear sampler. New qualified anatomical commands compile into version 2 push strokes with ordinary stable stroke IDs. The graph format, coordinate system and R5 external patch protocol are shared with earlier versions.
+
+A dense local inverse field fits the existing brush model. Each dab uses a compact transition with an even middle slope and eased ends. A conservative chamfer distance transform feathers toward hard, soft and attachment constraints, with a transition width derived from requested motion. This covers mask boundaries between the discrete search rays used in version 1. The solver composes ordered inverse fields and samples the raster once. A bounded cubic sampler uses only eligible taps with matching alpha and falls back to bilinear at a protection edge or transparency change. Zero-displacement pixels retain the original raster values. Distant brush regions are solved independently so backing off one draft field leaves other distant strokes intact.
+
+Bilinear map cells are checked at all four corners. The determinant of a bilinear 2D map inside a cell is affine, so the corner bounds cover the cell. Nonpositive determinants, prohibited footprints and displacement limit violations require a new candidate field before publishing. The solver reports its validated scale per affected region. Principal stretches and the displacement gradient expose mathematically valid fields that need visual review. An explicit push reports its source control, requested destination, position after composition and residual in source pixels. Qualified semantic contours also record before and after extent relative to the anatomical axis. R9 uses these diagnostics for `geometric_deformation` findings.
+
+A global moving least squares or elastic warp would add long-range influence and require extra constraints to enforce the existing hard mask and locality guarantees. The compact support field retains exact locality while accepting overlapping brush transitions and pinning subpixel structures. A source point or line pins the neighboring pixel centers so the interpolation of the inverse field is fixed along the constraint.
+
+The contour proposal command samples the saved subject evidence along qualified anatomical axes. For the face it seeds from the mesh, since an instance mask can include hair over a cheek. Native OKLab edge contrast guides a small search around the seed. Each proposal retains its native ROI and conflict flags, and the caller chooses whether to submit any of the coordinates. Shape constraints stay independent of appearance. Confirmed sides and nearby limbs determine where silhouette qualification is appropriate.
+
+The exposed-background view compares the original saved subject boundary with its inverse-mapped location. The overlay estimates where newly exposed background may warrant repair. The caller defines the repair ROI, strokes and protection at the new native stage. The exposure repair command qualifies the chosen support against the silhouette estimate and publishes a separate R13 inpaint operation if it can reconstruct at least part of the request from visible samples. This keeps the preceding successful warp independently editable. The R13 unresolved view marks skipped inpaint pixels.
+
+### R15 validation
+
+Run the [three-engine liquify comparison](../spikes/benchmark/validate_liquify.py) with the immutable R7 release at `67ef340a640098bd3e95cfae783d406250ae9090`, pre-R15 at `f8eecb3`, and the current version 2 build. Use the same build profile for each. The [R7 corpus](../spikes/benchmark/corpus.json) supplies the checksum-pinned native fixtures. The [profile photograph](https://commons.wikimedia.org/wiki/File:Woman_profile_portrait_(46363005514).jpg) by Pedro Ribeiro Simões is an additional CC BY 2.0 fixture. Save its original as `profile-simoes.jpg` in the fixture directory.
+
+```sh
+python3 spikes/benchmark/validate_liquify.py \
+  --r7 /path/to/r7/openretouch --pre-r15 /path/to/pre-r15/openretouch \
+  --r15 target/release/openretouch --photos /path/to/fixtures \
+  --output target/r15-native-validation
+```
+
+The harness applies matched authored controls to all three engines. It saves unscaled 16-bit crops, 1:1 comparison panels, diagnostic overlays and file hashes. Reported timings are wall time and peak RSS for cold native renders, including source decoding and encoding. Native edge shift registers local RGB gradients on neighboring scan lines. The local high-frequency ratio includes the effect of geometry and resampling. The synthetic translation test separately compares interpolation with known samples from an analytic pattern. The manual comparison runs without a vision worker. Use the unchanged R7 benchmark with the pinned Apple Silicon worker to replay landmark-dependent recipes.
+
+The Linux release-build replay exercised nine licensed photographs and two synthetic grids. Every R15 result had zero invalid samples, folded cells, changed hard-protected pixels, or changed pixels outside the authored support. The native edge registration on the photographs was within 0.125 px of every request. The 24 MP cheek crop rendered byte-identically to pre-R15 when replayed as version 1.
+
+| Authored manual case | Requested → native edge motion in px | Pre-R15 → R15 Jacobian range |
+| --- | --- | --- |
+| 24 MP cheeks with overlapping hair | 5.5 → 5.625 and 5.5 → 5.5 | 0.726–1.296 → 0.707–1.249 |
+| 24 MP waist | 8.0 → 8.0 on both sides | 0.844–1.156 → 0.865–1.135 |
+| Calf with motion blur | 4.5 → 4.375 | 0.843–1.157 → 0.864–1.136 |
+| 24 MP seated upper arm | 8.0 → 8.0 | 0.564–1.186 → 0.542–1.161 |
+| 45 MP hair boundary | 5.0 → 5.0 | 0.870–1.130 → 0.887–1.113 |
+| Side profile next to a jacket | 3.5 → 3.625 | 0.779–1.221 → 0.810–1.190 |
+| Protected-line grid | 7.5 → 0.125 | Rejected → 0.348–1.408 |
+
+The native cheek and calf crops retained stronger local horizontal detail. The seated upper-arm result had more compression at its tightest cell and less peak expansion. The protected-line grid reports a 7.03 px error at the explicit control, and the protected band stays exact. A synthetic test verifies zero movement along an authored line and byte-exact rendering of a disjoint stroke when its neighbor is changed. Another test compares both samplers against a known fractional translation.
+
+Cold 24 MP native crops had median wall times of 1.72 s in R7, 0.93 s before R15 and 0.82 s in R15 across four cases. Median peak RSS was 471, 472 and 472 MiB respectively. The two 45 MP crops had median times of 7.52, 7.29 and 7.48 s and about 880 MiB median peak RSS across the three builds. These single-run measurements include decoding and PNG encoding and reflect the test host.
+
+The unchanged R7 runner passed all 38 fixed checks across the seven selected cases that could run on Linux. Five landmark-dependent reshape cases remain unevaluated because the qualified vision runtime requires Apple Silicon. A synthetic saved-subject project exercises contour proposals, qualification and the R13 exposure repair end to end. A separate geometry test checks measured cross-section width. Photographic qualification of those semantic paths remains open.

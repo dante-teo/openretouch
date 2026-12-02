@@ -398,8 +398,27 @@ impl Adjustment {
                 masks,
                 ..
             } => {
-                if !((2..=3).contains(version) && parameters.is_repair()) {
+                let supported_version = match *version {
+                    2 => parameters.is_repair() || parameters.is_liquify(),
+                    3 => parameters.is_repair(),
+                    _ => false,
+                };
+                if !supported_version {
                     validate_operation_version(*version, "retouch")?;
+                }
+                if *version != 2
+                    && matches!(
+                        parameters,
+                        crate::Retouch::Liquify {
+                            constraints: Some(_),
+                            ..
+                        }
+                    )
+                {
+                    return Err(Error::new(
+                        ErrorCode::InvalidArgument,
+                        "liquify constraints require retouch version 2",
+                    ));
                 }
                 if parameters.donor_masks().is_some() && *version < 2 {
                     return Err(Error::new(

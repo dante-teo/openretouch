@@ -183,6 +183,8 @@ impl Project {
                     region,
                     contour: mapping.contour.clone(),
                     inward_pixels: mapping.inward_pixels,
+                    width_target: None,
+                    maximum_displacement: None,
                     radius: mapping.radius,
                     masks: mapping.masks.clone(),
                 },

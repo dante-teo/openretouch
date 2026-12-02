@@ -24,6 +24,11 @@ pub enum RetouchView {
     Difference,
     Displacement,
     Grid,
+    Protection,
+    Constraints,
+    Silhouette,
+    ExposedBackground,
+    UnresolvedRepair,
     Donors,
     RepairBoundary,
     RepairSeams,
@@ -86,8 +91,10 @@ impl Project {
         if matches!(view, RetouchView::HairResidual | RetouchView::HairDirection) && *version != 3 {
             return Err(super::invalid("hair evidence requires a version 3 repair"));
         }
-        if matches!(view, RetouchView::RepairBoundary | RetouchView::RepairSeams)
-            && !parameters.is_repair()
+        if matches!(
+            view,
+            RetouchView::RepairBoundary | RetouchView::RepairSeams | RetouchView::UnresolvedRepair
+        ) && !parameters.is_repair()
         {
             return Err(super::invalid(
                 "repair boundary views require a clone, heal or inpaint operation",
@@ -130,14 +137,51 @@ impl Project {
             }
             _ => None,
         };
-        if matches!(view, RetouchView::Grid | RetouchView::Displacement)
-            && !matches!(parameters, Retouch::Liquify { .. })
+        if matches!(
+            view,
+            RetouchView::Grid
+                | RetouchView::Displacement
+                | RetouchView::Constraints
+                | RetouchView::Silhouette
+                | RetouchView::ExposedBackground
+        ) && !parameters.is_liquify()
         {
             return Err(Error::new(
                 ErrorCode::InvalidArgument,
                 "deformation views require liquify",
             ));
         }
+        let (anchors, lines, subject_record) = match parameters {
+            Retouch::Liquify {
+                anatomy,
+                constraints,
+                ..
+            } => {
+                let anchors = anatomy
+                    .iter()
+                    .flat_map(super::AnatomyGeometry::anchors)
+                    .chain(constraints.iter().flat_map(|c| c.anchors.iter().copied()))
+                    .collect::<Vec<_>>();
+                let lines = constraints.as_ref().map_or(&[][..], |c| c.lines.as_slice());
+                let subject = if matches!(
+                    view,
+                    RetouchView::Silhouette | RetouchView::ExposedBackground
+                ) {
+                    let (subject, _) = anatomy.as_ref().ok_or_else(|| super::invalid("silhouette evidence needs an anatomical reshape with saved subject evidence"))?.identity();
+                    Some(crate::vision::subject_in(&self.db, photo.id, subject)?)
+                } else {
+                    None
+                };
+                (anchors, lines, subject)
+            }
+            _ => (vec![], &[][..], None),
+        };
+        let silhouette = subject_record
+            .as_ref()
+            .map(|(analysis, index)| {
+                crate::vision::subject_silhouette(self, &analysis.subjects[*index], size)
+            })
+            .transpose()?;
         let patch = if bands.is_none() && adaptive.is_none() {
             let (patch, candidates, warp) = make_patch(
                 self,
@@ -267,6 +311,11 @@ impl Project {
                 + patch.as_ref().map_or(0, |p| 28 * p.area.len() as u64)
                 + memory * area.len() as u64,
         )?;
+        let coverage = if view == RetouchView::Protection {
+            Some(weights(self, masks.as_ref(), area, size)?)
+        } else {
+            None
+        };
         let bands = bands
             .map(|radius| -> Result<_> {
                 let expanded = area.grow(radius, size);
@@ -394,6 +443,85 @@ impl Project {
                             1.0,
                         ]
                     }
+                    RetouchView::Protection => {
+                        let value = coverage.as_ref().unwrap().at(x, y);
+                        grayscale(value)
+                    }
+                    RetouchView::Constraints => {
+                        let point = area.point(i);
+                        if anchors
+                            .iter()
+                            .any(|&p| super::brush::distance(p, point) <= 3.0)
+                        {
+                            super::mix(after, [0.04, 0.55, 1.0, 1.0], 0.9)
+                        } else if lines
+                            .iter()
+                            .any(|&line| super::contour::segment_distance(point, line) <= 1.0)
+                        {
+                            super::mix(after, [1.0, 0.66, 0.02, 1.0], 0.85)
+                        } else {
+                            after
+                        }
+                    }
+                    RetouchView::Silhouette | RetouchView::ExposedBackground => {
+                        let mask = silhouette.as_ref().expect("anatomical silhouette evidence");
+                        let point = area.point(i);
+                        let warped = |p: crate::Point| {
+                            let [dx, dy] = patch
+                                .as_ref()
+                                .and_then(|p| p.field.as_ref().map(|f| (p.area, f)))
+                                .map_or([0.0; 2], |(area, f)| {
+                                    super::warp::field_sample(f, area, p)
+                                });
+                            mask(crate::Point {
+                                x: p.x + f64::from(dx),
+                                y: p.y + f64::from(dy),
+                            }) > 0.0
+                        };
+                        let original = mask(point) > 0.0;
+                        let modified = warped(point);
+                        if view == RetouchView::ExposedBackground {
+                            if original && !modified {
+                                super::mix(after, [0.98, 0.48, 0.0, 1.0], 0.8)
+                            } else {
+                                after
+                            }
+                        } else {
+                            let neighbors = [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)].map(
+                                |(dx, dy)| crate::Point {
+                                    x: point.x + dx,
+                                    y: point.y + dy,
+                                },
+                            );
+                            let old = neighbors.iter().any(|&p| (mask(p) > 0.0) != original);
+                            let new = neighbors.iter().any(|&p| warped(p) != modified);
+                            let tint = match (old, new) {
+                                (true, true) => [0.95, 0.9, 0.04, 1.0],
+                                (true, false) => [1.0, 0.08, 0.02, 1.0],
+                                (false, true) => [0.02, 1.0, 0.22, 1.0],
+                                (false, false) => after,
+                            };
+                            super::mix(after, tint, 0.8)
+                        }
+                    }
+                    RetouchView::UnresolvedRepair => {
+                        let failed = entry.is_some_and(|(patch, j)| {
+                            patch.unresolved_repair.as_ref().map_or_else(
+                                || {
+                                    patch
+                                        .repair_issues
+                                        .iter()
+                                        .any(|issue| Area::from(issue.bounds).index(x, y).is_some())
+                                },
+                                |pixels| pixels[j],
+                            )
+                        });
+                        if failed {
+                            super::mix(after, [0.95, 0.11, 0.02, 1.0], 0.75)
+                        } else {
+                            after
+                        }
+                    }
                     RetouchView::Grid => {
                         let edge = |xy: f32| {
                             let t = xy.rem_euclid(16.0);
@@ -417,6 +545,8 @@ impl Project {
                             super::mix(after, [0.02, 1.0, 0.25, 1.0], 0.9)
                         } else if cross(before) {
                             super::mix(after, [1.0, 0.1, 0.05, 1.0], 0.85)
+                        } else if cross(&anchors) {
+                            super::mix(after, [0.04, 0.55, 1.0, 1.0], 0.9)
                         } else {
                             after
                         }

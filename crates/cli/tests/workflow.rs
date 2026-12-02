@@ -5582,3 +5582,94 @@ fn flyaway_paths_are_reviewed_and_repaired_independently_on_the_native_grid() {
         &["project", "validate-package", as_path(&package)],
     );
 }
+
+#[test]
+fn refined_liquify_reports_control_loss_to_batch_review_and_pins_the_line() {
+    use serde_json::json;
+
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path();
+    let project = root.join("liquify.orp");
+    let source = root.join("input.png");
+    ImageBuffer::from_fn(96, 72, |x, y| {
+        let texture = if x % 7 < 2 || y % 9 < 2 { 23 } else { 0 };
+        Rgba([80 + x as u8 + texture, 95 + y as u8, 100, 255])
+    })
+    .save(&source)
+    .unwrap();
+    ok(&project, &["project", "create"]);
+    let imported = ok(&project, &["import", as_path(&source)]);
+    let photo = as_str(&imported[0]["short_id"]);
+    let file = root.join("warp.json");
+    json_file(
+        &file,
+        json!({
+            "type":"retouch", "version":2,
+            "parameters":{
+                "tool":"liquify", "max_displacement":6,
+                "constraints":{"lines":[[{"x":48.5,"y":10.5},{"x":48.5,"y":61.5}]]},
+                "strokes":[{"mode":"push", "vector":[5,0],
+                    "stroke":{"id":"00000000-0000-4000-8000-000000000001",
+                              "brush":{"radius":28},"path":[{"x":48.5,"y":36.5}]}}]
+            }
+        }),
+    );
+    let edited = ok(
+        &project,
+        &["op", "add", photo, "--parameters", as_path(&file)],
+    );
+    let operation = as_str(&edited["graph"]["operations"][0]["id"]);
+    let revision = as_str(&edited["id"]);
+    let report = ok(
+        &project,
+        &[
+            "retouch",
+            "report",
+            photo,
+            operation,
+            "--revision",
+            revision,
+        ],
+    );
+    assert_eq!(report["warp"]["invalid_samples"], 0);
+    assert_eq!(report["warp"]["invalid_cells"], 0);
+    assert_eq!(
+        report["warp"]["refinement"]["line_displacement_pixels"],
+        json!([0.0])
+    );
+    let control = &report["warp"]["refinement"]["strokes"][0]["control"];
+    assert_eq!(control["requested_destination"]["x"], 48.5);
+    assert!(control["destination_error_pixels"].as_f64().unwrap() > 2.0);
+
+    let lines = root.join("constraints.png");
+    ok(
+        &project,
+        &[
+            "retouch",
+            "inspect",
+            photo,
+            operation,
+            "--view",
+            "constraints",
+            "--roi",
+            "15,8,67,58",
+            "-o",
+            as_path(&lines),
+        ],
+    );
+    assert!(lines.is_file());
+    let review = ok(&project, &["review", "batch", "--min-priority", "low"]);
+    let finding = review["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["evidence"]["magnitude_unit"] == "constrained_field_diagnostics")
+        .unwrap();
+    assert_eq!(finding["operation_id"], operation);
+    assert!(
+        finding["evidence"]["details"]["maximum_explicit_control_error_fraction"]
+            .as_f64()
+            .unwrap()
+            > 0.4
+    );
+}

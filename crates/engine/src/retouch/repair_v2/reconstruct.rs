@@ -129,6 +129,9 @@ pub(in crate::retouch) fn reconstruct(
                 patch.pixels[j] = mix(patch.pixels[j], with_rgb(color, p[3]), amount);
                 patch.mark(j, amount);
             } else {
+                patch
+                    .unresolved_repair
+                    .get_or_insert_with(|| vec![false; area.len()])[j] = true;
                 skipped += 1;
                 let pixel_area = Area {
                     x,
