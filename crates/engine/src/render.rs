@@ -443,15 +443,12 @@ impl Project {
                 ..
             } => {
                 let revision = revision_in(&self.db, target.photo_id, target.revision_id)?;
-                let version = revision
+                revision
                     .graph
                     .operations
                     .iter()
-                    .find_map(|op| {
-                        let Adjustment::Retouch { version, .. } = op.adjustment else {
-                            return None;
-                        };
-                        (op.id == *operation).then_some(version)
+                    .find(|op| {
+                        op.id == *operation && matches!(op.adjustment, Adjustment::Retouch { .. })
                     })
                     .ok_or_else(|| {
                         error(
@@ -463,7 +460,6 @@ impl Project {
                     photo_id: target.photo_id,
                     revision_id: target.revision_id,
                     operation_id: *operation,
-                    version,
                     view: *view,
                 })
             }
@@ -815,19 +811,15 @@ impl Project {
             raster = crate::delivery::resize(raster, settings, &mut mappings[0])?;
         }
         if options.sharpening != 0.0 {
-            if options.edge_aware_sharpening {
-                resource::check_pixels(raster.width, raster.height, 32)?;
-                crate::adjustment::detail_v2::apply(
-                    &mut raster,
-                    crate::DetailKind::Sharpening,
-                    options.sharpening,
-                    0.65,
-                    0.008,
-                    None,
-                );
-            } else {
-                crate::delivery::sharpen(&mut raster, options.sharpening)?;
-            }
+            resource::check_pixels(raster.width, raster.height, 32)?;
+            crate::adjustment::detail::apply(
+                &mut raster,
+                crate::DetailKind::Sharpening,
+                options.sharpening,
+                0.65,
+                0.008,
+                None,
+            );
         }
         for watermark in &options.watermarks {
             crate::watermark::apply(self, &mut raster, watermark)?;
@@ -1205,7 +1197,6 @@ mod tests {
     fn rotate(rotate_degrees: f64) -> Edit {
         Edit::Add {
             adjustment: Adjustment::Geometry {
-                version: 1,
                 parameters: Composition {
                     canvas: Canvas::Expand,
                     rotate_degrees,

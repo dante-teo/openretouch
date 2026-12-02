@@ -321,30 +321,17 @@ pub enum Adjustment {
         rect: Rect,
     },
     LensProfile {
-        #[serde(default = "operation_version")]
-        #[schemars(range(min = 1, max = 1))]
-        version: u32,
         profile: LensProfile,
     },
     Geometry {
-        #[serde(default = "operation_version")]
-        #[schemars(range(min = 1, max = 1))]
-        version: u32,
         parameters: Composition,
     },
     Photographic {
-        #[serde(default = "operation_version")]
-        #[schemars(range(min = 1, max = 2))]
-        version: u32,
         parameters: Photographic,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mask: Option<crate::Mask>,
     },
     Retouch {
-        #[serde(default = "operation_version")]
-        #[schemars(range(min = 1, max = 2))]
-        /// Version 2 is available for clone, heal and inpaint.
-        version: u32,
         parameters: crate::Retouch,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         masks: Option<crate::LocalMask>,
@@ -352,15 +339,9 @@ pub enum Adjustment {
         group: Option<Uuid>,
     },
     ExternalPatch {
-        #[serde(default = "operation_version")]
-        #[schemars(range(min = 1, max = 1))]
-        version: u32,
         parameters: crate::ExternalPatch,
     },
     Localized {
-        #[serde(default = "operation_version")]
-        #[schemars(range(min = 1, max = 2))]
-        version: u32,
         parameters: Photographic,
         masks: crate::LocalMask,
     },
@@ -381,95 +362,23 @@ impl Adjustment {
                 "exposure must be between -10 and 10 EV",
             )),
             Self::Exposure { .. } | Self::Crop { .. } => Ok(()),
-            Self::LensProfile { version, profile } => {
-                validate_operation_version(*version, "lens profile")?;
-                profile.validate()
-            }
-            Self::Geometry {
-                version,
-                parameters,
-            } => {
-                validate_operation_version(*version, "geometry")?;
-                parameters.validate()
-            }
+            Self::LensProfile { profile } => profile.validate(),
+            Self::Geometry { parameters } => parameters.validate(),
             Self::Retouch {
-                version,
-                parameters,
-                masks,
-                ..
+                parameters, masks, ..
             } => {
-                let supported_version = match *version {
-                    2 => parameters.is_repair() || parameters.is_liquify(),
-                    3 => parameters.is_repair(),
-                    _ => false,
-                };
-                if !supported_version {
-                    validate_operation_version(*version, "retouch")?;
-                }
-                if *version != 2
-                    && matches!(
-                        parameters,
-                        crate::Retouch::Liquify {
-                            constraints: Some(_),
-                            ..
-                        }
-                    )
-                {
-                    return Err(Error::new(
-                        ErrorCode::InvalidArgument,
-                        "liquify constraints require retouch version 2",
-                    ));
-                }
-                if parameters.donor_masks().is_some() && *version < 2 {
-                    return Err(Error::new(
-                        ErrorCode::InvalidArgument,
-                        "donor masks require retouch version 2 or 3",
-                    ));
-                }
-                if *version != 3
-                    && parameters
-                        .strokes()
-                        .any(|s| s.path.iter().any(|p| p.radius.is_some()))
-                {
-                    return Err(Error::new(
-                        ErrorCode::InvalidArgument,
-                        "local path radii require retouch version 3",
-                    ));
-                }
-                if *version == 3 && parameters.strokes().any(|s| s.brush.radius > 8.0) {
-                    return Err(Error::new(
-                        ErrorCode::InvalidArgument,
-                        "strand repair supports brush radii up to 8 source pixels",
-                    ));
-                }
                 if let Some(masks) = masks {
                     masks.validate()?;
                 }
                 parameters.validate(masks.as_ref())
             }
-            Self::ExternalPatch {
-                version,
-                parameters,
-            } => {
-                validate_photographic_version(*version, "external patch")?;
-                parameters.validate(*version)
-            }
-            Self::Localized {
-                version,
-                parameters,
-                masks,
-            } => {
-                validate_photographic_version(*version, "localized")?;
-                parameters.validate_version(*version)?;
+            Self::ExternalPatch { parameters } => parameters.validate(),
+            Self::Localized { parameters, masks } => {
+                parameters.validate()?;
                 masks.validate()
             }
-            Self::Photographic {
-                version,
-                parameters,
-                mask,
-            } => {
-                validate_photographic_version(*version, "photographic")?;
-                parameters.validate_version(*version)?;
+            Self::Photographic { parameters, mask } => {
+                parameters.validate()?;
                 if let Some(mask) = mask {
                     mask.validate()?;
                 }
@@ -479,24 +388,7 @@ impl Adjustment {
     }
 }
 
-fn validate_photographic_version(version: u32, operation: &str) -> Result<()> {
-    if version == 2 {
-        return Ok(());
-    }
-    validate_operation_version(version, operation)
-}
-
-fn validate_operation_version(version: u32, operation: &str) -> Result<()> {
-    if version != operation_version() {
-        return Err(Error::new(
-            ErrorCode::Unsupported,
-            format!("{operation} operation version {version} is unsupported"),
-        ));
-    }
-    Ok(())
-}
-
-const fn operation_version() -> u32 {
+const fn initial_evidence_version() -> u32 {
     1
 }
 
@@ -721,7 +613,7 @@ pub enum RenderKind {
     },
     BlemishEvidence {
         set: Uuid,
-        #[serde(default = "operation_version")]
+        #[serde(default = "initial_evidence_version")]
         version: u32,
         target: RenderTarget,
         spots: Vec<crate::BlemishCandidate>,
@@ -805,7 +697,6 @@ pub enum RetouchEvidence {
         photo_id: Uuid,
         revision_id: Uuid,
         operation_id: Uuid,
-        version: u32,
         view: crate::RetouchView,
     },
     Flyaways {
@@ -977,6 +868,16 @@ fn geometry_key(window: Rect, width: u32, height: u32) -> String {
 }
 
 fn operation_stage(previous: &Stage, op: &Operation, strength: f64) -> Result<Stage> {
+    operation_stage_with_identity(previous, op, strength, &op.adjustment)
+}
+
+// A migration supplies the exact saved adjustment bytes to resolve existing anchors.
+pub(crate) fn operation_stage_with_identity(
+    previous: &Stage,
+    op: &Operation,
+    strength: f64,
+    identity: &(impl Serialize + ?Sized),
+) -> Result<Stage> {
     op.adjustment.validate_parameters(op.strength)?;
     let mut active = op.enabled && strength > 0.0;
     let mut stage = previous.clone();
@@ -1124,8 +1025,7 @@ fn operation_stage(previous: &Stage, op: &Operation, strength: f64) -> Result<St
                 .iter()
                 .any(|s| s.stroke.enabled && s.stroke.strength > 0.0)
             {
-                let key =
-                    serde_json::to_vec(&(&previous.transform_id, &op.adjustment, op.strength))?;
+                let key = serde_json::to_vec(&(&previous.transform_id, identity, op.strength))?;
                 stage.transform_id = blake3::hash(&key).to_hex().to_string();
                 stage.deformation_key = Some(stage.transform_id.clone());
             }
@@ -1138,7 +1038,7 @@ fn operation_stage(previous: &Stage, op: &Operation, strength: f64) -> Result<St
     if active {
         let mut hash = blake3::Hasher::new();
         hash.update(previous.key.as_bytes());
-        hash.update(&serde_json::to_vec(&(&op.adjustment, strength))?);
+        hash.update(&serde_json::to_vec(&(identity, strength))?);
         if matches!(&op.adjustment, Adjustment::Retouch { parameters, .. }
             if parameters.harmonization().is_some())
         {

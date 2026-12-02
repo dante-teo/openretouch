@@ -12,7 +12,7 @@ OpenRetouch's own code is MIT licensed. The dependency versions used by the Rust
 | roxmltree | [MIT or Apache-2.0](https://github.com/RazrFalcon/roxmltree) |
 | font8x8 | [MIT-licensed crate with public domain bitmap glyphs](https://github.com/dhepper/font8x8) |
 | BLAKE3 | [CC0-1.0, Apache-2.0 or Apache-2.0 with LLVM exception](https://github.com/BLAKE3-team/BLAKE3) |
-| clap, serde, schemars, rayon, rusqlite and tempfile | MIT or Apache-2.0. The distribution crate sources include the license and copyright text. |
+| clap, serde, schemars, rayon, rusqlite, tempfile, bytemuck, flate2, sha2 and libloading | MIT or Apache-2.0. The distribution crate sources include the license and copyright text. |
 
 This software is based in part on the work of the Independent JPEG Group.
 

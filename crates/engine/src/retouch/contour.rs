@@ -1116,7 +1116,7 @@ mod tests {
                 repaired.graph.operations[2].id,
             )
             .unwrap();
-        assert_eq!(info.version, 2);
+        assert!(info.repair_quality.is_some());
         assert!(info.changed_pixels > 0);
         assert!(info.repair_issues.is_empty());
         assert_eq!(
@@ -1193,7 +1193,7 @@ mod tests {
 
     #[test]
     fn contour_measurement_uses_the_inverse_field_and_pins_landmarks() {
-        use crate::retouch::reshape::forward_point;
+        use crate::retouch::warp_refine::forward;
         let geometry = ContourGeometry {
             subject: Uuid::new_v4(),
             analysis: Uuid::new_v4(),
@@ -1205,7 +1205,7 @@ mod tests {
         };
         let measured = geometry
             .measure(|p| {
-                forward_point(p, &|q| {
+                Ok(forward(p, &|q| {
                     let dx = if q.y != 55.0 {
                         0.0
                     } else if q.x < 50.0 {
@@ -1215,6 +1215,7 @@ mod tests {
                     };
                     [dx, 0.0]
                 })
+                .unwrap())
             })
             .unwrap();
         assert_eq!(measured.maximum_anchor_motion_pixels, 0.0);
@@ -1226,7 +1227,7 @@ mod tests {
         assert_eq!(width.requested_change_pixels, -6.0);
         assert!(
             geometry
-                .measure(|p| forward_point(p, &|_| [1.0, 0.0]))
+                .measure(|p| Ok(forward(p, &|_| [1.0, 0.0]).unwrap()))
                 .is_err()
         );
     }

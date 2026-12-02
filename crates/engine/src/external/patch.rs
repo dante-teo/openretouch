@@ -82,8 +82,6 @@ pub struct PatchApplication {
     pub candidate: Uuid,
     pub placement: Option<PixelRegion>,
     pub expected_revision: Uuid,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub version: Option<u32>,
     pub index: Option<usize>,
     pub replace: Option<Uuid>,
     #[serde(default)]
@@ -121,17 +119,12 @@ pub enum ExternalView {
 }
 
 impl ExternalPatch {
-    pub(crate) fn validate(&self, version: u32) -> Result<()> {
+    pub(crate) fn validate(&self) -> Result<()> {
         if let Some(masks) = &self.masks {
             masks.validate()?;
         }
         let blend = &self.blend;
-        if version == 1 && (blend.alignment.is_some() || blend.compositing.is_some()) {
-            return Err(invalid(
-                "alignment and compositing require external patch version 2",
-            ));
-        }
-        if version == 2 && !(0.0..=1.0).contains(&blend.opacity) {
+        if !(0.0..=1.0).contains(&blend.opacity) {
             return Err(invalid("patch opacity must be between zero and one"));
         }
         if let Some(alignment) = blend.alignment {
@@ -174,6 +167,34 @@ impl ExternalPatch {
         )
     }
 
+    pub(crate) fn migration_changes_resampling(&self, db: &Connection) -> Result<bool> {
+        let prepared = store::preparation_in(db, self.preparation)?;
+        let candidate = store::candidate(&prepared, self.candidate)?;
+        let placement = self.placement.unwrap_or(candidate.placement);
+        self.check_resampling(candidate.content, placement)?;
+        // The original resize can differ on scaled returns. Registration also now
+        // leaves unsupported samples transparent instead of writing a gray fill.
+        Ok((candidate.content.width, candidate.content.height)
+            != (placement.width, placement.height)
+            || self
+                .blend
+                .alignment
+                .is_some_and(|matrix| matrix != transform::PatchTransform::IDENTITY))
+    }
+
+    pub(super) fn check_resampling(
+        &self,
+        content: PixelRegion,
+        placement: PixelRegion,
+    ) -> Result<()> {
+        transform::check_resampling(
+            (content.width, content.height),
+            self.blend.alignment,
+            placement.width,
+            placement.height,
+        )
+    }
+
     pub(crate) fn validate_refs(&self, db: &Connection, photo: &Photo) -> Result<()> {
         let job = store::preparation_in(db, self.preparation)?;
         if job.manifest.photo_id != photo.id {
@@ -208,7 +229,7 @@ pub(super) fn integer_grid_origin(stage: &Stage) -> Option<(i64, i64)> {
 }
 
 fn crop_shift(job: &ExternalPreparation, stage: &Stage) -> Option<(i64, i64)> {
-    if job.manifest.deformation_key != stage.deformation_key {
+    if job.deformation_key() != stage.deformation_key.as_deref() {
         return None;
     }
     let (from_x, from_y) = job.manifest.integer_grid_origin?;
@@ -242,8 +263,8 @@ fn dependency(
     stage: &Stage,
 ) -> PatchDependency {
     let placement = patch.placement.unwrap_or(placement);
-    if job.manifest.mapping.transform_id != stage.transform_id
-        || job.manifest.deformation_key != stage.deformation_key
+    if job.transform_id() != stage.transform_id
+        || job.deformation_key() != stage.deformation_key.as_deref()
     {
         if crop_shift(job, stage)
             .and_then(|shift| positioned(placement, patch, stage, shift))
@@ -255,7 +276,7 @@ fn dependency(
         } else {
             PatchDependency::NeedsReview
         }
-    } else if job.manifest.stage_key != stage.key {
+    } else if job.stage_key() != stage.key {
         PatchDependency::Stale
     } else {
         PatchDependency::Valid
@@ -458,55 +479,6 @@ pub(super) fn candidate_content(
             ));
         }
         pipeline::region(&raster, candidate.content)
-    })
-}
-
-fn candidate_pixels(input: Raster, size: PixelRegion) -> Result<Raster> {
-    if (input.width, input.height) == (size.width, size.height) {
-        return Ok(input);
-    }
-    // Normalize each RGB channel before the library filter, which bounds float samples to 0–1.
-    let mut ranges = [(0.0_f32, 1.0_f32); 3];
-    for pixel in &input.pixels {
-        for (c, (minimum, maximum)) in ranges.iter_mut().enumerate() {
-            *minimum = minimum.min(pixel[c]);
-            *maximum = maximum.max(pixel[c]);
-        }
-    }
-    let mut pixels = input.pixels;
-    pixels.par_iter_mut().for_each(|pixel| {
-        for (c, &(minimum, maximum)) in ranges.iter().enumerate() {
-            pixel[c] = ((f64::from(pixel[c]) - f64::from(minimum))
-                / (f64::from(maximum) - f64::from(minimum))) as f32;
-        }
-    });
-    let buffer = image::Rgba32FImage::from_raw(
-        input.width,
-        input.height,
-        bytemuck::allocation::cast_vec(pixels),
-    )
-    .ok_or_else(|| invalid("invalid external image grid"))?;
-    let resized = image::imageops::resize(
-        &buffer,
-        size.width,
-        size.height,
-        image::imageops::FilterType::Lanczos3,
-    );
-    let mut pixels: Vec<Pixel> = bytemuck::allocation::cast_vec(resized.into_raw());
-    pixels.par_iter_mut().for_each(|pixel| {
-        for (c, &(minimum, maximum)) in ranges.iter().enumerate() {
-            pixel[c] = (f64::from(minimum)
-                + f64::from(pixel[c]) * (f64::from(maximum) - f64::from(minimum)))
-                as f32;
-        }
-        if pixel[3] == 0.0 {
-            *pixel = [0.0; 4];
-        }
-    });
-    Ok(Raster {
-        width: size.width,
-        height: size.height,
-        pixels,
     })
 }
 
@@ -793,7 +765,7 @@ fn render_patch(
     prepared: &ExternalPreparation,
     patch: &ExternalPatch,
     strength: f32,
-    (version, mode): (u32, RenderPatchMode),
+    mode: RenderPatchMode,
 ) -> Result<PatchRender> {
     let candidate = store::candidate(prepared, patch.candidate)?;
     let area = check_placement(prepared, candidate.placement, patch, stage)?;
@@ -820,9 +792,8 @@ fn render_patch(
         raster.width,
         area,
     );
-    let review_alignment = version == 2
-        && matches!(mode, RenderPatchMode::Review)
-        && strength * patch.blend.opacity > 0.0;
+    let review_alignment =
+        matches!(mode, RenderPatchMode::Review) && strength * patch.blend.opacity > 0.0;
     let mut stable = (settings.is_some() || review_alignment).then(|| {
         weights
             .iter()
@@ -875,15 +846,10 @@ fn render_patch(
         .transpose()?;
     let source = pipeline::region(raster, area);
     let input = candidate_content(project, prepared, candidate)?;
-    let mut external = if version == 1 {
-        candidate_pixels(input, area)?
-    } else {
-        let matrix = patch
-            .blend
-            .alignment
-            .unwrap_or_else(|| transform::nominal(&input, area.width, area.height));
-        transform::resample(input, matrix, area.width, area.height)?
-    };
+    let matrix = patch.blend.alignment.unwrap_or_else(|| {
+        transform::nominal((input.width, input.height), area.width, area.height)
+    });
+    let mut external = transform::resample(input, matrix, area.width, area.height)?;
     let alignment = if review_alignment {
         let coverage: Vec<_> = weights
             .iter()
@@ -997,9 +963,6 @@ pub(crate) fn review_patch(
     op: &Operation,
     parameters: &ExternalPatch,
 ) -> Result<crate::review::ReviewPatch> {
-    let Adjustment::ExternalPatch { version, .. } = &op.adjustment else {
-        unreachable!()
-    };
     let job = store::preparation_in(&project.db, parameters.preparation)?;
     let rendered = render_patch(
         project,
@@ -1008,7 +971,7 @@ pub(crate) fn review_patch(
         &job,
         parameters,
         op.strength as f32,
-        (*version, RenderPatchMode::Review),
+        RenderPatchMode::Review,
     )?;
     Ok(crate::review::ReviewPatch {
         repair_issues: vec![],
@@ -1025,11 +988,7 @@ pub(crate) fn apply(
     stage: &Stage,
     op: &Operation,
 ) -> Result<()> {
-    let Adjustment::ExternalPatch {
-        version,
-        parameters,
-    } = &op.adjustment
-    else {
+    let Adjustment::ExternalPatch { parameters } = &op.adjustment else {
         unreachable!()
     };
     let job = store::preparation_in(&project.db, parameters.preparation)?;
@@ -1040,7 +999,7 @@ pub(crate) fn apply(
         &job,
         parameters,
         op.strength as f32,
-        (*version, RenderPatchMode::Apply),
+        RenderPatchMode::Apply,
     )?;
     pipeline::blit(raster, &rendered.image, rendered.area.x, rendered.area.y);
     Ok(())
@@ -1184,7 +1143,7 @@ impl Project {
             &prepared,
             &photo,
             revision,
-            (&patch, &ids, 1.0, prepared.manifest.stage, 1, None),
+            (&patch, &ids, 1.0, prepared.manifest.stage, None),
             view,
             prepared.manifest.crop,
         )
@@ -1205,10 +1164,6 @@ impl Project {
         } else {
             0.0
         };
-        let Adjustment::ExternalPatch { version, .. } = &operation.adjustment else {
-            unreachable!()
-        };
-        let version = *version;
         let patch = patch.clone();
         let prepared = store::preparation_in(&self.db, patch.preparation)?;
         let candidate = store::candidate(&prepared, patch.candidate)?;
@@ -1221,7 +1176,7 @@ impl Project {
             &prepared,
             &photo_info,
             revision,
-            (&patch, &ids, strength, index, version, Some(operation_id)),
+            (&patch, &ids, strength, index, Some(operation_id)),
             view,
             area,
         )
@@ -1232,12 +1187,11 @@ impl Project {
         prepared: &ExternalPreparation,
         photo: &Photo,
         revision: crate::Revision,
-        (patch, ids, strength, stage_index, version, operation): (
+        (patch, ids, strength, stage_index, operation): (
             &ExternalPatch,
             &[Uuid],
             f32,
             usize,
-            u32,
             Option<Uuid>,
         ),
         view: ExternalView,
@@ -1271,7 +1225,7 @@ impl Project {
                     prepared,
                     patch,
                     strength,
-                    (version, RenderPatchMode::Evidence),
+                    RenderPatchMode::Evidence,
                 )?
                 .weights
             } else {
@@ -1334,7 +1288,7 @@ impl Project {
                     prepared,
                     &patch,
                     strength,
-                    (version, RenderPatchMode::Evidence),
+                    RenderPatchMode::Evidence,
                 )?;
                 let hard = hard_weights(self, &full, stage, patch.masks.as_ref(), area)?;
                 let before = pipeline::region(&full, area);

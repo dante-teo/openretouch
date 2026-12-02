@@ -645,17 +645,12 @@ impl Project {
                 "tone and chroma matching strengths must be between 0 and 1",
             ));
         }
-        if !(1..=2).contains(&settings.version)
-            || !(0.0..=1.0).contains(&settings.contrast)
+        if !(0.0..=1.0).contains(&settings.contrast)
             || settings.range.is_some_and(|range| !range.valid())
-            || (settings.version == 1
-                && (settings.contrast != 0.0
-                    || settings.range.is_some()
-                    || settings.zone.is_some()))
         {
             return Err(Error::new(
                 ErrorCode::InvalidArgument,
-                "invalid match version or version 2 controls",
+                "invalid contrast or hue range for reference matching",
             ));
         }
         let key = signature("samples match", &(photo, &settings, expected))?;
@@ -688,56 +683,44 @@ impl Project {
                 .clamp(-4.0, 4.0)
                 * settings.tone
         };
-        let refinement = (settings.version == 2).then(|| {
-            // The p05/p95 span is measured in stops around the sampled median.
-            // Suppress contrast estimates from nearly flat or degenerate swatches.
-            let span = |d: &Distribution| (d.p95.max(0.002) / d.p05.max(0.002)).log2().max(0.0);
-            let before = span(&subject.luminance);
-            let after = span(&reference.luminance);
-            let contrast = if before.min(after) >= 0.35 {
-                (after / before - 1.0).clamp(-0.65, 0.65) * settings.contrast
-            } else {
-                0.0
-            };
-            MatchRefinement {
-                pivot: subject.luminance.median.clamp(0.000001, 64.0),
-                contrast,
-                range: settings.range,
-                zone: settings.zone,
-            }
-        });
-        let chroma_delta = if refinement.is_some() {
-            // Normalized chromaticity keeps chromatic matching independent
-            // from the requested tone and contrast strengths.
-            let chromaticity = |sample: &ColorStatistics| {
-                let [l, a, b] = if matches!(sample.space, SampleSpace::Oklab) {
-                    sample
-                        .channels
-                        .each_ref()
-                        .map(|channel| f64::from(channel.median))
-                } else {
-                    sample.average_oklab
-                };
-                [a / l.max(0.08), b / l.max(0.08)]
-            };
-            let first = chromaticity(&subject);
-            let second = chromaticity(&reference);
-            std::array::from_fn(|i| {
-                ((second[i] - first[i]) as f32).clamp(-0.25, 0.25) * settings.chroma
-            })
+        // The p05/p95 span is measured in stops around the sampled median.
+        // Suppress contrast estimates from nearly flat or degenerate swatches.
+        let span = |d: &Distribution| (d.p95.max(0.002) / d.p05.max(0.002)).log2().max(0.0);
+        let before = span(&subject.luminance);
+        let after = span(&reference.luminance);
+        let contrast = if before.min(after) >= 0.35 {
+            (after / before - 1.0).clamp(-0.65, 0.65) * settings.contrast
         } else {
-            let lab_scale = f64::from(exposure.exp2().cbrt());
-            std::array::from_fn(|i| {
-                ((reference.average_oklab[i + 1] - subject.average_oklab[i + 1] * lab_scale) as f32)
-                    .clamp(-0.25, 0.25)
-                    * settings.chroma
-            })
+            0.0
         };
+        let refinement = MatchRefinement {
+            pivot: subject.luminance.median.clamp(0.000001, 64.0),
+            contrast,
+            range: settings.range,
+            zone: settings.zone,
+        };
+        // Normalized chromaticity keeps chromatic matching independent
+        // from the requested tone and contrast strengths.
+        let chromaticity = |sample: &ColorStatistics| {
+            let [l, a, b] = if matches!(sample.space, SampleSpace::Oklab) {
+                sample
+                    .channels
+                    .each_ref()
+                    .map(|channel| f64::from(channel.median))
+            } else {
+                sample.average_oklab
+            };
+            [a / l.max(0.08), b / l.max(0.08)]
+        };
+        let first = chromaticity(&subject);
+        let second = chromaticity(&reference);
+        let chroma_delta = std::array::from_fn(|i| {
+            ((second[i] - first[i]) as f32).clamp(-0.25, 0.25) * settings.chroma
+        });
         self.edit_with_signature(
             photo,
             Edit::Add {
                 adjustment: Adjustment::Photographic {
-                    version: settings.version,
                     parameters: Photographic::Match {
                         tone_ev: exposure,
                         chroma_delta,
@@ -796,9 +779,6 @@ impl MatchProvenance {
 #[serde(deny_unknown_fields)]
 pub struct MatchSettings {
     pub reference: Uuid,
-    #[serde(default = "match_version", skip_serializing_if = "legacy_match")]
-    #[schemars(range(min = 1, max = 2))]
-    pub version: u32,
     #[serde(default, skip_serializing_if = "zero_strength")]
     #[schemars(range(min = 0.0, max = 1.0))]
     pub contrast: f32,
@@ -812,14 +792,6 @@ pub struct MatchSettings {
     pub tone: f32,
     #[schemars(range(min = 0.0, max = 1.0))]
     pub chroma: f32,
-}
-
-fn match_version() -> u32 {
-    1
-}
-
-fn legacy_match(version: &u32) -> bool {
-    *version == 1
 }
 
 fn zero_strength(value: &f32) -> bool {

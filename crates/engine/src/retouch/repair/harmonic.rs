@@ -2,7 +2,8 @@ use rayon::prelude::*;
 
 use crate::{Result, adjustment::luminance, color::Raster};
 
-use super::{Coverage, Patch, Stroke, mix, pixel, review, rgb, with_rgb};
+use super::{Coverage, Patch, Stroke, mix, pixel, rgb, with_rgb};
+use crate::retouch::review;
 
 pub(super) fn apply(
     input: &Raster,
@@ -38,7 +39,7 @@ pub(super) fn apply(
     }
     if domain.len() > 250_000 {
         return Err(review(
-            "classical reconstruction requires a narrow stroke or small spot",
+            "harmonic reconstruction requires a narrow stroke or small spot",
         ));
     }
     let blocked = |x, y| area.index(x, y).is_some_and(|i| alpha[i] >= 0.04);
@@ -48,7 +49,7 @@ pub(super) fn apply(
         let (x, y) = area.xy(i);
         if x == 0 || y == 0 || x + 1 == size.0 || y + 1 == size.1 || pixel(input, x, y)[3] < 0.98 {
             return Err(review(
-                "classical reconstruction needs a complete opaque boundary",
+                "harmonic reconstruction needs a complete opaque boundary",
             ));
         }
         let mut minimum = f32::INFINITY;
@@ -60,7 +61,7 @@ pub(super) fn apply(
             let source = pixel(input, px, py);
             if source[3] < 0.98 {
                 return Err(review(
-                    "classical reconstruction is uncertain next to transparency",
+                    "harmonic reconstruction is uncertain next to transparency",
                 ));
             }
             let color = rgb(source);
@@ -74,12 +75,12 @@ pub(super) fn apply(
         }
         if maximum - minimum > 0.20 {
             return Err(review(
-                "classical reconstruction crosses a strong edge; shorten the stroke or choose a checked donor",
+                "harmonic reconstruction crosses a strong edge; shorten the stroke or choose a checked donor",
             ));
         }
     }
     if boundary_count == 0 {
-        return Err(review("classical reconstruction has no visible boundary"));
+        return Err(review("harmonic reconstruction has no visible boundary"));
     }
     let mean = boundary_sum.map(|sum| (sum / boundary_count as f64) as f32);
     let mut values = vec![mean; area.len()];
@@ -119,7 +120,7 @@ pub(super) fn apply(
     }
     if final_delta > 0.002 {
         return Err(review(
-            "classical reconstruction did not converge; shorten the path or choose a checked donor",
+            "harmonic reconstruction did not converge; shorten the path or choose a checked donor",
         ));
     }
     for &i in &domain {

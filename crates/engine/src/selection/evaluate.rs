@@ -147,9 +147,9 @@ impl Grid {
                             .map(|(a, b)| a.x + (sy - a.y) * (b.x - a.x) / (b.y - a.y)),
                     );
                     crossings.sort_unstable_by(f64::total_cmp);
-                    for pair in crossings.chunks_exact(2) {
-                        let start = ((pair[0] * 4.0 - 0.5).ceil() as usize).max(x0 * 4);
-                        let end = ((pair[1] * 4.0 - 0.5).ceil() as usize).min(x1 * 4);
+                    for &[left, right] in crossings.as_chunks::<2>().0 {
+                        let start = ((left * 4.0 - 0.5).ceil() as usize).max(x0 * 4);
+                        let end = ((right * 4.0 - 0.5).ceil() as usize).min(x1 * 4);
                         if end <= start {
                             continue;
                         }
@@ -514,16 +514,12 @@ fn import(path: &Path, grid: &Grid, channel: MaskChannel) -> Result<Vec<f32>> {
             .into_iter()
             .map(|v| f32::from(v) / 65535.0)
             .collect()),
-        (MaskChannel::Gray, DynamicImage::ImageLumaA8(im)) => Ok(im
-            .into_raw()
-            .chunks_exact(2)
-            .map(|v| f32::from(v[0]) / 255.0)
-            .collect()),
-        (MaskChannel::Gray, DynamicImage::ImageLumaA16(im)) => Ok(im
-            .into_raw()
-            .chunks_exact(2)
-            .map(|v| f32::from(v[0]) / 65535.0)
-            .collect()),
+        (MaskChannel::Gray, DynamicImage::ImageLumaA8(im)) => {
+            Ok(im.pixels().map(|p| f32::from(p[0]) / 255.0).collect())
+        }
+        (MaskChannel::Gray, DynamicImage::ImageLumaA16(im)) => {
+            Ok(im.pixels().map(|p| f32::from(p[0]) / 65535.0).collect())
+        }
         (MaskChannel::Gray, _) => Err(argument("gray mask import requires a grayscale image")),
         (MaskChannel::Alpha, DynamicImage::ImageLumaA8(im)) => {
             Ok(im.pixels().map(|p| f32::from(p[1]) / 255.0).collect())

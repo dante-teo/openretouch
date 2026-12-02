@@ -12,8 +12,7 @@ use crate::{
 };
 
 use super::{
-    Area, Retouch, SkinCorrection, check_dependencies, make_patch, pixel, rgb, support, texture,
-    tone, weights,
+    Area, Retouch, check_dependencies, make_patch, pixel, rgb, support, texture, tone, weights,
 };
 
 #[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Eq, Serialize)]
@@ -69,10 +68,7 @@ impl Project {
             })?;
         let op = &revision.graph.operations[index];
         let Adjustment::Retouch {
-            version,
-            parameters,
-            masks,
-            ..
+            parameters, masks, ..
         } = &op.adjustment
         else {
             return Err(Error::new(
@@ -88,8 +84,10 @@ impl Project {
         let bounds = Rect::image(size.0, size.1);
         let mut donor_points = vec![];
         let mut donor_strokes = vec![];
-        if matches!(view, RetouchView::HairResidual | RetouchView::HairDirection) && *version != 3 {
-            return Err(super::invalid("hair evidence requires a version 3 repair"));
+        if matches!(view, RetouchView::HairResidual | RetouchView::HairDirection)
+            && !parameters.is_strand_repair()
+        {
+            return Err(super::invalid("hair evidence requires strand repair"));
         }
         if matches!(
             view,
@@ -119,13 +117,7 @@ impl Project {
         let bands = match view {
             RetouchView::LowFrequency | RetouchView::HighFrequency if adaptive.is_none() => {
                 let radius = match parameters {
-                    Retouch::Frequency { settings } => settings.radius,
-                    Retouch::Skin {
-                        correction:
-                            SkinCorrection::Smooth { radius, .. }
-                            | SkinCorrection::ToneEven { radius, .. }
-                            | SkinCorrection::TextureRecover { radius, .. },
-                    } => *radius,
+                    Retouch::FixedFrequency { settings } => settings.radius,
                     _ => {
                         return Err(Error::new(
                             ErrorCode::InvalidArgument,
@@ -144,7 +136,7 @@ impl Project {
                 | RetouchView::Constraints
                 | RetouchView::Silhouette
                 | RetouchView::ExposedBackground
-        ) && !parameters.is_liquify()
+        ) && !matches!(parameters, Retouch::Liquify { .. })
         {
             return Err(Error::new(
                 ErrorCode::InvalidArgument,
@@ -227,12 +219,12 @@ impl Project {
                             .map(|c| c.point),
                     };
                     if let Some(point) = point {
-                        if *version == 3 {
-                            donor_strokes.push(super::repair_v2::donor_footprint(entry, point));
+                        if parameters.is_strand_repair() {
+                            donor_strokes.push(super::repair::donor_footprint(entry, point));
                             continue;
                         }
                         let scale = match entry.donor {
-                            super::Donor::Point { scale, .. } if *version == 2 => scale,
+                            super::Donor::Point { scale, .. } => scale,
                             _ => 1.0,
                         };
                         donor_points.push((point, f64::from(entry.stroke.brush.radius * scale)));
@@ -358,10 +350,10 @@ impl Project {
                     }
                     RetouchView::RepairBoundary | RetouchView::RepairSeams => {
                         let magnitude =
-                            entry.map_or(0.0, |(p, i)| super::repair_v2::seam_at(&input, p, i));
+                            entry.map_or(0.0, |(p, i)| super::repair::seam_at(&input, p, i));
                         if view == RetouchView::RepairBoundary {
                             grayscale((magnitude * 14.0).min(1.0))
-                        } else if magnitude > super::repair_v2::SEAM_THRESHOLD {
+                        } else if magnitude > super::repair::SEAM_THRESHOLD {
                             super::mix(after, [1.0, 0.2, 0.01, 1.0], 0.85)
                         } else {
                             after
@@ -561,14 +553,12 @@ impl Project {
                             .any(|&(center, r)| (super::brush::distance(center, p) - r).abs() < 1.3)
                         {
                             super::mix(before, [0.05, 0.9, 0.5, 1.0], 0.85)
-                        } else if *version >= 2 {
+                        } else {
                             super::mix(
                                 before,
                                 [0.05, 0.42, 1.0, 1.0],
                                 entry.map_or(0.0, |(patch, i)| 0.65 * patch.ink[i]),
                             )
-                        } else {
-                            before
                         }
                     }
                     RetouchView::LowFrequency | RetouchView::HighFrequency => {

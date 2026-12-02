@@ -1,5 +1,5 @@
 use super::*;
-use crate::retouch::{Brush, BrushPoint, repair};
+use crate::retouch::{Brush, BrushPoint};
 
 fn fixture(width: u32, height: u32, f: impl Fn(u32, u32) -> Pixel) -> (Raster, Coverage) {
     let area = Area {
@@ -93,18 +93,6 @@ fn screened_healing_recovers_a_lighting_gradient_while_retaining_donor_texture()
     let protected = area.index(28, 28).unwrap();
     coverage.weights[protected] = 0.0;
     let entry = manual(stroke(point(24.5, 27.5), 8.0), point(56.5, 27.5));
-    let mut legacy = Patch::new(&input, area);
-    repair::apply(
-        &input,
-        &input,
-        &mut legacy,
-        &coverage,
-        std::slice::from_ref(&entry),
-        vec![],
-        1.0,
-        true,
-    )
-    .unwrap();
     let mut patch = Patch::new(&input, area);
     apply(
         &input,
@@ -128,12 +116,7 @@ fn screened_healing_recovers_a_lighting_gradient_while_retaining_donor_texture()
             })
             .sum::<f32>()
     };
-    assert!(
-        error(&patch) < 0.18 * error(&legacy),
-        "{} vs {}",
-        error(&patch),
-        error(&legacy)
-    );
+    assert!(error(&patch) < 0.5, "sum of errors: {}", error(&patch));
     assert_eq!(patch.pixels[protected], input.pixels[protected]);
     assert_eq!(patch.ink[protected], 0.0);
     for (i, &w) in patch.ink.iter().enumerate() {
@@ -280,18 +263,6 @@ fn donor_ranking_improves_reconstruction_when_a_closer_texture_is_rotated() {
         stroke: stroke(point(74.5, 65.5), 5.0),
         donor: Donor::Auto { search_radius: 45 },
     };
-    let mut legacy = Patch::new(&input, area);
-    let old = repair::apply(
-        &input,
-        &input,
-        &mut legacy,
-        &mask,
-        std::slice::from_ref(&entry),
-        vec![],
-        1.0,
-        true,
-    )
-    .unwrap();
     let mut improved = Patch::new(&input, area);
     let new = apply(
         &input,
@@ -306,7 +277,6 @@ fn donor_ranking_improves_reconstruction_when_a_closer_texture_is_rotated() {
         false,
     );
     assert!(improved.repair_issues.is_empty(), "{new:?}");
-    assert!(old[0].point.x > 85.0, "{old:?}");
     assert!(
         new.iter()
             .any(|candidate| candidate.selected == Some(true) && candidate.point.x < 70.0)
@@ -323,7 +293,11 @@ fn donor_ranking_improves_reconstruction_when_a_closer_texture_is_rotated() {
             })
             .sum::<f32>()
     };
-    assert!(error(&improved) < 0.1 * error(&legacy));
+    assert!(
+        error(&improved) < 0.2,
+        "sum of errors: {}",
+        error(&improved)
+    );
 }
 
 #[test]

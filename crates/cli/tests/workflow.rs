@@ -303,7 +303,7 @@ fn style_strength_preserves_pixels_and_photo_overrides_across_revisions() {
     assert_eq!(inspect(a)["instance"]["group"]["strength_override"], 0.0);
     ok(&project, &["history", "redo", a]);
     assert_eq!(inspect(a)["instance"]["enabled"], false);
-    ok(&project, &["project", "open"]);
+    ok(&project, &["project", "info"]);
     assert_eq!(inspect(b), b_style);
     assert_eq!(
         ok(
@@ -951,7 +951,7 @@ fn import_edit_inspect_undo_reopen_export() {
     assert_eq!(undo["id"], moved["id"]);
     let redo = ok(&project, &["history", "redo", id]);
     assert_eq!(redo["graph"]["operations"].as_array().unwrap().len(), 1);
-    let reopened = ok(&project, &["project", "open"]);
+    let reopened = ok(&project, &["project", "info"]);
     assert_eq!(reopened["photos"], 3);
     let export = root.join("export.jpg");
     let historic = ok(
@@ -1471,7 +1471,7 @@ fn references_preserve_named_masked_statistics_and_matching_after_reopen() {
             .sum::<u64>(),
         4
     );
-    assert_eq!(ok(&project, &["project", "open"])["photos"], 1);
+    assert_eq!(ok(&project, &["project", "info"])["photos"], 1);
     let sample = saved["id"].as_str().unwrap();
     assert_eq!(ok(&project, &["samples", "show", sample]), saved);
     ok(&project, &["references", "remove", reference_id]);
@@ -1819,7 +1819,7 @@ fn hdr_png_signaling_cannot_enter_the_sdr_pipeline() {
     ok(&project, &["project", "create"]);
     let rejected = invoke(&project, &["import", as_path(&target)], 5);
     assert_eq!(rejected["error"]["code"], "unsupported");
-    assert_eq!(ok(&project, &["project", "open"])["photos"], 0);
+    assert_eq!(ok(&project, &["project", "info"])["photos"], 0);
 }
 
 #[test]
@@ -1873,7 +1873,7 @@ fn calibrated_lens_mapping_survives_composition_reopening_and_native_roi() {
         &project,
         &["op", "add", id, "--parameters", as_path(&params)],
     );
-    ok(&project, &["project", "open"]);
+    ok(&project, &["project", "info"]);
     let full_path = root.join("full.png");
     let roi_path = root.join("roi.png");
     let before_path = root.join("compare.png");
@@ -2048,7 +2048,7 @@ fn localized_masks_keep_hard_protected_pixels_and_reopen_with_exact_coverage() {
         ],
     );
     let op = as_str(&edited["graph"]["operations"][0]["id"]);
-    ok(&project, &["project", "open"]);
+    ok(&project, &["project", "info"]);
     ok(
         &project,
         &[
@@ -2375,7 +2375,6 @@ fn retouch_clone_is_revisioned_subpixel_local_and_independently_editable() {
         first_revision
     );
     assert_eq!(evidence["artifact"]["retouch"]["operation_id"], operation);
-    assert_eq!(evidence["artifact"]["retouch"]["version"], 1);
     assert_eq!(
         evidence["artifact"]["mappings"].as_array().unwrap().len(),
         2
@@ -2445,7 +2444,7 @@ fn retouch_clone_is_revisioned_subpixel_local_and_independently_editable() {
 }
 
 #[test]
-fn retouch_blemishes_require_selection_and_warp_rejects_unsafe_fields() {
+fn retouch_blemishes_require_selection_and_warp_bounds_unsafe_fields() {
     let folder = tempfile::tempdir().unwrap();
     let root = folder.path();
     let project = root.join("portrait.orp");
@@ -2542,7 +2541,7 @@ fn retouch_blemishes_require_selection_and_warp_rejects_unsafe_fields() {
     assert!(report["changed_pixels"].as_u64().unwrap() > 0);
     let donors = report["donors"].as_array().unwrap();
     assert!(donors.len() >= 2);
-    assert_eq!(report["version"], 2);
+    assert!(report["repair_quality"].is_object());
     assert_eq!(donors.iter().filter(|d| d["selected"] == true).count(), 1);
     assert!(
         donors
@@ -2614,9 +2613,20 @@ fn retouch_blemishes_require_selection_and_warp_rejects_unsafe_fields() {
         &project,
         &["op", "update", photo, op, "--parameters", as_path(&file)],
     );
-    assert_eq!(
-        invoke(&project, &["retouch", "report", photo, op], 4)["error"]["code"],
-        "retouch_needs_review"
+    let qualified = ok(&project, &["retouch", "report", photo, op]);
+    assert_eq!(qualified["warp"]["invalid_cells"], 0);
+    assert_eq!(qualified["warp"]["invalid_samples"], 0);
+    assert!(
+        qualified["warp"]["refinement"]["field_scale"]
+            .as_f64()
+            .unwrap()
+            <= 0.1
+    );
+    assert!(
+        qualified["warp"]["refinement"]["unscaled_foldover_cells"]
+            .as_u64()
+            .unwrap()
+            > 0
     );
 }
 
@@ -2963,6 +2973,20 @@ fn external_full_frame_import_uses_oriented_alpha_and_independent_opacity() {
     let actual = image::open(result).unwrap().to_rgb8();
     assert_eq!(actual.get_pixel(0, 6).0, [90, 90, 90]);
     assert!((110..155).contains(&actual.get_pixel(15, 6).0[0]));
+
+    let aligned = dir.path().join("aligned.png");
+    write(json!({
+        "preparation": id,
+        "candidate": candidate["id"],
+        "expected_revision": revision["id"],
+        "replace": operation["id"],
+        "blend": {"alignment": {"matrix": [[2.0, 0.0, -6.0], [0.0, 2.0, 0.0]]}}
+    }));
+    ok(&root, &["external", "apply", as_path(&args)]);
+    ok(&root, &["export", photo, "-o", as_path(&aligned)]);
+    let aligned = image::open(aligned).unwrap().to_rgb8();
+    assert_eq!(aligned.get_pixel(15, 6).0, [90, 90, 90]);
+    assert!(aligned.get_pixel(8, 6).0[0] > 190);
 }
 
 #[test]
@@ -4636,7 +4660,7 @@ fn harmonization_preserves_light_mask_protection_and_saved_reference_provenance(
         json!({
             "type":"retouch",
             "masks":{"target":target,"protections":[{"mask":protection,"mode":"hard","strength":1.0}]},
-            "parameters":{"tool":"skin","correction":{"type":"harmonize_v2","settings":{
+            "parameters":{"tool":"skin","correction":{"type":"harmonize","settings":{
                 "scale":28,"transition":12,"limit":0.045,"references":[
                     {"source":{"type":"named_sample","id":sample["id"]},"weight":0.8},
                     {"source":{"type":"oklab","value":[0.63,0.037,0.055]},"tone":"midtones","weight":0.2}
@@ -4834,7 +4858,7 @@ fn cached_review_rechecks_harmonization_reference_mask_assets() {
         &file,
         json!({
             "type":"retouch","masks":{"target":target["id"]},
-            "parameters":{"tool":"skin","correction":{"type":"harmonize_v2","settings":{
+            "parameters":{"tool":"skin","correction":{"type":"harmonize","settings":{
                 "scale":24,"transition":5,"references":[{"source":{"type":"region","masks":{
                     "target":reference["id"],"exclusions":[exclusion["id"]],
                     "protections":[{"mask":protection["id"],"mode":"hard","strength":1}]
@@ -4914,14 +4938,13 @@ fn adaptive_texture_exports_proposals_and_keeps_pinned_recovery_in_a_current_pac
             &["op", "add", photo, "--parameters", as_path(&request)],
         )
     };
-    let softened = add(json!({"tool":"frequency_v2","settings":{
+    let softened = add(json!({"tool":"frequency","settings":{
         "smoothing":0.9,"micro_tone":0.4,"texture_preservation":0.0,
         "separation_radius":4,"smoothing_radius":23,"transition":4
     }}));
     let edited = as_str(&softened["id"]);
     let smoothing = as_str(&softened["graph"]["operations"][0]["id"]);
     let report = ok(&project, &["retouch", "report", photo, smoothing]);
-    assert_eq!(report["texture"]["algorithm_version"], 2);
     assert_eq!(report["texture"]["effective_smoothing_radius"], 23);
     assert!(report["changed_pixels"].as_u64().unwrap() > 1000);
 
@@ -4968,11 +4991,9 @@ fn adaptive_texture_exports_proposals_and_keeps_pinned_recovery_in_a_current_pac
     assert!(mask["mask"]["bounds"].is_object());
 
     ok(&project, &["op", "exposure", photo, "--ev", "0.25"]);
-    let recovered = add(
-        json!({"tool":"skin","correction":{"type":"refine_texture_v2",
+    let recovered = add(json!({"tool":"frequency",
         "settings":{"texture_recovery":1.0,"separation_radius":4,
-            "recovery_source":{"revision":edited,"operation":smoothing}}}}),
-    );
+            "recovery_source":{"revision":edited,"operation":smoothing}}}));
     let recovery = as_str(&recovered["graph"]["operations"][2]["id"]);
     let report_after = ok(&project, &["retouch", "report", photo, recovery]);
     assert_eq!(
@@ -5065,9 +5086,9 @@ fn historical_clone_and_texture_sources_reject_mixed_nesting() {
             &["op", "add", photo, "--parameters", as_path(&request)],
         )
     };
-    let marker = || add(json!({"tool":"frequency", "settings":{"radius":5}}));
+    let marker = || add(json!({"tool":"fixed_frequency", "settings":{"radius":5}}));
     let recovery = |revision: &Value, operation: &Value| {
-        json!({"tool":"frequency_v2", "settings":{"texture_recovery":1.0,
+        json!({"tool":"frequency", "settings":{"texture_recovery":1.0,
             "recovery_source":{"revision":revision["id"],"operation":operation}}})
     };
     let clone_from = |revision: &Value| {
@@ -5154,7 +5175,10 @@ fn first_texture_review_checks_pinned_masks_even_when_the_donor_raster_is_cached
         run(&["op", "add", photo, "--parameters", as_path(&request)])
     };
     add(&donor_mask, json!({"tool":"dodge","ev":0.2,"strokes":[]}));
-    let pinned = add(&target, json!({"tool":"frequency","settings":{"radius":5}}));
+    let pinned = add(
+        &target,
+        json!({"tool":"fixed_frequency","settings":{"radius":5}}),
+    );
     let operation = &pinned["graph"]["operations"][1]["id"];
     let report = run(&["retouch", "report", photo, as_str(operation)]);
     let cached_stage = project
@@ -5167,7 +5191,7 @@ fn first_texture_review_checks_pinned_masks_even_when_the_donor_raster_is_cached
     }
     let edited = add(
         &target,
-        json!({"tool":"frequency_v2","settings":{
+        json!({"tool":"frequency","settings":{
             "texture_recovery":1.0,"recovery_source":{"revision":pinned["id"],"operation":operation}
         }}),
     );
@@ -5208,7 +5232,7 @@ fn dodge_and_burn_proposals_require_an_alpha_preserving_format() {
     json_file(
         &request,
         json!({"type":"retouch","masks":{"target":mask["id"]},
-            "parameters":{"tool":"frequency_v2","settings":{"micro_tone":1.0}}}),
+            "parameters":{"tool":"frequency","settings":{"micro_tone":1.0}}}),
     );
     let edit = ok(
         &project,
@@ -5261,7 +5285,7 @@ fn dodge_and_burn_proposals_require_an_alpha_preserving_format() {
 }
 
 #[test]
-fn review_locates_skipped_version_two_repairs() {
+fn review_locates_skipped_patch_repairs() {
     use serde_json::json;
 
     let folder = tempfile::tempdir().unwrap();
@@ -5282,7 +5306,7 @@ fn review_locates_skipped_version_two_repairs() {
     json_file(
         &file,
         json!({
-            "type":"retouch", "version":2,
+            "type":"retouch",
             "parameters":{"tool":"clone","source":{"type":"input"},"strokes":[
                 {"stroke":{"id":good,"brush":{"radius":3},"path":[{"x":31.5,"y":17.5}]},
                  "donor":{"type":"point","point":{"x":47.5,"y":17.5}}},
@@ -5459,7 +5483,7 @@ fn flyaway_paths_are_reviewed_and_repaired_independently_on_the_native_grid() {
     let second = as_str(&ops[1]["id"]);
     let report = |id| ok(&project, &["retouch", "report", photo, id]);
     let restored = report(first);
-    assert_eq!(restored["version"], 3);
+    assert!(restored["hair_quality"].is_object());
     assert!(restored["changed_pixels"].as_u64().unwrap() > 30);
     assert_eq!(
         restored["repair_issues"]
@@ -5604,7 +5628,7 @@ fn refined_liquify_reports_control_loss_to_batch_review_and_pins_the_line() {
     json_file(
         &file,
         json!({
-            "type":"retouch", "version":2,
+            "type":"retouch",
             "parameters":{
                 "tool":"liquify", "max_displacement":6,
                 "constraints":{"lines":[[{"x":48.5,"y":10.5},{"x":48.5,"y":61.5}]]},
@@ -5675,7 +5699,7 @@ fn refined_liquify_reports_control_loss_to_batch_review_and_pins_the_line() {
 }
 
 #[test]
-fn photographic_version_two_keeps_historical_pixels_and_reports_edge_overshoot() {
+fn photographic_defaults_limit_edge_overshoot_and_preserve_export_options() {
     use serde_json::json;
 
     let folder = tempfile::tempdir().unwrap();
@@ -5691,22 +5715,19 @@ fn photographic_version_two_keeps_historical_pixels_and_reports_edge_overshoot()
     let photos = ok(&project, &["import", as_path(&source)]);
     let photo = as_str(&photos[0]["short_id"]);
     let settings = root.join("sharp.json");
-    let write = |version| {
-        json_file(
-            &settings,
-            json!({
-                "type":"photographic", "version":version,
-                "parameters":{"operator":"detail","kind":"sharpening","amount":0.9,"radius":1.1,"threshold":0.01}
-            }),
-        );
-    };
-    write(1);
-    let legacy = ok(
+    json_file(
+        &settings,
+        json!({
+            "type":"photographic",
+            "parameters":{"operator":"detail","kind":"sharpening","amount":0.9,"radius":1.1,"threshold":0.01}
+        }),
+    );
+    let edited = ok(
         &project,
         &["op", "add", photo, "--parameters", as_path(&settings)],
     );
-    let revision = as_str(&legacy["id"]);
-    let operation = as_str(&legacy["graph"]["operations"][0]["id"]);
+    let revision = as_str(&edited["id"]);
+    let operation = as_str(&edited["graph"]["operations"][0]["id"]);
     let inspect = |selection, other: &[&str]| {
         let mut args = vec![
             "inspect",
@@ -5720,36 +5741,8 @@ fn photographic_version_two_keeps_historical_pixels_and_reports_edge_overshoot()
         args.extend(other);
         ok(&project, &args)
     };
-    let before = inspect(revision, &["--before", "original"]);
-    assert!(
-        before["change"]["new_local_overshoot_pixels"]
-            .as_u64()
-            .unwrap()
-            > 20
-    );
-    let review = ok(&project, &["review", "batch", "--photo", photo]);
-    assert!(
-        review["findings"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|finding| finding["issue"] == "sharpening_halo")
-    );
-
-    write(2);
-    let updated = ok(
-        &project,
-        &[
-            "op",
-            "update",
-            photo,
-            operation,
-            "--parameters",
-            as_path(&settings),
-        ],
-    );
     let comparison = inspect(
-        as_str(&updated["id"]),
+        revision,
         &["--operation", operation, "--profile", "display-p3"],
     );
     assert_eq!(comparison["change"]["new_local_overshoot_pixels"], 0);
@@ -5757,7 +5750,6 @@ fn photographic_version_two_keeps_historical_pixels_and_reports_edge_overshoot()
         comparison["after"]["luminance_histogram"],
         comparison["before"]["luminance_histogram"]
     );
-    assert_eq!(inspect(revision, &["--before", "original"]), before);
 
     let native = root.join("comparison.png");
     let job = ok(
@@ -5781,7 +5773,7 @@ fn photographic_version_two_keeps_historical_pixels_and_reports_edge_overshoot()
         &settings,
         json!({
             "profile":{"type":"display_p3"},"gamut_mapping":"compress",
-            "resize":{"mode":"fit","width":24},"sharpening":0.7,"edge_aware_sharpening":true
+            "resize":{"mode":"fit","width":24},"sharpening":0.7
         }),
     );
     let export = root.join("final.png");
@@ -5800,12 +5792,12 @@ fn photographic_version_two_keeps_historical_pixels_and_reports_edge_overshoot()
     assert_eq!(job["artifact"]["height"], 18);
     assert_eq!(
         ok(&project, &["photos", "show", photo])["current_revision"],
-        updated["id"]
+        revision
     );
 }
 
 #[test]
-fn external_registration_is_inspectable_and_version_two_reopens_without_the_return_file() {
+fn external_registration_is_inspectable_and_reopens_without_the_return_file() {
     use serde_json::json;
 
     let dir = tempfile::tempdir().unwrap();
@@ -5905,7 +5897,7 @@ fn external_registration_is_inspectable_and_version_two_reopens_without_the_retu
     let accepted = args("apply");
     let operation = &accepted["graph"]["operations"][1];
     let id = as_str(&operation["id"]);
-    assert_eq!(operation["adjustment"]["version"], 2);
+    assert!(operation["adjustment"].get("version").is_none());
     let before = root.join("before.png");
     let after = root.join("after.png");
     ok(

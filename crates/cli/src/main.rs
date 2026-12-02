@@ -396,9 +396,13 @@ enum ProjectCommand {
     /// Create a new project. Its parent directory must exist.
     Create,
     /// Open a project and report its database version and photo count.
-    Open,
-    /// Open a project and report its database version and photo count.
     Info,
+    /// Preview saved operation changes for a historical project.
+    MigrateOperations {
+        /// Commit the conversion and accept that some edited pixels may render differently.
+        #[arg(long)]
+        accept_rendering_changes: bool,
+    },
     /// Check SQLite, revision graphs and the hash of every imported original.
     Validate,
     /// Write a verified portable project directory.
@@ -1529,7 +1533,7 @@ enum OpCommand {
         #[command(flatten)]
         target: Target,
     },
-    /// Add a versioned adjustment from JSON. Use schema adjustment to see the accepted parameters.
+    /// Add an adjustment from JSON. Use schema adjustment to see the accepted parameters.
     Add {
         photo: String,
         #[arg(long, value_name = "FILE")]
@@ -1814,6 +1818,7 @@ fn capabilities() -> Capabilities {
             "jpeg_subsampling",
             "watermark_presets",
             "portable_project_directories",
+            "operation_migration",
             "current_revision_packages",
             "mapped_reshape_recipes",
             "healing",
@@ -1829,6 +1834,7 @@ fn capabilities() -> Capabilities {
             "retouch_evidence",
             "blemish_review",
             "flyaway_review",
+            "strand_repair",
             "semantic_upper_arm_reshape",
             "semantic_face_reshape",
             "semantic_waist_reshape",
@@ -1852,6 +1858,7 @@ enum Response {
     Supported(String),
     Schema(Value),
     Project(ProjectInfo),
+    OperationMigration(OperationMigration),
     Validation(Validation),
     PackageManifest(PackageManifest),
     ExportPreset(ExportPreset),
@@ -2284,7 +2291,13 @@ fn run(cli: Cli) -> Result<Response> {
         },
         Command::Project { command } => match command {
             ProjectCommand::Create => Ok(Response::Project(Project::create(path()?, request)?)),
-            ProjectCommand::Open | ProjectCommand::Info => Ok(Response::Project(open()?.info()?)),
+            ProjectCommand::Info => Ok(Response::Project(open()?.info()?)),
+            ProjectCommand::MigrateOperations {
+                accept_rendering_changes,
+            } => {
+                let report = Project::migrate_operations(path()?, accept_rendering_changes)?;
+                Ok(Response::OperationMigration(report))
+            }
             ProjectCommand::Validate => Ok(Response::Validation(open()?.validate()?)),
             ProjectCommand::Package {
                 destination,
@@ -3162,6 +3175,24 @@ fn human(response: &Response, output: &mut impl Write) -> io::Result<()> {
             project.photos,
             project.schema_version
         ),
+        Response::OperationMigration(data) => {
+            writeln!(
+                output,
+                "{} {} records, {} edits or exports may render differently, {} stale stage references",
+                if data.applied {
+                    "Migrated"
+                } else {
+                    "Migration would update"
+                },
+                data.changed_records,
+                data.changed_rendering,
+                data.unresolved_stage_dependencies,
+            )?;
+            for item in &data.incompatible_records {
+                writeln!(output, "{item}")?;
+            }
+            Ok(())
+        }
         Response::Validation(data) => writeln!(
             output,
             "Validated {} originals and {} revisions in {}",

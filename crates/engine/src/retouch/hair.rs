@@ -29,7 +29,6 @@ pub(super) use reconstruct::{diagnostic, quality};
 pub(crate) use reconstruct::{is_residual, ridge_diagnostic};
 
 const DETECTOR_VERSION: u32 = 1;
-const REPAIR_VERSION: u32 = 3;
 
 #[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -392,11 +391,13 @@ impl Project {
                     }).collect(),
                 };
                 let parameters = match (item.method, item.donor) {
-                    (BlemishRepairMethod::Inpaint, None) if item.donor_masks.is_none() => Retouch::Inpaint { strokes: vec![stroke] },
+                    (BlemishRepairMethod::Inpaint, None) if item.donor_masks.is_none() => Retouch::Inpaint { mode: super::RepairMode::Strand, strokes: vec![stroke] },
                     (BlemishRepairMethod::Heal, Some(donor)) => Retouch::Heal {
+                        mode: super::RepairMode::Strand,
                         source: DonorSource::Input, strokes: vec![RepairStroke { stroke, donor }], donor_masks: item.donor_masks,
                     },
                     (BlemishRepairMethod::Clone, Some(donor @ Donor::Point { .. })) => Retouch::Clone {
+                        mode: super::RepairMode::Strand,
                         source: DonorSource::Input, strokes: vec![RepairStroke { stroke, donor }], donor_masks: item.donor_masks,
                     },
                     _ => return Err(invalid("choose point or auto donor for heal, point donor for clone, or no donor or donor masks for inpaint")),
@@ -408,7 +409,7 @@ impl Project {
                     super::check_masks(tx, &photo, donor_masks, &prefix)?;
                 }
                 let adjustment = Adjustment::Retouch {
-                    version: REPAIR_VERSION, parameters, masks: Some(masks), group: Some(id),
+                parameters, masks: Some(masks), group: Some(id),
                 };
                 adjustment.validate_parameters(1.0)?;
                 revision.graph.edit(&photo, revision.id, Edit::Add { adjustment, strength: 1.0, index: None })?;

@@ -11,6 +11,7 @@ mod geometry;
 mod heif;
 mod lens;
 mod model;
+mod operation_migration;
 mod package;
 mod package_current;
 mod pipeline;
@@ -45,6 +46,7 @@ pub use external::*;
 pub use geometry::{AspectRatio, Canvas, Composition, Homography, Resample};
 pub use lens::{Distortion, LensMapping, LensProfile, LensSelection, RadialMap};
 pub use model::*;
+pub use operation_migration::OperationMigration;
 pub use package::{PackageEntry, PackageManifest, PackageScope};
 pub use preset::{
     MissingRegionPolicy, Preset, PresetBinding, PresetCategory, PresetItem, PresetRegionDependency,

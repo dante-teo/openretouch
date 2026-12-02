@@ -178,7 +178,7 @@ def main():
     applied, reapply_seconds = run("styles", "apply", style, collection)
     assert [result["revision"] for result in applied] == before
     assert inventory() == saved_masks
-    run("project", "open")
+    run("project", "info")
     for photo, revision in zip(short_ids, before):
         inspected, _ = run("styles", "show", style, photo)
         instance = inspected["instance"]

@@ -103,9 +103,7 @@ pub(in crate::retouch) fn reconstruct(
         let (x, y) = area.xy(i);
         directional(input, area, &hidden, x, y).is_some_and(|(_, strength)| strength >= 0.055)
     });
-    if !follows_edge
-        && super::super::inpaint::apply(input, patch, coverage, strokes, strength).is_ok()
-    {
+    if !follows_edge && harmonic::apply(input, patch, coverage, strokes, strength).is_ok() {
         return;
     }
     for stroke in active {

@@ -2,7 +2,7 @@ use rayon::prelude::*;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::{Result, color::Raster, pipeline};
+use crate::{Result, color::Raster, pipeline, resource};
 
 use super::invalid;
 
@@ -77,10 +77,10 @@ impl PatchTransform {
     }
 }
 
-pub(super) fn nominal(input: &Raster, width: u32, height: u32) -> PatchTransform {
+pub(super) fn nominal(input: (u32, u32), width: u32, height: u32) -> PatchTransform {
     PatchTransform::scale(
-        f64::from(width) / f64::from(input.width),
-        f64::from(height) / f64::from(input.height),
+        f64::from(width) / f64::from(input.0),
+        f64::from(height) / f64::from(input.1),
     )
 }
 
@@ -103,14 +103,44 @@ fn kernel(table: &[f32], x: f64) -> f32 {
     table[i] + (table[i + 1] - table[i]) * (at - i as f64) as f32
 }
 
+fn resampling_parameters(
+    input: (u32, u32),
+    matrix: PatchTransform,
+    width: u32,
+    height: u32,
+) -> Result<(PatchTransform, f64, f64)> {
+    matrix.validate()?;
+    let inverse = matrix.inverse();
+    let [[a, b, _], [d, e, _]] = inverse.matrix;
+    let (sx, sy) = (a.hypot(b).max(1.0), d.hypot(e).max(1.0));
+    if (inverse != PatchTransform::IDENTITY || input != (width, height))
+        && f64::from(width) * f64::from(height) * sx * sy > 60_000_000.0
+    {
+        return Err(invalid(
+            "patch resampling exceeds its filter budget; narrow the placement or import a smaller result",
+        ));
+    }
+    Ok((inverse, sx, sy))
+}
+
+pub(super) fn check_resampling(
+    input: (u32, u32),
+    matrix: Option<PatchTransform>,
+    width: u32,
+    height: u32,
+) -> Result<()> {
+    let matrix = matrix.unwrap_or_else(|| nominal(input, width, height));
+    resampling_parameters(input, matrix, width, height).map(|_| ())
+}
+
 pub(super) fn resample(
     input: Raster,
     matrix: PatchTransform,
     width: u32,
     height: u32,
 ) -> Result<Raster> {
-    matrix.validate()?;
-    let inverse = matrix.inverse();
+    let (inverse, sx, sy) =
+        resampling_parameters((input.width, input.height), matrix, width, height)?;
     let [[a, b, c], [d, e, f]] = inverse.matrix;
     // Preserve exact samples for grid-aligned placement and crop shifts.
     let integer =
@@ -118,17 +148,16 @@ pub(super) fn resample(
     if inverse == PatchTransform::IDENTITY && (input.width, input.height) == (width, height) {
         return Ok(input);
     }
-    let (sx, sy) = (a.hypot(b).max(1.0), d.hypot(e).max(1.0));
-    // Bound expensive reductions explicitly. An oversized transform remains editable.
-    if f64::from(width) * f64::from(height) * sx * sy > 60_000_000.0 {
-        return Err(invalid(
-            "patch resampling exceeds its filter budget; narrow the placement or import a smaller result",
-        ));
-    }
     let table: Vec<_> = (0..=KERNEL_STEPS)
         .map(|i| lanczos(3.0 * i as f64 / KERNEL_STEPS as f64))
         .collect();
-    let mut output = pipeline::canvas(width, height)?;
+    pipeline::check_size(width, height)?;
+    resource::check_pixels(width, height, 16)?;
+    let mut output = Raster {
+        width,
+        height,
+        pixels: vec![[0.0; 4]; width as usize * height as usize],
+    };
     let (iw, ih) = (i64::from(input.width), i64::from(input.height));
     output
         .pixels

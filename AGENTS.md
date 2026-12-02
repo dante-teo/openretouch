@@ -10,6 +10,16 @@
 - `skills/photo-retoucher/SKILL.md` is the agent guide. Update it and the CLI guide when changing public behavior.
 - `LICENSE` contains the first-party MIT license.
 
+## Codebase Cleanliness
+
+- Make the best qualified photographic implementation the default in constructors, schemas, commands, presets, recipes and the agent guide.
+- Replace superseded algorithms once their replacements are validated. Keep alternative algorithms only when they offer a distinct photographic capability, quality advantage or useful performance trade-off. Name them for that purpose.
+- Remove dead code, unused dependencies, obsolete execution paths and redundant abstractions when editing related code. Code removal and simplification are engineering improvements.
+- Keep the codebase focused and Rust-first. Add features and compatibility code only for concrete requirements. Preserve necessary project, asset, protocol, release, model, benchmark and cache versioning.
+- Compare historical rendering against pinned releases or Git revisions. Keep the immutable R7 baseline and preserve hard cases, thresholds and reproducibility checks.
+- Preserve original photographs and user-owned project assets. Report rendering changes and require explicit acceptance before converting historical operation definitions.
+- Keep the CLI, schemas, capability discovery, examples and Agent Skill concise, accurate and usable by agents.
+
 ## Development and Testing
 
 Use stable Rust and Cargo. Install the Apple Command Line Tools on macOS. Run these checks before submitting a change.

@@ -143,9 +143,6 @@ pub struct ExportOptions {
     #[schemars(range(min = 0.0, max = 2.0))]
     #[serde(skip_serializing_if = "is_zero")]
     pub sharpening: f32,
-    /// Use edge-protected sharpening on the final output pixel grid.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub edge_aware_sharpening: bool,
     #[schemars(length(max = 16))]
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub watermarks: Vec<Watermark>,

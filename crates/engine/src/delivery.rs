@@ -293,31 +293,3 @@ pub(crate) fn resize(
         Ok(scaled)
     }
 }
-
-pub(crate) fn sharpen(raster: &mut Raster, amount: f32) -> Result<()> {
-    let size = (raster.width as usize, raster.height as usize);
-    resource::check_pixels(raster.width, raster.height, 32)?;
-    let original = raster.pixels.clone();
-    raster
-        .pixels
-        .par_chunks_exact_mut(size.0)
-        .enumerate()
-        .for_each(|(y, row)| {
-            for (x, pixel) in row.iter_mut().enumerate() {
-                let nearby = [
-                    original[y * size.0 + x.saturating_sub(1)],
-                    original[y * size.0 + (x + 1).min(size.0 - 1)],
-                    original[y.saturating_sub(1) * size.0 + x],
-                    original[(y + 1).min(size.1 - 1) * size.0 + x],
-                ];
-                let alpha: f32 = nearby.iter().map(|neighbor| neighbor[3]).sum();
-                if alpha > 0.0 && pixel[3] > 0.0 {
-                    for channel in 0..3 {
-                        let rgb = nearby.iter().map(|neighbor| neighbor[channel]).sum::<f32>();
-                        pixel[channel] += amount * (pixel[channel] - rgb / alpha * pixel[3]);
-                    }
-                }
-            }
-        });
-    Ok(())
-}

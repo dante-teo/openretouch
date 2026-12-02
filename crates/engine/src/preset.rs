@@ -82,7 +82,7 @@ fn portable_retouch(value: &Retouch) -> bool {
             correction: SkinCorrection::ChromaMatch { reference, .. },
         } => matches!(reference, SkinReference::Oklab { .. }),
         Retouch::Skin {
-            correction: SkinCorrection::HarmonizeV2 { settings },
+            correction: SkinCorrection::Harmonize { settings },
         } => settings.references.iter().all(|reference| {
             matches!(
                 reference.source,
@@ -91,23 +91,19 @@ fn portable_retouch(value: &Retouch) -> bool {
                     | HarmonizationSource::Oklab { .. }
             )
         }),
-        Retouch::Skin { .. } | Retouch::Frequency { .. } => true,
+        Retouch::Skin { .. } | Retouch::FixedFrequency { .. } => true,
         Retouch::Dodge { strokes, .. } | Retouch::Burn { strokes, .. } => strokes.is_empty(),
         _ => false,
     }
 }
 
 fn scale_retouch(value: &mut Retouch, scale: f32) {
-    if let Retouch::FrequencyV2 { settings }
-    | Retouch::Skin {
-        correction: SkinCorrection::RefineTextureV2 { settings },
-    } = value
-    {
+    if let Retouch::Frequency { settings } = value {
         settings.scale_preset(scale);
         return;
     }
     if let Retouch::Skin {
-        correction: SkinCorrection::HarmonizeV2 { settings },
+        correction: SkinCorrection::Harmonize { settings },
     } = value
     {
         settings.scale = (settings.scale as f32 * scale).round().clamp(8.0, 1024.0) as u32;
@@ -117,13 +113,7 @@ fn scale_retouch(value: &mut Retouch, scale: f32) {
         return;
     }
     let radius = match value {
-        Retouch::Frequency { settings } => &mut settings.radius,
-        Retouch::Skin {
-            correction:
-                SkinCorrection::ToneEven { radius, .. }
-                | SkinCorrection::TextureRecover { radius, .. }
-                | SkinCorrection::Smooth { radius, .. },
-        } => radius,
+        Retouch::FixedFrequency { settings } => &mut settings.radius,
         _ => return,
     };
     *radius = (*radius as f32 * scale).round().clamp(1.0, 64.0) as u32;
@@ -486,20 +476,14 @@ impl PresetItem {
     ) -> Result<Operation> {
         let mut operation = self.operation(existing.id, preset, category);
         let mut adjustment = existing.adjustment.clone();
-        let (replacement_version, replacement) = photographic_parameters(&operation.adjustment);
+        let replacement = photographic_parameters(&operation.adjustment);
         match &mut adjustment {
             Adjustment::Photographic {
-                version,
                 parameters,
                 mask: Some(_),
             }
-            | Adjustment::Localized {
-                version,
-                parameters,
-                ..
-            } => {
+            | Adjustment::Localized { parameters, .. } => {
                 *parameters = replacement;
-                *version = replacement_version;
             }
             _ => {
                 return Err(Error::new(
@@ -929,7 +913,7 @@ fn synchronize(
                 } => {
                     *masks = Some(resolved_item.masks.clone());
                     if let Retouch::Skin {
-                        correction: SkinCorrection::HarmonizeV2 { settings },
+                        correction: SkinCorrection::Harmonize { settings },
                     } = parameters
                         && let Some(references) = &resolved_item.references
                     {
@@ -938,9 +922,8 @@ fn synchronize(
                     operation.anchor = existing.as_ref().and_then(|op| op.anchor.clone());
                 }
                 adjustment => {
-                    let (version, parameters) = photographic_parameters(adjustment);
+                    let parameters = photographic_parameters(adjustment);
                     *adjustment = Adjustment::Localized {
-                        version,
                         parameters,
                         masks: resolved_item.masks.clone(),
                     };
@@ -992,14 +975,10 @@ fn synchronize(
     Ok(())
 }
 
-fn photographic_parameters(adjustment: &Adjustment) -> (u32, Photographic) {
+fn photographic_parameters(adjustment: &Adjustment) -> Photographic {
     match adjustment {
-        Adjustment::Photographic {
-            version,
-            parameters,
-            ..
-        } => (*version, parameters.clone()),
-        Adjustment::Exposure { ev } => (1, Photographic::Exposure { ev: *ev }),
+        Adjustment::Photographic { parameters, .. } => parameters.clone(),
+        Adjustment::Exposure { ev } => Photographic::Exposure { ev: *ev },
         _ => unreachable!("validated preset adjustment"),
     }
 }

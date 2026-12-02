@@ -533,18 +533,20 @@ impl Project {
                 };
                 let parameters = match method {
                     BlemishRepairMethod::Heal => Retouch::Heal {
+            mode: super::RepairMode::Patch,
                         source: DonorSource::Input, strokes: repair_strokes(strokes), donor_masks: None,
                     },
                     BlemishRepairMethod::Clone => Retouch::Clone {
+            mode: super::RepairMode::Patch,
                         source: DonorSource::Input, strokes: repair_strokes(strokes), donor_masks: None,
                     },
                     BlemishRepairMethod::Inpaint => Retouch::Inpaint {
+            mode: super::RepairMode::Patch,
                         strokes: strokes.into_iter().map(|(stroke, _)| stroke).collect(),
                     },
                 };
                 let adjustment = Adjustment::Retouch {
-                    version: if method == BlemishRepairMethod::Heal { set.version } else { 2 },
-                    parameters,
+                parameters,
                     masks: Some(set.parameters.masks.clone()),
                     group: Some(set.id),
                 };

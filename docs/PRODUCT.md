@@ -6,15 +6,26 @@ OpenRetouch is a headless photo editor for people and AI agents. Import camera R
 
 Prefer built-in operations when they are sufficient. Provide fine-grained primitives when higher-level operations are insufficient. Allow externally processed results to be integrated non-destructively when native capabilities cannot fulfill the user's requirements. Never make the limitations of the software the limitations of the agent.
 
-## Start a project
+## Install OpenRetouch
 
-Build on Apple Silicon macOS with stable Rust (1.89 or newer), Cargo, and the Apple Command Line Tools. SQLite and Little CMS are built by Cargo. See the [third-party notices](../THIRD_PARTY_NOTICES.md) for dependency licenses.
+Use Homebrew on Apple Silicon or download the standalone Apple Silicon or Linux x86-64 archive. [Release downloads](https://github.com/dante-teo/openretouch/releases/latest)
+
+```sh
+brew install dante-teo/tap/openretouch
+```
+
+To build from source, use stable Rust (1.89 or newer) and Cargo. On macOS, install the Apple Command Line Tools. SQLite and Little CMS are built by Cargo. See the [third-party notices](../THIRD_PARTY_NOTICES.md) for dependency licenses.
 
 ```sh
 cargo build --release --locked
 # Optional installation to the Cargo bin directory:
 # cargo install --path crates/cli --locked
 export PATH="$PWD/target/release:$PATH"
+```
+
+## Start a project
+
+```sh
 openretouch doctor
 openretouch --project session.orp project create
 openretouch --project session.orp import /path/to/photo.jpg
@@ -30,7 +41,7 @@ Run `openretouch --help`, then `openretouch <command> --help` or `openretouch <c
 | Command | Purpose |
 | --- | --- |
 | `doctor`, `capabilities`, `schema` | Check linked runtimes, discover features and publish JSON Schema |
-| `project create`, `project open`, `project info`, `project validate` | Manage a `.orp` directory and verify original bytes and revision integrity |
+| `project create`, `project info`, `project validate`, `project migrate-operations` | Manage a `.orp` directory and verify original bytes and revision integrity |
 | `project package`, `project validate-package`, `project restore` | Verify and relocate a portable project directory |
 | `import` | Import files or directories with optional `--reference` |
 | `photos list`, `photos show`, `photos tag` | Find files and assign ratings 0–5 and flags `none`, `pick` or `reject` |
@@ -39,7 +50,7 @@ Run `openretouch --help`, then `openretouch <command> --help` or `openretouch <c
 | `vision models`, `install`, `check`, `analyze`, `overlay` | Inspect and run explicitly installed local CPU vision models |
 | `subjects show`, `bind-role`, `bind-region`, `correct-laterality` | Review subject evidence and record per-photo confirmations |
 | `masks resolve`, `show`, `list`, `boundary`, `export`, `overlay`, `effective`, `contact` | Resolve, inspect and export persistent soft masks |
-| `external prepare/import/show/list/compare/decide/apply/inspect/evidence` | Exchange image files with external tools and review or apply editable patches |
+| `external prepare/import/show/list/compare/align/decide/apply/inspect/evidence` | Exchange image files with external tools and review or apply editable patches |
 | `op list`, `op add`, `op lens-profile`, `op exposure`, `op crop`, `op update`, `op move`, `op remove` | Read or edit a photo’s ordered graph |
 | `references import/list/show/remove`, `samples measure/save/list/show/match` | Manage reference photos, measure colors and apply explicit tone and chroma matching |
 | `presets create/import/export/validate/show/list/apply/synchronize/remove` | Capture and synchronize reusable global adjustments |
@@ -152,7 +163,7 @@ Use `export PHOTO --revision REV -o NEW.tiff` for a full-resolution 16-bit maste
 Use `schema export-options` and `export PHOTO -o NEW.EXT --settings OPTIONS.json` for one-off settings. Use `schema export-preset` and `export-presets import PRESET.json` for a saved definition. A preset has a UUID, a name, version 1, a format, optional quality and an options object. `export PHOTO -o NEW.EXT --preset UUID` uses the saved definition. Use `export-presets save UUID NEW.json` to exchange it. Import each referenced watermark into the receiving project before importing the preset. The [batch delivery example](../examples/batch-delivery.sh) creates a full-resolution master, JPEG delivery, cropped social image, archival TIFF and dual-watermark publishing copy from pinned revisions.
 
 - Resize settings take pixels. `fit` uses width, height and/or long- and short-edge caps to preserve aspect ratio. `crop` centers an exact width and height. `pad` centers a fitted image on a transparent canvas in PNG and TIFF or a black canvas in JPEG. Lanczos3 is the default, with linear and nearest filters available. Set `allow_upscale` explicitly to enlarge image content. Choose output dimensions in the target ratio, such as 1080 × 1350 for 4:5.
-- Choose `png_compression` from `uncompressed`, `fast`, `default` and `best`, or `tiff_compression` from `uncompressed`, `lzw` and `deflate`. `sharpening` applies a final pixel-level detail adjustment from 0 through 2, before applying any watermarks. Set `"edge_aware_sharpening":true` to use the bounded method on the final output grid after resizing.
+- Choose `png_compression` from `uncompressed`, `fast`, `default` and `best`, or `tiff_compression` from `uncompressed`, `lzw` and `deflate`. `sharpening` applies a final pixel-level detail adjustment from 0 through 2, before applying any watermarks. Sharpening protects strong edges on the final output grid after resizing.
 - sRGB, Display P3, Adobe RGB, ProPhoto RGB and compatible custom ICC profiles are embedded. Conversion uses relative colorimetric interpretation, rounds to the nearest code value at the requested sample depth. Set `"gamut_mapping":"compress"` in export options or use `--gamut-compression` to compress high chroma at constant OKLab hue and lightness for the four built-in profiles. Custom ICC profiles use the existing color conversion and channel clipping. Delivery defaults preserve historical exports. Set `jpeg_subsampling` explicitly to `4:4:4`, `4:2:2` or `4:2:0` to choose how much color detail JPEG retains.
 - Metadata defaults to `strip`. Select `camera`, `copyright` or `custom` with `fields` and/or exact `tags`. GPS requires explicit selection. `jobs verify JOB` checks the published file against its saved checksum. The artifact also reports verified dimensions, bit depth, ICC and preserved metadata fields.
 - Use `watermarks import LOGO.svg` or `watermarks import LOGO.png` and pass the returned asset hash for each instance. For SVG, use self-contained vector graphics with lettering converted to paths. Review placement per photo on the delivered image. Specify width in pixels or as a fraction of output width. Pick an anchor and edge margins, an absolute pixel position or a relative position. Relative 0 and 1 move the rotated watermark’s bounding box to the opposite edges of its available travel. Control opacity, linear brightness, optional sRGB tint and clockwise rotation independently for each instance.
@@ -179,6 +190,12 @@ cmp approved.tiff restored.tiff
 ```
 
 Use an active revision UUID, a stored TIFF preset UUID and `jq` for this example. The destination directories and export paths must be new.
+
+### Migrate saved operations
+
+Run `project migrate-operations` on the historical project to preview changes. Preserve a project copy for exact historical rendering with its original OpenRetouch release. To commit the conversion, run `project migrate-operations --accept-rendering-changes`. The command updates SQLite in one transaction and preserves original images, mask pixels, and external inputs. A report with incompatible records leaves the database unchanged.
+
+The report identifies operations and export settings whose rendering may change. Migration updates stage references for equivalent rendering. References to changed input stay stale so you can review and re-anchor a repair or refresh a semantic mask. Recheck patches and masks after a historical liquify edit changes the grid. Keep jobs and exported files as evidence of the original processing. For historical portable packages, restore with the corresponding release and then migrate the restored project. Update standalone JSON recipes to the current schemas before importing them.
 
 ## Develop camera RAW
 
@@ -208,7 +225,7 @@ This path supports centered rectilinear Lensfun `poly3`, `poly5` and `ptlens` di
 
 ## Correct tone, color, detail and composition
 
-Pass a JSON file to `op add PHOTO --parameters FILE`. Existing operations accept the same JSON with `op update PHOTO OP --parameters FILE`. Discover exact properties and defaults with `schema adjustment`. For a new version 2 tone edit use `{"type":"photographic","version":2,"parameters":{"operator":"tone","highlights":-0.2,"shadows":0.15,"highlight_compression":0.5}}`. Omitted versions use version 1. Upgrade a saved operation explicitly with `op update` and compare the pinned revisions. Both `photographic` and `localized` accept the version.
+Pass a JSON file to `op add PHOTO --parameters FILE`. Existing operations accept the same JSON with `op update PHOTO OP --parameters FILE`. Discover exact properties and defaults with `schema adjustment`. For a tone edit use `{"type":"photographic","parameters":{"operator":"tone","highlights":-0.2,"shadows":0.15,"highlight_compression":0.5}}`.
 
 | Operator | Parameters and neutral values |
 | --- | --- |
@@ -220,24 +237,24 @@ Pass a JSON file to `op add PHOTO --parameters FILE`. Existing operations accept
 | `grade` | `zone` is `shadows`, `midtones` or `highlights`. `hue_degrees` 0–360 and OKLab `chroma` 0–0.15. Defaults are midtones and zero chroma |
 | `curve` | `channel` is `master` (default), `red`, `green` or `blue`. Supply 2–64 ordered `{input,output}` points in [0,1] with first input 0 and last input 1. An identity curve is neutral |
 | `levels` | Same channels as curves. `black_point`, `white_point`, `output_black` and `output_white` in [0,1]. Default ranges are [0,1]. `gamma` 0.1–10, default 1 |
-| `detail` | `kind` is `sharpening`, `luminance_noise_reduction`, `chroma_noise_reduction`, `clarity` or `texture`. `amount` 0–1, default 0. Gaussian `radius` 0.4–12 pixels, default 1. `threshold` 0.001–1 linear luminance, default 0.03 |
-| `match` | `tone_ev` −4 to +4 and two `chroma_delta` offsets −0.25 to +0.25 each. Defaults are 0. The offsets are OKLab in version 1 and exposure-normalized with version 2 `refinement`. Usually generated by `samples match` |
+| `detail` | `kind` is `sharpening`, `luminance_noise_reduction`, `chroma_noise_reduction`, `clarity` or `texture`. `amount` 0–1, default 0. Filter `radius` 0.4–12 pixels, default 1. `threshold` 0.001–1 linear luminance, default 0.03 |
+| `match` | `tone_ev` −4 to +4 and two `chroma_delta` offsets −0.25 to +0.25 each. Defaults are 0. The offsets use exposure-normalized OKLab chromaticity. Usually generated by `samples match` |
 
 Use one operation for each setting you want to compare, reorder or bypass independently. Each photographic operation can include a top-level `mask` with a source-oriented rectangle, polygon, or a row-major raster of values from 0 to 1. A raster mask covers the original upright photo and can contain up to 1,048,576 samples. Operators run in graph order and detail radii use the incoming pixel grid. See [operator math](ARCHITECTURE.md#color-and-rendering).
 
-Version 2 tone preserves the ordering of adjacent luminances even with opposing controls. Its optional shoulder compresses bright developed tones. Use RAW development for highlight information present in sensor data. A clipped source channel contains no usable detail at its clipped pixels. Version 2 curves use smooth interpolation through the supplied points and carry values outside the nominal range through the endpoint. Exposure remains an exact gain in stops.
+Tone preserves the ordering of adjacent luminances even with opposing controls. Its optional shoulder compresses bright developed tones. Use RAW development for highlight information present in sensor data. A clipped source channel contains no usable detail at its clipped pixels. Curves use smooth interpolation through the supplied points and carry values outside the nominal range through the endpoint. Exposure remains an exact gain in stops.
 
-Version 2 color applies hue rotation at the effective mask and operation strength, attenuates positive saturation for already chromatic colors and protects near-neutral colors from vibrance. White balance uses display-relative temperature and tint with Bradford adaptation. Grade each tonal zone independently. Version 2 detail uses independent edge-aware luminance and chroma controls. Choose the radius in incoming photo pixels and adjust the threshold against a native crop. Use `sharpening` for capture detail, `texture` or `clarity` for creative detail and export sharpening for the final delivery dimensions.
+Color applies hue rotation at the effective mask and operation strength, attenuates positive saturation for already chromatic colors and protects near-neutral colors from vibrance. White balance uses display-relative temperature and tint with Bradford adaptation. Grade each tonal zone independently. Detail uses independent edge-aware luminance and chroma controls. Choose the radius in incoming photo pixels and adjust the threshold against a native crop. Use `sharpening` for capture detail, `texture` or `clarity` for creative detail and export sharpening for the final delivery dimensions.
 
 Run `inspect quality PHOTO --roi X,Y,W,H --before original --profile display-p3` for native histograms, clipping, gamut counts, hue and chroma change, local contrast and detail residuals. Use `--operation UUID` to compare against that operation bypassed. A flat-region residual is a noise estimate and can include fine texture. Increased local overshoot is a halo indicator. The command measures the working render before delivery gamut mapping. Use `inspect compare PHOTO --roi X,Y,W,H` or `inspect operation PHOTO OP --roi X,Y,W,H` for aligned 16-bit side-by-side crops. Use `op list PHOTO --revision REV` and `styles show` for parameters and strengths. `review batch` can flag sharpening overshoot and detail loss using local evidence.
 
-For composition use `{"type":"geometry","parameters":{"rotate_degrees":2.4,"aspect":"4:5"}}`. Clockwise rotation accepts −180 to +180 degrees. Set `flip_horizontal` or `flip_vertical` as needed. For taper use `horizontal_perspective` and `vertical_perspective` between −0.8 and +0.8, or supply `rectify_quad` with the four normalized input points in top-left, top-right, bottom-right, bottom-left order. Aspect choices are `original`, `1:1`, `4:5`, `3:2`, `4:3`, `9:16` and `16:9`. The aspect crop is centered. `canvas` is `keep` by default or `expand`. `resample` is `bilinear` by default or `nearest`. Geometry strength is 0 or 1. Use a source-aligned legacy `op crop` on an unwarped grid. Use a geometry aspect crop after lens or perspective correction.
+For composition use `{"type":"geometry","parameters":{"rotate_degrees":2.4,"aspect":"4:5"}}`. Clockwise rotation accepts −180 to +180 degrees. Set `flip_horizontal` or `flip_vertical` as needed. For taper use `horizontal_perspective` and `vertical_perspective` between −0.8 and +0.8, or supply `rectify_quad` with the four normalized input points in top-left, top-right, bottom-right, bottom-left order. Aspect choices are `original`, `1:1`, `4:5`, `3:2`, `4:3`, `9:16` and `16:9`. The aspect crop is centered. `canvas` is `keep` by default or `expand`. `resample` is `bilinear` by default or `nearest`. Geometry strength is 0 or 1. Use a source-aligned `op crop` on an unwarped grid. Use a geometry aspect crop after lens or perspective correction.
 
 ## Match a reference and synchronize edits
 
 1. Copy a comparison image into the project with `references import FILE`. Save a measurement with `samples save NAME --input SOURCE.json --region REGION.json`. For a reference, the source JSON is `{"type":"reference","id":"REFERENCE_UUID"}`. For an edited photo use `{"type":"photo","photo":"PHOTO_ID"}` and optionally specify a revision in the JSON.
 2. Use `schema sample-region` to select a native pixel, rectangle, polygon mask or raster mask. Omitting the region measures the full revision. `--space` accepts `linear-rec2020`, `srgb` or `oklab`. The result includes distributions, a 256-bin luminance histogram and sRGB clipping counts. `samples show SAMPLE_UUID` reads a saved measurement, including after the reference is removed.
-3. Run `samples match PHOTO --settings MATCH.json` with `{"reference":"SAMPLE_UUID","tone":0.25,"chroma":0.3}`. The region selects the subject measurement. Version 2 adds `"version":2`, optional `"contrast"` strength (0–1), and optional `"range"` and `"zone"` for the chromatic correction. Tone aligns median luminance, contrast uses the robust percentile span, and chroma uses exposure-normalized swatches. Save the reference in OKLab for component medians. Choose comparable lighting and subject regions. The match saves its effective parameters and sample provenance. For spatially limited application, copy the resulting parameters into a photographic or localized adjustment with the intended mask.
+3. Run `samples match PHOTO --settings MATCH.json` with `{"reference":"SAMPLE_UUID","tone":0.25,"chroma":0.3}`. The region selects the subject measurement. Set optional `contrast` strength (0–1), and `range` and `zone` for the chromatic correction. Tone aligns median luminance, contrast uses the robust percentile span, and chroma uses exposure-normalized swatches. Save the reference in OKLab for component medians. Choose comparable lighting and subject regions. The match saves its effective parameters and sample provenance. For spatially limited application, copy the resulting parameters into a photographic or localized adjustment with the intended mask.
 4. Capture useful global adjustments with `presets create NAME PHOTO`, optionally selecting comma-separated operation IDs via `--operations OP1,OP2`. `presets export UUID -o NEW.json` writes the portable JSON. To update an existing preset, keep its ID and reusable slot IDs, increase `edition` by one, then use `presets import FILE --expect-edition PREVIOUS`. A slot keeps its category across editions, even when an edition omits it. Assign a new slot ID when changing category.
 5. Apply with `presets apply UUID PHOTO_A,PHOTO_B`. Use `--targets FILE` for per-photo expected revisions. Reapplying the same edition preserves operation IDs and local overrides. Use `--sync FILE` with `{"categories":["tone","color"],"reset_overrides":true}` to reset local settings in selected categories. The apply commits all target revisions together.
 
@@ -314,11 +331,11 @@ For external correction, export the region with `masks export MASK --roi 200,300
 
 The new mask copies the input coverage outside the crop. Review it as an overlay and with a real localized edit before binding or using it as hard protection.
 
-An adjustment can use any R2 photographic operator with a mask. Save this example as `local.json` and substitute the IDs.
+An adjustment can use any photographic operator with a mask. Save this example as `local.json` and substitute the IDs.
 
 ```json
 {
-  "type":"localized","version":1,
+  "type":"localized",
   "parameters":{"operator":"white_balance","kelvin":5700},
   "masks":{
     "target":"TARGET_UUID",
@@ -360,7 +377,7 @@ Use `schema analyze-photo`, `bind-role`, `bind-region`, `correct-subject`, and `
 
 ## Retouch portraits
 
-Use `schema adjustment` for the complete operation object, `schema retouch` for the tools and `retouch --help` for inspection and blemish commands. A retouch operation uses `{"type":"retouch","version":1,"parameters":...}`. Use `"version":2` for general clone, heal, inpaint, or liquify operations and version 3 for strand paths. Omitted versions still use version 1. Update a saved operation with version 2 after reviewing its original result if you want to upgrade that operation. Add it with `op add PHOTO --parameters FILE --expect-revision REV --request-id KEY`. Update the same operation ID with `op update PHOTO OP --parameters FILE`, or change its strength or enabled state without replacing the recipe. Keep the UUID of an edited stroke and remove it from the list to delete it. Use a shared optional `group` UUID to associate operations. Undo and redo select complete photo revisions.
+Use `schema adjustment` for the complete operation object, `schema retouch` for the tools and `retouch --help` for inspection and blemish commands. A retouch operation uses `{"type":"retouch","parameters":...}`. Add it with `op add PHOTO --parameters FILE --expect-revision REV --request-id KEY`. Update the same operation ID with `op update PHOTO OP --parameters FILE`, or change its strength or enabled state without replacing the recipe. Keep the UUID of an edited stroke and remove it from the list to delete it. Use a shared optional `group` UUID to associate operations. Undo and redo select complete photo revisions.
 
 Retouching runs on the oriented source grid before lens correction, crop and projective transforms. Coordinates are pixel edges with centers at `(x + 0.5, y + 0.5)`. A stroke has a UUID, `path` points with optional `pressure`, and a `brush` with `radius`, optional `hardness`, `opacity`, `flow` and `spacing`. Radius is in source pixels. Spacing is a fraction of radius. Pressure, hardness, opacity, flow and stroke/operation strengths use 0–1. A stroke can be disabled with `enabled:false`.
 
@@ -372,13 +389,13 @@ Resolve a subject and the intended skin region, then review its mask. Supply `ma
 | `heal` | Uses the clone stroke format. It matches donor color to the visible destination boundary and transfers local detail. Use a carefully chosen point and a narrow path for hair strands. `{"type":"auto","search_radius":40}` is available for small spots using the input and a verified mask. It checks candidate footprints against the same coverage and protection as the destination. Review the donor overlay and ranked candidates. |
 | `inpaint` | Supply `strokes` with radii of 0.5–8 pixels. This reconstructs a small smooth area using the visible pixels around the path. Transparency, strong boundaries and non-convergence require review. Use checked donor healing for detailed texture. |
 | `dodge`, `burn` | Use a positive `ev` up to 4, `strokes` or a mask, and an optional soft `luminance:[low,high]` gate in linear Rec.2020 luminance. Use an empty stroke array for mask-only work. Positive EV rolls off in highlights. |
-| `frequency` | `settings` includes `radius` (1–64 source px), `smoothing` (0–1, default 0), `texture` (0–2, default 1), and signed `low_oklab` offsets. Low frequencies are edge-aware. The signed residual carries the fine texture. With defaults, recombination is bit-exact in the working raster. Use the low and high views to choose the scale at native resolution. |
-| `skin` | Supply `correction` with `type` such as `harmonize_v2`, `chroma_match`, `redness_reduce`, `tone_even`, `texture_recover`, `smooth`, `brighten` or `saturation`. For chroma matching, use a local `region` reference mask, a `named_sample` (from any supported photo or reference asset), or explicit `oklab` statistics. This control limits the chroma shift and holds linear luminance. Give each independently lit skin region its own mask and strength. |
+| `frequency` | Adaptive tone and texture control with independent radii, residual, recovery and low-band settings. Use `fixed_frequency` for a prescribed split and signed detail gain |
+| `skin` | Supply `correction` with `type` such as `harmonize`, `chroma_match`, `redness_reduce`, `brighten` or `saturation`. For chroma matching, use a local `region` reference mask, a `named_sample` (from any supported photo or reference asset), or explicit `oklab` statistics. This control limits the chroma shift and holds linear luminance. Give each independently lit skin region its own mask and strength. |
 | `liquify` | Ordered `strokes` contain a `mode` and `stroke`. Push uses a path or a single point with an explicit forward `vector`. Pinch and bulge can use points or paths. Restore and smooth edit the preceding field within this operation. Set `max_displacement` in source pixels and review the field. Version 2 also accepts `constraints.anchors` and `constraints.lines` to pin points and line segments. |
 
 Version 2 clone uses bounded bicubic interpolation on opaque subpixel samples. Heal uses aligned donor gradients and a screened correction from intact destination boundary samples. Non-aligned heal fits a local color and lighting correction for each dab. Version 2 inpaint uses harmonic reconstruction in smooth areas and can continue an observed edge or line when visible samples agree on both sides of a narrow repair.
 
-Give a version 2 clone or heal `parameters.donor_masks` to specify a separate verified selection, exclusions and protection on the donor photo and stage. Destination `masks` govern which pixels can change. Automatic healing without `donor_masks` uses the destination selection for donors too. It searches one-point spots up to a 48 px radius. Use a donor selection limited to matching skin, hair, clothing or background, and protect marks and features in both selections as needed. Manual donors use the same point coordinates and transforms, and respect any explicit donor selection.
+Give a clone or heal `parameters.donor_masks` to specify a separate verified selection, exclusions and protection on the donor photo and stage. Destination `masks` govern which pixels can change. Automatic healing without `donor_masks` uses the destination selection for donors too. It searches one-point spots up to a 48 px radius. Use a donor selection limited to matching skin, hair, clothing or background, and protect marks and features in both selections as needed. Manual donors use the same point coordinates and transforms, and respect any explicit donor selection.
 
 For a revision-backed clone or heal, choose a donor revision on the native grid. Active clone and heal edits in that revision must draw from their own input. Its texture recovery can use detail from the same operation. If the donor uses an original, reference, or saved revision for a repair, or uses pinned recovery, export the desired donor revision at native resolution. Import the export with `references import FILE` and use the returned reference UUID as the donor.
 
@@ -390,9 +407,9 @@ openretouch --json --project session.orp retouch inspect PHOTO OP --revision REV
 openretouch --json --project session.orp retouch inspect PHOTO OP --revision REV --view effect --roi 830,520,640,480 -o effect.png
 ```
 
-For version 2 repairs, `retouch report` includes ranked candidates with coordinates, measured match components, selection and rejection reasons, and per-stroke `repair_issues` with source bounds. Use `--view donors` on same-photo donors for their anchors and the destination overlay. `--view repair-boundary` maps the increase in local boundary gradient, while `--view repair-seams` highlights suspected seams in the result. The report includes interior gradient measurements and donor reuse. These are review signals. A skipped stroke or pixel leaves its input intact and appears in R9 review. You can change its donor, edit its stroke or masks, or prepare a pinned external patch for the unresolved area.
+`retouch report` includes ranked candidates with coordinates, measured match components, selection and rejection reasons, and per-stroke `repair_issues` with source bounds. Use `--view donors` on same-photo donors for their anchors and the destination overlay. `--view repair-boundary` maps the increase in local boundary gradient, while `--view repair-seams` highlights suspected seams in the result. The report includes interior gradient measurements and donor reuse. These are review signals. A skipped stroke or pixel leaves its input intact and appears in batch review. You can change its donor, edit its stroke or masks, or prepare a pinned external patch for the unresolved area.
 
-For a manual version 2 push with a single point, place the brush at the desired destination and supply the forward `vector` from the source landmark to that destination. The report includes the requested and measured destination after the full composed field for each such control. Brush and operation strength scale authored motion, and the final geometry depends on all strokes and protections. A 20% strength control has no fixed relationship to contour width. Angle a path along the intended movement, or use separate single-point strokes with stable UUIDs. Keep nearby compatible strokes in one operation for a single image resample. The solver scales unsafe candidate regions independently and reports the applied scales, sample conflicts, principal stretch, and requested controls that missed their destinations. It rejects a region if it cannot construct a usable field. Prior version 1 projects retain their original sampler and qualification rules.
+For a manual push with a single point, place the brush at the desired destination and supply the forward `vector` from the source landmark to that destination. The report includes the requested and measured destination after the full composed field for each such control. Brush and operation strength scale authored motion, and the final geometry depends on all strokes and protections. A 20% strength control has no fixed relationship to contour width. Angle a path along the intended movement, or use separate single-point strokes with stable UUIDs. Keep nearby compatible strokes in one operation for a single image resample. The solver scales unsafe candidate regions independently and reports the applied scales, sample conflicts, principal stretch, and requested controls that missed their destinations. It rejects a region if it cannot construct a usable field.
 
 For a qualified arm contour, use `schema upper-arm-reshape` and `retouch upper-arm PHOTO FILE --expect-revision REV`. Confirm the subject's anatomical side and verify the visible contour at native resolution. Supply the subject UUID, side, one to five confirmed contour points, inward distance in source pixels, brush radius, and a reviewed transition mask. Protect attachments, straps, jewelry, nearby people and background lines. Choose a different contour or stop when a landmark is occluded, when another subject overlaps the influence, or when the exposed background would need hidden detail. The command records standard editable push strokes, runs the same deformation checks as manual liquify, and reports actual contour movement and joint motion. Use `--view landmarks` to see authored contour points in red, measured positions in green, and joint anchors in blue.
 
@@ -426,13 +443,13 @@ Run `retouch hair review SET decisions.json` with decisions such as the one belo
 ]
 ```
 
-Run `retouch hair repair SET repairs.json --expect-revision REV` on the reviewed input. Pass only the accepted IDs you intend to repair. Each entry accepts a `method` of `inpaint`, `heal` or `clone`. Use a point donor for clone, a point or `{"type":"auto","search_radius":32}` for heal, and omit donors for inpaint. Supply a separate, matching `donor_masks` region for heal or clone when the donor coverage differs from the destination. Override `masks` to adjust the target, protections or exclusions per strand. Strength and softness independently range from 0 to 1. They default to 1 and 0.25. The command saves each repair as a version 3 operation with its own editable strength and enabled state. An edit earlier in the revision can change the input to a later strand repair, so review both when they interact.
+Run `retouch hair repair SET repairs.json --expect-revision REV` on the reviewed input. Pass only the accepted IDs you intend to repair. Each entry accepts a `method` of `inpaint`, `heal` or `clone`. Use a point donor for clone, a point or `{"type":"auto","search_radius":32}` for heal, and omit donors for inpaint. Supply a separate, matching `donor_masks` region for heal or clone when the donor coverage differs from the destination. Override `masks` to adjust the target, protections or exclusions per strand. Strength and softness independently range from 0 to 1. They default to 1 and 0.25. The command saves each repair as a strand-mode operation with its own editable strength and enabled state. An edit earlier in the revision can change the input to a later strand repair, so review both when they interact.
 
 ```json
 [{"candidate":"CANDIDATE_UUID","method":"inpaint","strength":0.85,"softness":0.35}]
 ```
 
-For a manual path use `op add` with a version 3 retouch adjustment using the existing clone, heal or inpaint recipe. Give each brush point an optional `radius` in source pixels. Set the brush radius to the largest local radius, up to 8 px, and use point pressure to control strength independently. Candidate-based repairs add a one-pixel feathering allowance around the estimated half-width. Inpaint estimates the visible surface from compatible samples across the stroke. Use healing or cloning with a matching donor for directional texture. Automatic healing evaluates the translated path along several points before testing the full donor footprint. A repair with insufficient evidence reports `repair_issues` and leaves that stroke's input pixels intact.
+For a manual path use `op add` with `parameters.mode:"strand"` in a clone, heal or inpaint recipe. Give each brush point an optional `radius` in source pixels. Set the brush radius to the largest local radius, up to 8 px, and use point pressure to control strength independently. Candidate-based repairs add a one-pixel feathering allowance around the estimated half-width. Inpaint estimates the visible surface from compatible samples across the stroke. Use healing or cloning with a matching donor for directional texture. Automatic healing evaluates the translated path along several points before testing the full donor footprint. A repair with insufficient evidence reports `repair_issues` and leaves that stroke's input pixels intact.
 
 Inspect `retouch report PHOTO OP` followed by native `retouch inspect` views `compare`, `effect`, `difference`, `donors`, `repair-boundary`, `repair-seams`, `hair-residual`, and `hair-direction`. Use the last two to locate surviving ridges and changes across local gradients. In `review batch`, `hair_residual`, `hair_direction_discontinuity`, and `healing_artifact` are visual findings. Confirmed hard-protection and outside-support changes have their own checks. If a local repair needs details absent from the current photograph, use the [external patch workflow](#integrate-an-external-image-edit) to export the pinned crop, context and masks, then compare and apply an independently prepared result.
 
@@ -440,7 +457,7 @@ Use `schema detect-flyaways`, `schema flyaway-decisions`, `schema flyaway-repair
 
 ### Refine skin texture
 
-Use `correction.type:"refine_texture_v2"` on a reviewed skin mask, or choose `tool:"frequency_v2"` for a frequency-separation slot with the same controls. Both are explicit upgrades. Saved `frequency`, `smooth`, `tone_even`, `texture_recover`, `dodge`, and `burn` recipes continue to use their original algorithms. Use `schema retouch` and `schema retouch-report` for the JSON contracts.
+Use `tool:"frequency"` on a reviewed skin mask for adaptive texture refinement. Use `fixed_frequency` when you need a fixed split radius, direct low-band OKLab offsets or explicit high-band gain. Set `luminance_only:true` to smooth only the luminance of the low band. Use `schema retouch` and `schema retouch-report` for the JSON contracts.
 
 ```json
 {
@@ -452,17 +469,14 @@ Use `correction.type:"refine_texture_v2"` on a reviewed skin mask, or choose `to
     ]
   },
   "parameters": {
-    "tool": "skin",
-    "correction": {
-      "type": "refine_texture_v2",
-      "settings": {
-        "smoothing": 0.35,
-        "texture_preservation": 0.9,
-        "micro_tone": 0.15,
-        "max_correction_ev": 0.12,
-        "edge_protection": 0.8,
-        "transition": 4
-      }
+    "tool": "frequency",
+    "settings": {
+      "smoothing": 0.35,
+      "texture_preservation": 0.9,
+      "micro_tone": 0.15,
+      "max_correction_ev": 0.12,
+      "edge_protection": 0.8,
+      "transition": 4
     }
   }
 }
@@ -478,17 +492,17 @@ Use `correction.type:"refine_texture_v2"` on a reviewed skin mask, or choose `to
 | `max_correction_ev`, `edge_protection`, `transition` | The local luminance cap is 0–0.5 stops (default 0.12). Edge protection (0–1, default 0.8) guards strong edges. Transition (0–32 native pixels, default 4) tapers the effect inward at mask holes and strong edges. |
 | `low_oklab` | Optional explicit low-band color offset, up to ±0.25 per channel. Default is zero. Use the separate harmonization operation for skin color matching. |
 
-Use R8-refined masks, manual mask edits and hard protection for eyes, lashes, brows, makeup, lips, hair, natural marks, jewelry, clothing and other subjects. For adjacent areas that need different strengths, give the masks soft overlapping transitions or use one combined target where the same treatment applies. For a portable recipe, bind mask roles per photo and leave out the photo-specific recovery source. Presets scale explicitly authored radii and transition by the existing target-size convention. Omitted radii still use automatic sizing at render time. Use separate overrides for photo-specific treatment, including pinned recovery.
+Use refined masks, manual mask edits and hard protection for eyes, lashes, brows, makeup, lips, hair, natural marks, jewelry, clothing and other subjects. For adjacent areas that need different strengths, give the masks soft overlapping transitions or use one combined target where the same treatment applies. For a portable recipe, bind mask roles per photo and leave out the photo-specific recovery source. Presets scale explicitly authored radii and transition by the existing target-size convention. Omitted radii still use automatic sizing at render time. Use separate overrides for photo-specific treatment, including pinned recovery.
 
 For pinned recovery, set `recovery_source` to `{"revision":"REV_UUID","operation":"OP_UUID"}`. Choose the saved revision containing the earlier retouch operation on this photo. OpenRetouch samples the stage immediately before that operation. It must share the current input’s native grid and deformation. If that stage already uses a historical clone or heal donor or pinned recovery, choose an earlier compatible operation.
 
-Run `retouch report PHOTO OP --revision REV` for `texture.algorithm_version`, requested settings, effective strength, the three native radii, the transition width and the recovery input stage key. Use `retouch inspect PHOTO OP --revision REV --roi X,Y,W,H --view VIEW -o NEW.png` for these views.
+Run `retouch report PHOTO OP --revision REV` for requested settings, effective strength, the three native radii, the transition width and the recovery input stage key. Use `retouch inspect PHOTO OP --revision REV --roi X,Y,W,H --view VIEW -o NEW.png` for these views.
 
 | View | What to inspect |
 | --- | --- |
 | `compare`, `low-frequency`, `high-frequency` | Native input and output and the input bands. The high-frequency PNG is a signed preview centered at 0.18 linear with 2× gain. Band PNGs are display artifacts. The working bands recombine within `2 × f32::EPSILON × max(1, abs(input), abs(low))` per linear RGB channel. A neutral edit is bit-exact. |
 | `effect`, `smoothing-mask`, `luminance-difference` | Effective edit coverage, the applied smoothing weight, and signed luminance change. Red is brighter and blue is darker. |
-| `texture-loss`, `over-retouch` | Local fine-detail loss and locations with a substantial loss under the same 5 × 5 test used by R9 review. Compare the marked regions with the native input to distinguish pores, noise and makeup. |
+| `texture-loss`, `over-retouch` | Local fine-detail loss and locations with a substantial loss under the 5 × 5 test used by batch review. Compare the marked regions with the native input to distinguish pores, noise and makeup. |
 | `dodge-proposal`, `burn-proposal` | Separate candidate masks stored in alpha. Choose PNG or TIFF. Each mask uses the maximum correction in stops as full coverage and is available with `micro_tone:0`. Proposals are derived from the input and operation strength. |
 
 Render the proposal at 16 bits after setting the operation to the intended strength.
@@ -502,7 +516,7 @@ Use `masks resolve` with `type:"import"` and `channel:"alpha"` for a full native
 
 ### Harmonize skin color
 
-Use `correction.type:"harmonize_v2"` for a spatial color correction on a reviewed skin mask. The saved `chroma_match` and other existing correction types retain their version 1 behavior. Work on one subject at a time. Use separately reviewed masks and references for differently lit areas of the face, neck, chest, shoulders, or arms. For adjacent areas under similar light, use one combined mask to avoid fading each side of a shared border. Refine the mask before adding the operation, and apply hard protection wherever makeup, straps, jewelry, hair or another person must remain exact.
+Use `correction.type:"harmonize"` for a spatial color correction on a reviewed skin mask. Use `chroma_match` when you need a uniform, luminance-preserving shift to an explicit OKLab color anchor. Work on one subject at a time. Use separately reviewed masks and references for differently lit areas of the face, neck, chest, shoulders, or arms. For adjacent areas under similar light, use one combined mask to avoid fading each side of a shared border. Refine the mask before adding the operation, and apply hard protection wherever makeup, straps, jewelry, hair or another person must remain exact.
 
 ```json
 {
@@ -514,7 +528,7 @@ Use `correction.type:"harmonize_v2"` for a spatial color correction on a reviewe
   "parameters": {
     "tool": "skin",
     "correction": {
-      "type": "harmonize_v2",
+      "type": "harmonize",
       "settings": {
         "references": [
           {"source": {"type": "region", "masks": {"target": "CHEEK_MASK_UUID"}}, "weight": 0.75},
@@ -577,7 +591,7 @@ Use 1–5 well-separated contour points and an 8–512 px brush radius. Set `inw
 
 Run `retouch report PHOTO OP --revision REV` and read `warp.anatomy` for measured motion in source pixels. When the points define a cross section, `warp.anatomy.width` includes before and after widths and requested and achieved changes in pixels and percent. Check `warp.refinement.unresolved_contour_points` for zero-based indices that missed the requested motion by more than 5% or 0.05 px, whichever is larger. Review the full image with `inspect compare`, and use `retouch inspect` with a native ROI and the `landmarks`, `grid`, `protection`, `constraints`, and `silhouette` views. In the silhouette view, red is the original model boundary, green is its warped location, and yellow marks overlap. A protection mask fixes hair, seams, straps or background geometry where required. Clothing inside allowed support can move with the contour.
 
-Use `--view exposed-background` to locate model-estimated newly exposed pixels in orange. For a small verified region on the reshaped canvas, author narrow version 2 inpaint strokes with a hard-bounded target. `retouch repair-exposure PHOTO FILE --expect-revision REV` accepts the immediate semantic liquify operation as `reshape`, the authored `strokes`, and `masks` on the current native stage. Inpaint can interpolate suitable observed color gradients and continue visible lines. Its reconstructed pixels are spatial estimates. Check `repair_issues` and `--view unresolved-repair` for skipped pixels. If all requested samples fail, the existing reshape stays current. For a complex texture or remaining region, use reviewed R13 donor healing or the existing R5 `external prepare` workflow.
+Use `--view exposed-background` to locate model-estimated newly exposed pixels in orange. For a small verified region on the reshaped canvas, author narrow inpaint strokes with a hard-bounded target. `retouch repair-exposure PHOTO FILE --expect-revision REV` accepts the immediate semantic liquify operation as `reshape`, the authored `strokes`, and `masks` on the current native stage. Inpaint can interpolate suitable observed color gradients and continue visible lines. Its reconstructed pixels are spatial estimates. Check `repair_issues` and `--view unresolved-repair` for skipped pixels. If all requested samples fail, the existing reshape stays current. For a complex texture or remaining region, use reviewed donor healing or the `external prepare` workflow.
 
 For reusable color and texture recipes, use the existing semantic preset format with a retouch adjustment and role-based `semantic` selectors. Omit photo-specific `masks` inside the preset. The synchronizer builds masks per photo and scales an authored filter radius relative to a 1,000 px short side of the target mask bounds. Safe presets include portable skin settings, frequency separation and mask-only dodge or burn. Author clone coordinates, spot repairs and deformation separately per photo. Reapplying a preset preserves photo overrides and stable slots.
 
@@ -598,7 +612,7 @@ openretouch --project session.orp inspect image PHOTO --max-edge 1200 -o preview
 openretouch --project session.orp op exposure PHOTO --ev 0.5
 openretouch --project session.orp inspect compare PHOTO -o before-after.png
 openretouch --project session.orp history undo PHOTO
-openretouch --project session.orp project open
+openretouch --project session.orp project info
 openretouch --project session.orp export PHOTO -o final.tiff --profile display-p3 --metadata camera
 ```
 
@@ -638,11 +652,11 @@ A masked tone, skin or frequency operation can inherit coverage intent from a re
 
 Evidence PNGs show the original, operation input, effective weight with hard protection marked in red, immediate operation output, amplified difference and final revision. Each panel covers the same area. Batch evidence fits panels within 360 pixels by default. Use `--native` for batch evidence or `review inspect` for a native crop of one finding. `--context` adds surrounding native pixels. Use the panel mappings to relate an annotated pixel to the orientation-corrected source. A final crop with integer translation preserves exact pixels. Rotated or perspective-corrected views can be resampled onto the operation grid. A nonlinear retouch warp can make original or final correspondence unavailable. A missing dependency in a later edit, such as a patch asset, can make the final panel unavailable while the operation panels are still usable. See the artifact's `limitations` before comparing panels.
 
-Review reads the saved edits and can write disposable measurements and requested PNG evidence. Open an older project with the current `project open` first if its schema requires an upgrade. It leaves revision pointers, job records and catalog acceptance unchanged. Use the same intent file when inspecting a finding from an explicit-intent batch. After an edit, re-run review at the new revision with `--photo PHOTO --operation OP --roi X,Y,W,H` to focus the result on that source region. The ROI returns findings with a verified source region that intersects the crop. Omit it to see findings that lack a reliable source mapping, such as those after Liquify. The detector can recheck a broader operation when dependency changes affect the whole input.
+Review reads the saved edits and can write disposable measurements and requested PNG evidence. Open an older project with the current `project info` first if its schema requires an upgrade. It leaves revision pointers, job records and catalog acceptance unchanged. Use the same intent file when inspecting a finding from an explicit-intent batch. After an edit, re-run review at the new revision with `--photo PHOTO --operation OP --roi X,Y,W,H` to focus the result on that source region. The ROI returns findings with a verified source region that intersects the crop. Omit it to see findings that lack a reliable source mapping, such as those after Liquify. The detector can recheck a broader operation when dependency changes affect the whole input.
 
 Review checks pinned texture source masks when it first scans the operation and when it reuses measurements. A missing or corrupt mask can appear as `invalid_project` in `photos[].operations[].error.code`. Restore the original mask asset from a verified project backup. To use a replacement in a pinned source, save a new source revision with the replacement and update `recovery_source` to point to that revision and operation. For a mask used directly by the reviewed operation or intent, update that operation or intent. A prior finding can still be inspected from the saved revision that produced it. Use the existing mask, operation and external patch commands to make corrections.
 
-`schema review-intent`, `schema review-report` and `schema review-finding` describe the JSON. The controlled cases and timings are in the [R9 validation](ARCHITECTURE.md#r9-batch-visual-review).
+`schema review-intent`, `schema review-report` and `schema review-finding` describe the JSON. The [benchmark guide](ARCHITECTURE.md#r7-photographic-quality-benchmark) describes the controlled validation cases.
 
 ## Agent protocol
 
@@ -688,7 +702,7 @@ OPENRETOUCH_MEMORY_MIB=64 openretouch --project session.orp inspect roi PHOTO \
 Use a native edit when it solves the problem. For a difficult detail or a different processing technique, prepare inputs in OpenRetouch, run the chosen tool independently and import its result. The [executable example](../examples/external-workflow.sh) exchanges PNGs with ImageMagick. The same commands accept output from a script, editor or image model.
 
 1. Run `schema external-request`. A preparation can identify the original, current or saved revision. Omit `stage` for the final rendered result, use 0 for the developed source, or specify the number of operations to include. Omit both `crop` and `masks` for the full native stage. Provide a stage-pixel `crop` to specify a region or provide `masks` to use the effective target bounds. Optional `padding` expands the crop and clips it at the image edges.
-2. Run `external prepare REQUEST.json --request-id KEY`. Inspect `external show PREPARATION` and open the prepared image, grayscale masks and references from their checksummed paths relative to the project. Default output is tagged 16-bit sRGB PNG with metadata stripped. Use `format: "tiff"` and standard output options for TIFF, a different color profile, or a different bit depth. The exported mask PNGs are 16-bit grayscale with white as coverage. The effective mask combines target, exclusions and protection according to the stored R3 rules. The manifest also lists the individual masks by role. The prepared image includes context. Its effective mask shows where editing is permitted.
+2. Run `external prepare REQUEST.json --request-id KEY`. Inspect `external show PREPARATION` and open the prepared image, grayscale masks and references from their checksummed paths relative to the project. Default output is tagged 16-bit sRGB PNG with metadata stripped. Use `format: "tiff"` and standard output options for TIFF, a different color profile, or a different bit depth. The exported mask PNGs are 16-bit grayscale with white as coverage. The effective mask combines target, exclusions and protection according to the stored mask rules. The manifest also lists the individual masks by role. The prepared image includes context. Its effective mask shows where editing is permitted.
 3. Pass those files to the tool you choose. Keep their original coordinate relationship or record the conversion. The preparation manifest records the stage size, crop, source-oriented mapping, color information, source checksum and revision. The mapping uses the same projective and lens conventions as other OpenRetouch artifacts. Liquify has its own stage transform identity, so use its rendered grid for edits made after reshaping.
 4. Run `schema import-external` and `external import IMPORT.json --request-id KEY` for each candidate. The JSON requires `preparation` and `path`. JPEG, PNG, TIFF and supported HEIC images are accepted. OpenRetouch uses the embedded profile and orientation, preserves alpha and stores the normalized pixels in the project. By default the whole candidate maps to the prepared crop. Use `content` to select a rectangle of its oriented pixels and `placement` to select the destination rectangle in the prepared stage grid. The destination must fit the prepared crop. Prepare the whole image when the result can cover the full frame. An optional `label` helps identify results.
 5. Compare with `external compare PREPARATION` at 100% zoom. Use `--candidate UUID` for selected alternatives, `--view context` for the full photograph, `--view masks` for target and protection, `--view difference` for luminance changes, and `--view diagnostics` for luminance, chromatic and texture differences. The returned panel mappings locate each panel on the source. Changed bounds and placement are reported in native stage pixels. Outside-mask and hard-protection counts are deterministic. Boundary brightness and detail differences are visual-quality indicators. Check seams, texture and alignment in the native images.
@@ -724,14 +738,13 @@ Accept a transform by copying `proposals[N].transform` into `blend.alignment` in
 
 ### Composite an aligned patch
 
-New applications that specify `blend.alignment` or `blend.compositing` select external patch version 2 automatically. Set `version: 2` explicitly to use its single-pass resampling with nominal placement. Version 1 remains the default for existing application definitions. Historical revisions use their saved version.
+External applications use single-pass resampling. Omit `blend.alignment` for nominal placement, or supply a reviewed matrix for subpixel registration. Compositing settings are independent of alignment. Migrating a saved patch can change pixels when its return grid differs from placement or its saved alignment leaves transparent samples. Unsupported samples now preserve the underlying photo.
 
 ```json
 {
   "preparation": "PREPARATION_UUID",
   "candidate": "CANDIDATE_UUID",
   "expected_revision": "REVISION_UUID",
-  "version": 2,
   "blend": {
     "alignment": {"matrix": [[0.8166, 0, 1.2], [0, 0.8166, -0.4]]},
     "compositing": {

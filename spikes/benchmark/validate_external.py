@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare external patch registration and compositing with the fixed R7 and pre-R17 CLIs."""
+"""Compare external patch quality across current and historical releases."""
 
 import argparse
 import json
@@ -308,13 +308,14 @@ def run_case(directory, label, case, binaries, fixtures, fetch):
         base_placement = np.diag([w / case["grid"][0], h / case["grid"][1]])
         actual = np.c_[base_placement, [0, 0]]
         blend = {"feather_pixels": 2, "luminance_match": .65, "color_match": .45} if case.get("cast") else {"feather_pixels": 2}
-        if variant == "r17":
+        if variant in ("pre-cleanup", "current"):
             registration = cmd.request("register", ("external", "align"), {
                 "preparation": prep["id"], "candidate": candidate["id"], "evidence": True,
             })
             proposal = registration["proposals"][0]
             actual = np.asarray(proposal["transform"]["matrix"])
-            shutil.copy2(project / proposal["evidence"]["artifact"]["path"], directory / "alignment.png")
+            if variant == "current":
+                shutil.copy2(project / proposal["evidence"]["artifact"]["path"], directory / "alignment.png")
             color = {"exposure": 1, "white_balance": 1, "illumination": .55, "local_color": .50} if case.get("cast") else {}
             restore_settings = {"masks": {"target": detail_id}, "strength": .65, "feather_pixels": 5} if case.get("soften") else None
             blend = {"alignment": proposal["transform"], "compositing": {
@@ -326,8 +327,10 @@ def run_case(directory, label, case, binaries, fixtures, fetch):
             if after_probe["current_revision"] != before:
                 raise ValueError("registration advanced the revision")
         definition = {"preparation": prep["id"], "candidate": candidate["id"], "expected_revision": before, "blend": blend}
+        if variant == "pre-cleanup":
+            definition["version"] = 2
         # A failed proposal stays unapplied. The original-placement data above is still measured.
-        if variant == "r17" and registration["status"] in ("ambiguous", "insufficient_context"):
+        if registration and registration["status"] in ("ambiguous", "insufficient_context"):
             event = next(e for e in cmd.events if e["phase"] == "register")
             data["engines"][variant] = {
                 "alignment": alignment_metrics(actual, truth, case),
@@ -350,6 +353,7 @@ def run_case(directory, label, case, binaries, fixtures, fetch):
             "alignment": alignment_metrics(actual, truth, case),
             "composite": measure(native_path),
             "input_pixels_sha256": sha(before_png),
+            "output_pixels_sha256": sha(native_path),
             "native_render": performance,
         }
         if registration:
@@ -367,13 +371,14 @@ def run_case(directory, label, case, binaries, fixtures, fetch):
                     f for f in review["findings"] if f["issue"] in
                     ("external_patch_misalignment", "external_patch_seam")
                 ]
-            if case.get("full"):
+            if variant == "current" and case.get("full"):
                 for view in ("masks", "diagnostics"):
                     evidence = cmd.run(view, "external", "evidence", photo, operation, "--view", view)
                     shutil.copy2(project / evidence["artifact"]["path"], directory / f"{view}.png")
             if case.get("hair_refine") or case.get("soften"):
                 reports["compositing_variants"] = compare_compositing(
-                    cmd, photo, definition, after, operation, case, directory, native_path, measure)
+                    cmd, photo, definition, after, operation, case,
+                    directory if variant == "current" else work, native_path, measure)
         data["engines"][variant] = reports
         outputs["native"][variant.upper()] = native_path
         if case.get("full"):
@@ -394,16 +399,23 @@ def run_case(directory, label, case, binaries, fixtures, fetch):
     return data
 
 def validate_case(case, engines):
-    current = engines["r17"]
+    current = engines["current"]
+    reference = engines.get("pre-cleanup")
     measurements = current.get("composite", {})
     error = current["alignment"]
     if case.get("flat") or case.get("repetitive"):
-        return {"rejects_unqualified_fit": current["reliable_proposal"] is None}
+        checks = {"rejects_unqualified_fit": current["reliable_proposal"] is None}
+        if reference:
+            checks["unchanged_qualification"] = current["status"] == reference["status"]
+        return checks
     checks = {
         "correct_global_model": error["max_probe_error_px"] < 1.5,
         "protected_pixels": measurements.get("changed_protected") == 0,
         "outside_support_pixels": measurements.get("changed_outside_support") == 0,
     }
+    if reference:
+        checks["unchanged_qualification"] = current["status"] == reference["status"]
+        checks["exact_pre_cleanup_output"] = current["output_pixels_sha256"] == reference["output_pixels_sha256"]
     if case.get("local"):
         found = {f["issue"] for f in current["batch_review_findings"]}
         checks["review_reports_alignment_and_seams"] = {"external_patch_misalignment", "external_patch_seam"} <= found
@@ -424,7 +436,8 @@ def validate_case(case, engines):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--r7", type=Path, required=True)
-    parser.add_argument("--previous", type=Path, required=True)
+    parser.add_argument("--previous", type=Path, required=True, help="Release before external registration (0.13.0)")
+    parser.add_argument("--pre-cleanup", type=Path, help="Qualified external registration release (0.14.0)")
     parser.add_argument("--cli", type=Path, required=True)
     parser.add_argument("--fixtures", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
@@ -434,7 +447,7 @@ def main():
     args.output = args.output.resolve()
     args.output.mkdir(parents=True)
     binaries = {name: path.resolve(strict=True) for name, path in (
-        ("r7", args.r7), ("previous", args.previous), ("r17", args.cli))}
+        ("r7", args.r7), ("previous", args.previous), ("pre-cleanup", args.pre_cleanup), ("current", args.cli)) if path}
     report = {"binaries": {name: sha(path) for name, path in binaries.items()}, "cases": {}}
     for label in args.case or CASES:
         directory = args.output / label

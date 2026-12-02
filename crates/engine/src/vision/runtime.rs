@@ -398,8 +398,11 @@ fn load_grid(file: &Path, len: usize) -> Result<(Vec<f32>, Vec<u8>)> {
         return Err(failure("unexpected vision evidence byte count"));
     }
     let values: Vec<f32> = bytes
-        .chunks_exact(4)
-        .map(|v| f32::from_le_bytes(v.try_into().expect("four bytes")))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .copied()
+        .map(f32::from_le_bytes)
         .collect();
     if values.iter().any(|v| !v.is_finite()) {
         return Err(failure("non-finite vision output"));

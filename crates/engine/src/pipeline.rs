@@ -303,7 +303,6 @@ pub(crate) fn crop_mapping(
 
 fn apply_photographic(
     raster: &mut Raster,
-    version: u32,
     parameters: &Photographic,
     strength: f64,
     weights: Option<&[f32]>,
@@ -315,7 +314,7 @@ fn apply_photographic(
             if weights.is_some() { 36 } else { 32 },
         )?;
     }
-    adjustment::apply(raster, version, parameters, strength as f32, weights);
+    adjustment::apply(raster, parameters, strength as f32, weights);
     Ok(())
 }
 
@@ -602,37 +601,17 @@ impl Project {
                         parameters.resample,
                     )?;
                 }
-                Adjustment::Photographic {
-                    version,
-                    parameters,
-                    mask,
-                } => {
+                Adjustment::Photographic { parameters, mask } => {
                     let weights = mask
                         .as_ref()
                         .map(|mask| photographic_mask_weights(mask, &raster, previous.geometry))
                         .transpose()?;
-                    apply_photographic(
-                        &mut raster,
-                        *version,
-                        parameters,
-                        strength,
-                        weights.as_deref(),
-                    )?;
+                    apply_photographic(&mut raster, parameters, strength, weights.as_deref())?;
                 }
-                Adjustment::Localized {
-                    version,
-                    parameters,
-                    masks,
-                } => {
+                Adjustment::Localized { parameters, masks } => {
                     let weights =
                         crate::selection::sample_local(self, &raster, previous.geometry, masks)?;
-                    apply_photographic(
-                        &mut raster,
-                        *version,
-                        parameters,
-                        strength,
-                        Some(&weights),
-                    )?;
+                    apply_photographic(&mut raster, parameters, strength, Some(&weights))?;
                 }
                 Adjustment::Retouch { .. } => {
                     crate::retouch::apply(self, photo, &mut raster, op, strength)?;

@@ -26,8 +26,8 @@ pub(super) fn tonal_mask(op: &Operation) -> bool {
             | Adjustment::Photographic { mask: Some(_), .. }
             | Adjustment::Retouch {
                 parameters: Retouch::Skin { .. }
-                    | Retouch::Frequency { .. }
-                    | Retouch::FrequencyV2 { .. },
+                    | Retouch::FixedFrequency { .. }
+                    | Retouch::Frequency { .. },
                 ..
             }
     )
@@ -76,11 +76,7 @@ fn issues(op: &Operation) -> &'static [ReviewIssue] {
             ExternalPatchSeam,
             ExternalPatchMisalignment,
         ],
-        Adjustment::Retouch {
-            version: 3,
-            parameters,
-            ..
-        } if parameters.is_repair() => &[
+        Adjustment::Retouch { parameters, .. } if parameters.is_strand_repair() => &[
             ProtectionViolation,
             OutsideMaskChange,
             HealingArtifact,
@@ -89,7 +85,7 @@ fn issues(op: &Operation) -> &'static [ReviewIssue] {
         ],
         Adjustment::Retouch { parameters, .. } => match parameters {
             Retouch::Liquify { .. } => &[ProtectionViolation, GeometricDeformation],
-            Retouch::Skin { .. } | Retouch::Frequency { .. } | Retouch::FrequencyV2 { .. } => &[
+            Retouch::Skin { .. } | Retouch::FixedFrequency { .. } | Retouch::Frequency { .. } => &[
                 ProtectionViolation,
                 OutsideMaskChange,
                 MaskBoundaryLeakage,
@@ -346,28 +342,22 @@ pub(super) fn frame(
     let mut warp = None;
     let strength = review.revision.graph.operation_strength(review.op) as f32;
     let patch = match &review.op.adjustment {
-        Adjustment::Localized {
-            version,
-            masks,
-            parameters,
-        } => {
+        Adjustment::Localized { masks, parameters } => {
             let weights = selection::sample_local(review.project, &input, stage.geometry, masks)?;
             Some(adjusted_frame(
-                &input, review.op, *version, parameters, strength, weights,
+                &input, review.op, parameters, strength, weights,
             )?)
         }
         Adjustment::Photographic {
-            version,
             parameters,
             mask: Some(mask),
         } => {
             let weights = crate::pipeline::photographic_mask_weights(mask, &input, stage.geometry)?;
             Some(adjusted_frame(
-                &input, review.op, *version, parameters, strength, weights,
+                &input, review.op, parameters, strength, weights,
             )?)
         }
         Adjustment::Photographic {
-            version,
             parameters,
             mask: None,
         } => {
@@ -378,7 +368,7 @@ pub(super) fn frame(
             )?;
             let weights = vec![1.0; input.pixels.len()];
             Some(adjusted_frame(
-                &input, review.op, *version, parameters, strength, weights,
+                &input, review.op, parameters, strength, weights,
             )?)
         }
         Adjustment::ExternalPatch { parameters, .. } => Some(crate::external::patch::review_patch(
@@ -449,7 +439,6 @@ pub(super) fn frame_bytes_per_pixel(op: &Operation) -> u64 {
 fn adjusted_frame(
     input: &Raster,
     op: &Operation,
-    version: u32,
     settings: &Photographic,
     strength: f32,
     mut weights: Vec<f32>,
@@ -460,7 +449,7 @@ fn adjusted_frame(
         width: input.width,
         height: input.height,
     };
-    adjustment::apply(&mut output, version, settings, strength, Some(&weights));
+    adjustment::apply(&mut output, settings, strength, Some(&weights));
     weights.iter_mut().for_each(|weight| *weight *= strength);
     Ok(ReviewPatch {
         area: bounds(input),

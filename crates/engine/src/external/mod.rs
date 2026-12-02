@@ -140,9 +140,41 @@ pub struct ExternalPreparation {
     pub masks: Option<LocalMask>,
     pub candidates: Vec<ExternalCandidate>,
     pub(crate) pinned_input: ExternalAsset,
+    /// Stage identities reissued for equivalent content during an operation migration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) stage_binding: Option<ExternalStageBinding>,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
+pub(crate) struct ExternalStageBinding {
+    stage_key: String,
+    transform_id: String,
+    deformation_key: Option<String>,
 }
 
 impl ExternalPreparation {
+    pub(crate) fn stage_key(&self) -> &str {
+        self.stage_binding
+            .as_ref()
+            .map_or(&self.manifest.stage_key, |stage| &stage.stage_key)
+    }
+
+    pub(crate) fn transform_id(&self) -> &str {
+        self.stage_binding
+            .as_ref()
+            .map_or(&self.manifest.mapping.transform_id, |stage| {
+                &stage.transform_id
+            })
+    }
+
+    pub(crate) fn deformation_key(&self) -> Option<&str> {
+        self.stage_binding
+            .as_ref()
+            .map_or(self.manifest.deformation_key.as_deref(), |stage| {
+                stage.deformation_key.as_deref()
+            })
+    }
+
     pub(crate) fn assets(&self) -> impl Iterator<Item = &ExternalAsset> {
         [
             &self.manifest.image,

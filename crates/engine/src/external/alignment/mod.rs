@@ -624,7 +624,11 @@ impl Project {
             }
             pipeline::crop_mapping(&mut mapping, geometry, placement)?;
         }
-        let nominal = transform::nominal(&external, placement.width, placement.height);
+        let nominal = transform::nominal(
+            (external.width, external.height),
+            placement.width,
+            placement.height,
+        );
         let reg = Registration {
             reference: &reference,
             candidate: &external,

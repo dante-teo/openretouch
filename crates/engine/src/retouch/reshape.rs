@@ -157,38 +157,6 @@ impl AnatomyMeasurement {
     }
 }
 
-pub(super) fn forward_point(source: Point, field: &impl Fn(Point) -> [f32; 2]) -> Result<Point> {
-    let mut guess = source;
-    for _ in 0..24 {
-        let [dx, dy] = field(guess);
-        let next = Point {
-            x: source.x - f64::from(dx),
-            y: source.y - f64::from(dy),
-        };
-        if distance(next, guess) < 0.0001 {
-            return Ok(next);
-        }
-        guess = Point {
-            x: (guess.x + next.x) * 0.5,
-            y: (guess.y + next.y) * 0.5,
-        };
-    }
-    let [dx, dy] = field(guess);
-    let residual = distance(
-        source,
-        Point {
-            x: guess.x + f64::from(dx),
-            y: guess.y + f64::from(dy),
-        },
-    );
-    if residual > 0.02 || !residual.is_finite() {
-        return Err(review(
-            "cannot resolve forward landmark positions from the accepted field",
-        ));
-    }
-    Ok(guess)
-}
-
 pub(super) fn pose_anchor(subject: &Subject, index: usize) -> Option<Point> {
     subject
         .pose_landmarks
@@ -281,7 +249,6 @@ pub(super) fn qualify_reshape(
 ) -> Result<Operation> {
     let requested = geometry.requested();
     let adjustment = Adjustment::Retouch {
-        version: 2,
         parameters: Retouch::Liquify {
             strokes,
             max_displacement: maximum.unwrap_or(1.7 * requested.abs()),

@@ -6,7 +6,7 @@ use crate::{Point, Result, color::Raster};
 
 use super::{
     Area, Coverage, Patch, Stroke, WarpConstraints, WarpControlMeasurement, WarpDiagnostics,
-    WarpStrokeMeasurement, invalid, review, sample, usable,
+    WarpStrokeMeasurement, invalid, review,
     warp_refine::{self, Pin},
 };
 
@@ -91,35 +91,6 @@ pub(super) fn field_sample(field: &[Vector], area: Area, p: Point) -> Vector {
     })
 }
 
-pub(super) fn transition_width(maximum: f32) -> u32 {
-    ((1.5 * maximum).ceil() as u32 + 5).min(96)
-}
-
-fn protected_transition(coverage: &Coverage, x: u32, y: u32, width: u32) -> f32 {
-    let start = coverage.at(x, y);
-    if start == 0.0 {
-        return 0.0;
-    }
-    let mut w = start;
-    for step in 1..=width as i32 {
-        let feather = super::smooth((step - 1) as f32 / width as f32);
-        for (dx, dy) in [
-            (step, 0),
-            (-step, 0),
-            (0, step),
-            (0, -step),
-            (step, step),
-            (step, -step),
-            (-step, step),
-            (-step, -step),
-        ] {
-            let neighbor = coverage.at((x as i32 + dx) as u32, (y as i32 + dy) as u32);
-            w = w.min(neighbor + (1.0 - neighbor) * feather);
-        }
-    }
-    w
-}
-
 pub(super) fn footprint(coverage: &Coverage, p: Point) -> bool {
     let x = p.x - 0.5;
     let y = p.y - 0.5;
@@ -128,77 +99,6 @@ pub(super) fn footprint(coverage: &Coverage, p: Point) -> bool {
             .into_iter()
             .all(|y| coverage.at(x, y) > 0.0)
     })
-}
-
-fn evaluate(
-    input: &Raster,
-    field: &[Vector],
-    area: Area,
-    coverage: &Coverage,
-    limit: f32,
-) -> Result<WarpDiagnostics> {
-    let mut info = WarpDiagnostics {
-        min_jacobian: 1.0,
-        max_jacobian: 1.0,
-        ..Default::default()
-    };
-    let mut sum = 0.0_f64;
-    for (i, &[dx, dy]) in field.iter().enumerate() {
-        let distance = dx.hypot(dy);
-        if distance == 0.0 {
-            continue;
-        }
-        let (x, y) = area.xy(i);
-        let from = position(x, y, [dx, dy]);
-        if !distance.is_finite()
-            || distance > limit + 1e-4
-            || !usable(from, input)
-            || !footprint(coverage, from)
-        {
-            info.invalid_samples += 1;
-        }
-        info.maximum_displacement = info.maximum_displacement.max(distance);
-        sum += f64::from(distance);
-        info.displaced_pixels += 1;
-    }
-    for y in area.y.saturating_sub(1)..(area.y + area.height).min(input.height - 1) {
-        for x in area.x.saturating_sub(1)..(area.x + area.width).min(input.width - 1) {
-            let [a, b, c, d] = [
-                at(field, area, x, y),
-                at(field, area, x + 1, y),
-                at(field, area, x, y + 1),
-                at(field, area, x + 1, y + 1),
-            ];
-            let horizontal =
-                |start: Vector, end: Vector| [1.0 + end[0] - start[0], end[1] - start[1]];
-            let vertical =
-                |start: Vector, end: Vector| [end[0] - start[0], 1.0 + end[1] - start[1]];
-            for u in [horizontal(a, b), horizontal(c, d)] {
-                for v in [vertical(a, c), vertical(b, d)] {
-                    let jacobian = u[0] * v[1] - u[1] * v[0];
-                    info.min_jacobian = info.min_jacobian.min(jacobian);
-                    info.max_jacobian = info.max_jacobian.max(jacobian);
-                    if !jacobian.is_finite()
-                        || !(0.55..=1.65).contains(&jacobian)
-                        || u[0].hypot(u[1]) > 1.75
-                        || v[0].hypot(v[1]) > 1.75
-                    {
-                        info.invalid_cells += 1;
-                    }
-                }
-            }
-        }
-    }
-    if info.invalid_samples > 0 || info.invalid_cells > 0 {
-        return Err(review(format!(
-            "liquify rejected: {} invalid footprints or displacements, {} invalid cell checks, Jacobian {:.3}–{:.3}; lower strength, broaden falloff or review protection",
-            info.invalid_samples, info.invalid_cells, info.min_jacobian, info.max_jacobian
-        )));
-    }
-    if info.displaced_pixels > 0 {
-        info.mean_displacement = sum / info.displaced_pixels as f64;
-    }
-    Ok(info)
 }
 
 pub(super) fn transition_motion(strokes: &[LiquifyStroke], strength: f32, limit: f32) -> f32 {
@@ -230,7 +130,6 @@ pub(super) fn transition_motion(strokes: &[LiquifyStroke], strength: f32, limit:
 pub(super) struct WarpOptions<'a> {
     pub maximum: f32,
     pub anatomy: Option<&'a super::AnatomyGeometry>,
-    pub refined: bool,
     pub constraints: Option<&'a WarpConstraints>,
 }
 
@@ -245,7 +144,6 @@ pub(super) fn apply(
     let WarpOptions {
         maximum,
         anatomy,
-        refined,
         constraints,
     } = options;
     let size = (input.width, input.height);
@@ -265,30 +163,14 @@ pub(super) fn apply(
                 .flat_map(|c| c.lines.iter().copied().map(Pin::Line)),
         )
         .collect();
-    let refined_protection = refined.then(|| {
-        warp_refine::protection(
-            patch.area,
-            coverage,
-            transition_motion(strokes, strength, maximum),
-            size,
-            &pins,
-        )
-    });
-    let legacy_protection;
-    let protection = if let Some(protection) = &refined_protection {
-        &protection.weights
-    } else {
-        let width = transition_width(maximum);
-        legacy_protection = (0..patch.area.len())
-            .into_par_iter()
-            .map(|i| {
-                let (x, y) = patch.area.xy(i);
-                protected_transition(coverage, x, y, width)
-            })
-            .collect::<Vec<_>>();
-        &legacy_protection
-    };
-    let mut attenuated = refined.then(|| vec![false; patch.area.len()]);
+    let protection = warp_refine::protection(
+        patch.area,
+        coverage,
+        transition_motion(strokes, strength, maximum),
+        size,
+        &pins,
+    );
+    let mut attenuated = vec![false; patch.area.len()];
     let mut measurements = Vec::new();
     let mut regions = Vec::new();
     for item in strokes.iter().filter(|s| s.stroke.active()) {
@@ -296,23 +178,17 @@ pub(super) fn apply(
         let Some(area) = stroke.area(size).and_then(|a| a.intersection(patch.area)) else {
             continue;
         };
-        if refined
-            && matches!(
-                item.mode,
-                LiquifyMode::Push | LiquifyMode::Pinch | LiquifyMode::Bulge | LiquifyMode::Smooth
-            )
-        {
+        if matches!(
+            item.mode,
+            LiquifyMode::Push | LiquifyMode::Pinch | LiquifyMode::Bulge | LiquifyMode::Smooth
+        ) {
             warp_refine::add_region(&mut regions, area, size);
         }
         let dabs = stroke.dabs();
-        let ink = if refined {
-            if item.mode == LiquifyMode::Push {
-                vec![]
-            } else {
-                stroke.rasterize_with(area, size, |dab, p| warp_refine::brush_weight(item, dab, p))
-            }
+        let ink = if item.mode == LiquifyMode::Push {
+            vec![]
         } else {
-            stroke.rasterize(area, size)
+            stroke.rasterize_with(area, size, |dab, p| warp_refine::brush_weight(item, dab, p))
         };
         let mut motion = vec![[0.0; 2]; area.len()];
         if item.mode == LiquifyMode::Push {
@@ -338,11 +214,7 @@ pub(super) fn apply(
                     let (x, y) = part.xy(i);
                     let j = area.index(x, y).unwrap();
                     let p = part.point(i);
-                    let w = if refined {
-                        warp_refine::brush_weight(item, dab, p)
-                    } else {
-                        stroke.dab_weight(dab, p).powf(item.falloff)
-                    };
+                    let w = warp_refine::brush_weight(item, dab, p);
                     motion[j][0] -= dx * w;
                     motion[j][1] -= dy * w;
                 }
@@ -367,11 +239,7 @@ pub(super) fn apply(
                     let (x, y) = part.xy(i);
                     let j = area.index(x, y).unwrap();
                     let p = part.point(i);
-                    let w = if refined {
-                        warp_refine::brush_weight(item, dab, p)
-                    } else {
-                        stroke.dab_weight(dab, p)
-                    };
+                    let w = warp_refine::brush_weight(item, dab, p);
                     weight[j] += w;
                     motion[j][0] += sign * (p.x - dab.point.x) as f32 * w;
                     motion[j][1] += sign * (p.y - dab.point.y) as f32 * w;
@@ -390,7 +258,7 @@ pub(super) fn apply(
         let mut requested_step = 0.0_f32;
         let mut protected_step = 0.0_f32;
         let step_strength = strength * stroke.strength * stroke.brush.opacity;
-        if geometric && let Some(attenuated) = &mut attenuated {
+        if geometric {
             for (i, vector) in motion.iter().enumerate() {
                 let (x, y) = area.xy(i);
                 let j = patch.area.index(x, y).unwrap();
@@ -400,7 +268,7 @@ pub(super) fn apply(
                     strength * ink[i]
                 };
                 let unprotected = vector[0].hypot(vector[1]) * scale;
-                let protected = unprotected * protection[j];
+                let protected = unprotected * protection.weights[j];
                 requested_step = requested_step.max(unprotected);
                 protected_step = protected_step.max(protected);
                 attenuated[j] |= unprotected - protected > 0.001;
@@ -431,10 +299,8 @@ pub(super) fn apply(
             .map(|i| {
                 let (x, y) = area.xy(i);
                 let old = at(&field, patch.area, x, y);
-                let support = protection[patch.area.index(x, y).unwrap()];
-                let w = if !refined {
-                    ink[i].powf(item.falloff) * support * strength
-                } else if item.mode == LiquifyMode::Push {
+                let support = protection.weights[patch.area.index(x, y).unwrap()];
+                let w = if item.mode == LiquifyMode::Push {
                     f32::from(motion[i] != [0.0; 2]) * support * step_strength
                 } else {
                     ink[i] * support * strength
@@ -474,20 +340,16 @@ pub(super) fn apply(
             field[patch.area.index(x, y).unwrap()] = delta;
         }
     }
-    let mut diagnostics = if let Some(protection) = &refined_protection {
-        let count = attenuated.into_iter().flatten().filter(|&v| v).count() as u64;
-        warp_refine::qualify_components(
-            input,
-            &mut field,
-            patch.area,
-            &protection.fixed,
-            maximum,
-            &regions,
-            count,
-        )?
-    } else {
-        evaluate(input, &field, patch.area, coverage, maximum)?
-    };
+    let count = attenuated.into_iter().filter(|&v| v).count() as u64;
+    let mut diagnostics = warp_refine::qualify_components(
+        input,
+        &mut field,
+        patch.area,
+        &protection.fixed,
+        maximum,
+        &regions,
+        count,
+    )?;
     if let Some(refinement) = &mut diagnostics.refinement {
         for measurement in &mut measurements {
             if let Some(control) = &mut measurement.control {
@@ -536,13 +398,9 @@ pub(super) fn apply(
     if let Some(anatomy) = anatomy {
         let inverse = |point| field_sample(&field, patch.area, point);
         let forward = |point| {
-            if refined {
-                warp_refine::forward(point, &inverse).ok_or_else(|| {
-                    review("cannot resolve forward anatomy from the constrained inverse field")
-                })
-            } else {
-                super::reshape::forward_point(point, &inverse)
-            }
+            warp_refine::forward(point, &inverse).ok_or_else(|| {
+                review("cannot resolve forward anatomy from the constrained inverse field")
+            })
         };
         let measurement = anatomy.measure(forward)?;
         if let Some(refinement) = &mut diagnostics.refinement {
@@ -561,11 +419,7 @@ pub(super) fn apply(
             if length > 0.0 {
                 let (x, y) = patch.area.xy(i);
                 let from = position(x, y, delta);
-                *pixel = if let Some(protection) = &refined_protection {
-                    warp_refine::sample_detail(input, &protection.fixed, from)
-                } else {
-                    sample(input, from)
-                };
+                *pixel = warp_refine::sample_detail(input, &protection.fixed, from);
                 *ink = (length / maximum).min(1.0);
             }
         });
@@ -642,7 +496,6 @@ mod tests {
             WarpOptions {
                 maximum: 2.5,
                 anatomy: None,
-                refined: false,
                 constraints: None,
             },
         )
@@ -669,7 +522,6 @@ mod tests {
             WarpOptions {
                 maximum: 2.5,
                 anatomy: None,
-                refined: false,
                 constraints: None,
             },
         )
@@ -720,7 +572,6 @@ mod tests {
                 WarpOptions {
                     maximum: 7.0,
                     anatomy: None,
-                    refined: true,
                     constraints: Some(&constraints),
                 },
             )
@@ -761,30 +612,5 @@ mod tests {
             }
         }
         assert_ne!(all.pixels, right_only.pixels);
-    }
-
-    #[test]
-    fn foldover_is_rejected_even_where_input_bounds_contain_the_footprint() {
-        let area = Area {
-            x: 0,
-            y: 0,
-            width: 6,
-            height: 6,
-        };
-        let input = Raster {
-            width: 6,
-            height: 6,
-            pixels: vec![[0.1, 0.2, 0.3, 1.0]; 36],
-        };
-        let coverage = Coverage {
-            area,
-            weights: vec![1.0; 36],
-        };
-        let mut field = vec![[0.0; 2]; 36];
-        field[14] = [1.2, 0.0];
-        field[15] = [-1.2, 0.0];
-        let failure = evaluate(&input, &field, area, &coverage, 2.0).unwrap_err();
-        assert_eq!(failure.code, crate::ErrorCode::RetouchNeedsReview);
-        assert!(failure.message.contains("0 invalid footprints"));
     }
 }

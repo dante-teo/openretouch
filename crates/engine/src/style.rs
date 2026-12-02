@@ -465,14 +465,12 @@ impl Project {
                             "author retouch settings with semantic targets in a preset, then use styles apply",
                         ));
                     }
-                    Adjustment::Localized { version, parameters, .. }
+                    Adjustment::Localized { parameters, .. }
                     | Adjustment::Photographic {
-                        version,
                         parameters,
                         mask: Some(_),
                     } => (
                         Adjustment::Photographic {
-                            version: *version,
                             parameters: parameters.clone(),
                             mask: None,
                         },

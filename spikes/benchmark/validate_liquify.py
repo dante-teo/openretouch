@@ -1,4 +1,4 @@
-"""Compare native liquify output against R7 and pre-R15 on the same authored controls."""
+"""Compare native liquify output against R7 and R17 on the same authored controls."""
 
 import argparse
 import json
@@ -146,9 +146,11 @@ def evaluate(engine, executable, path, name, case, directory, evidence):
             "path": [point(*center)], "brush": {"radius": radius, "hardness": .3},
         }})
     maximum = max(sum(np.hypot(*v) for _, v in controls) * 1.1, 2)
-    spec = {"type": "retouch", "version": 2 if engine == "r15" else 1,
+    spec = {"type": "retouch",
             "parameters": {"tool": "liquify", "strokes": strokes, "max_displacement": maximum},
             "masks": local}
+    if engine == "r17":
+        spec["version"] = 2
     native = ("inspect", "roi", photo_name, "--x", roi[0], "--y", roi[1], "--width", roi[2],
               "--height", roi[3], "--bits", 16)
     before_png = evidence / f"{name}-{engine}-before.png"
@@ -181,7 +183,7 @@ def evaluate(engine, executable, path, name, case, directory, evidence):
                                      {"requested": controls, "brushes": centers})
     result["timing"] = {entry["phase"]: {k: entry[k] for k in ("seconds", "peak_rss_bytes")}
                         for entry in cli.events if entry["phase"] in ("render-native", "report")}
-    if engine == "r15":
+    if engine == "current":
         cli.run("full-compare", "inspect", "compare", photo_name, "--before", photo["initial_revision"],
                 "--after", revision["id"], "--max-edge", 1000, "-o", evidence / f"{name}-full-compare.png")
         for view in ("displacement", "grid"):
@@ -192,17 +194,17 @@ def evaluate(engine, executable, path, name, case, directory, evidence):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("r7", "pre-r15", "r15", "photos", "output"):
+    for name in ("r7", "r17", "cli", "photos", "output"):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--case", action="append", choices=CASES_TO_REPLAY)
     parser.add_argument("--reference", type=Path, action="append", default=[],
-                        help="Reuse matching R7 and pre-R15 output from a previous comparison JSON")
+                        help="Reuse matching R7 and R17 output from a previous comparison JSON")
     args = parser.parse_args()
     selected = {k: v for k, v in CASES_TO_REPLAY.items() if not args.case or k in args.case}
     evidence = args.output.resolve()
     evidence.mkdir(parents=True)
-    binaries = {label: getattr(args, label.replace("-", "_")).resolve(strict=True)
-                for label in ("r7", "pre-r15", "r15")}
+    binaries = {"r7": args.r7.resolve(strict=True), "r17": args.r17.resolve(strict=True),
+                "current": args.cli.resolve(strict=True)}
     report = {"protocol": 1, "binaries_sha256": {k: sha(v) for k, v in binaries.items()}, "cases": {},
               "measurement_notes": {"native_edge_shift": "Local row-median RGB edge registration",
                                     "detail_ratio": "Local second-difference proxy, affected by both mapping and sampling",
@@ -210,12 +212,12 @@ def main():
     references = {}
     for path in args.reference:
         reference = json.loads(path.read_text())
-        for engine in ("r7", "pre-r15"):
+        for engine in ("r7", "r17"):
             if reference["binaries_sha256"][engine] != report["binaries_sha256"][engine]:
                 raise ValueError(f"Reference binary does not match for {engine}: {path}")
         references.update({k: (path.parent, value) for k, value in reference["cases"].items()})
     failed = False
-    with TemporaryDirectory(prefix="r15-", dir=evidence) as directory:
+    with TemporaryDirectory(prefix="liquify-", dir=evidence) as directory:
         scratch = Path(directory)
         grid(scratch / "grid.png")
 
@@ -235,10 +237,11 @@ def main():
                 if (previous["sha256"] != digest or previous["roi"] != roi
                         or previous.get("recipe", recipe) != recipe
                         or any(previous["engines"][engine]["authored_controls"] != authored
-                               for engine in ("r7", "pre-r15"))):
+                               for engine in ("r7", "r17"))):
                     raise ValueError(f"Reference case does not match the current fixture or controls: {name}")
             if source != "grid.png":
-                record["attribution"] = {k: PHOTOS[source][k] for k in ("source", "author", "license", "license_url")}
+                record["attribution"] = {k: PHOTOS[source][k] for k in ("source", "author", "license", "license_url")
+                                         if k in PHOTOS[source]}
 
             # One unchanged crop and the three engine results at native pixel size.
             center, _ = case[2][0]
@@ -247,8 +250,9 @@ def main():
             w, h = min(160, roi[2]-x0), min(150, roi[3]-y0)
             sheet = Image.new("RGB", (4*w, h+24), "#222222")
             draw = ImageDraw.Draw(sheet)
+            pre_cleanup = None
             for i, (engine, executable) in enumerate(binaries.items()):
-                if reference and engine != "r15":
+                if reference and engine != "current":
                     previous_directory, previous = reference
                     result = previous["engines"][engine]
                     stem = f"{name}-{engine}"
@@ -263,6 +267,12 @@ def main():
                 else:
                     result, before, after = evaluate(engine, executable, path, name, case,
                                                      scratch / f"{name}-{engine}", evidence)
+                if engine == "r17":
+                    pre_cleanup = after
+                if engine == "current":
+                    assert (after is None) == (pre_cleanup is None), name
+                    if after is not None:
+                        np.testing.assert_array_equal(after, pre_cleanup, err_msg=name)
                 record["engines"][engine] = result
                 clip = lambda raster: Image.fromarray((raster[y0:y0+h, x0:x0+w] / 257).round().astype(np.uint8))
                 if i == 0:
@@ -282,12 +292,17 @@ def main():
 
         # Keep render timing and peak RSS independent of other benchmark cases.
         for item in selected.items():
-            name, record = run(item)
+            try:
+                name, record = run(item)
+            except FileNotFoundError as error:
+                name = item[0]
+                record = {"status": "missing_fixture", "error": str(error)}
+                print(f"{name}: {error}", flush=True)
             report["cases"][name] = record
-            r15 = record["engines"]["r15"]
-            failed |= "error" in r15
-            if "measurements" in r15:
-                failed |= any(r15["measurements"][key] != 0 for key in (
+            current = record.get("engines", {}).get("current")
+            failed |= current is None or "error" in current
+            if current and "measurements" in current:
+                failed |= any(current["measurements"][key] != 0 for key in (
                     "changed_hard_protected_pixels", "changed_outside_authored_support_pixels"))
             temporary = save(evidence / "results-next.json", report)
             temporary.replace(evidence / "results.json")

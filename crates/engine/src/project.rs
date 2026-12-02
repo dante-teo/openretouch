@@ -15,7 +15,7 @@ use uuid::Uuid;
 use crate::{color, model::stages, *};
 
 pub(crate) const APPLICATION_ID: u32 = 0x4f52_4554;
-pub(crate) const SCHEMA_VERSION: u32 = 12;
+pub(crate) const SCHEMA_VERSION: u32 = 13;
 pub(crate) const PHOTO_COLUMNS: &str = "id, short_id, name, source_path, mode, asset_hash, rating, flag, source_json, initial, current, raw_json";
 
 const MIGRATIONS: &[&str] = &[
@@ -69,6 +69,7 @@ const MIGRATIONS: &[&str] = &[
          PRIMARY KEY(id, generation));",
     "CREATE TABLE flyaway_sets (id TEXT PRIMARY KEY, photo_id TEXT NOT NULL REFERENCES photos(id), revision_id TEXT NOT NULL REFERENCES revisions(id), record TEXT NOT NULL);
      CREATE INDEX flyaway_sets_revision ON flyaway_sets(photo_id,revision_id);",
+    "-- Marks the consolidated editing-operation format.",
 ];
 
 pub struct Project {
@@ -245,6 +246,9 @@ fn migrate(db: &mut Connection, create: Option<Uuid>) -> Result<()> {
     }
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: u32 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if create.is_none() && version < SCHEMA_VERSION {
+        crate::operation_migration::require_current(&tx)?;
+    }
     for (index, sql) in MIGRATIONS.iter().enumerate().skip(version as usize) {
         tx.execute_batch(sql)?;
         tx.pragma_update(None, "user_version", index as u32 + 1)?;
@@ -539,7 +543,7 @@ impl Project {
         Self::open_with_access(path, true)
     }
 
-    fn open_with_access(path: &Path, read_only: bool) -> Result<Self> {
+    fn locate(path: &Path) -> Result<(PathBuf, PathBuf)> {
         check_suffix(path)?;
         let root = path.canonicalize().map_err(|e| {
             if e.kind() == io::ErrorKind::NotFound {
@@ -558,6 +562,53 @@ impl Project {
                 "project database or originals directory is missing",
             ));
         }
+        Ok((root, database))
+    }
+
+    /// Inspect or explicitly apply the saved operation conversion in one transaction.
+    pub fn migrate_operations(path: &Path, apply: bool) -> Result<OperationMigration> {
+        let (_, database) = Self::locate(path)?;
+        let mut db = if apply {
+            connect(&database, false)?
+        } else {
+            Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)?
+        };
+        db.busy_timeout(Duration::from_secs(20))?;
+        let tx = db.transaction_with_behavior(if apply {
+            TransactionBehavior::Immediate
+        } else {
+            TransactionBehavior::Deferred
+        })?;
+        let application: u32 = tx.pragma_query_value(None, "application_id", |row| row.get(0))?;
+        let version: u32 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if application != APPLICATION_ID || version == 0 {
+            return Err(Error::new(
+                ErrorCode::InvalidProject,
+                "missing OpenRetouch database signature",
+            ));
+        }
+        if version > SCHEMA_VERSION {
+            return Err(Error::new(
+                ErrorCode::Unsupported,
+                "project schema is newer than supported",
+            ));
+        }
+        if version == SCHEMA_VERSION {
+            return Ok(OperationMigration::default());
+        }
+        let report = crate::operation_migration::migrate_records(&tx, apply)?;
+        if report.applied {
+            for (index, sql) in MIGRATIONS.iter().enumerate().skip(version as usize) {
+                tx.execute_batch(sql)?;
+                tx.pragma_update(None, "user_version", index as u32 + 1)?;
+            }
+            tx.commit()?;
+        }
+        Ok(report)
+    }
+
+    fn open_with_access(path: &Path, read_only: bool) -> Result<Self> {
+        let (root, database) = Self::locate(path)?;
         let db = if read_only {
             let db = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
             db.busy_timeout(Duration::from_secs(20))?;
@@ -569,6 +620,9 @@ impl Project {
                     ErrorCode::InvalidProject,
                     "database is missing its OpenRetouch signature",
                 ));
+            }
+            if version < SCHEMA_VERSION {
+                crate::operation_migration::require_current(&db)?;
             }
             if !(10..=SCHEMA_VERSION).contains(&version) {
                 return Err(Error::new(

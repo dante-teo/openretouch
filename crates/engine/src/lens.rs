@@ -663,7 +663,6 @@ impl Project {
         crate::project::check_expected(&photo, expected)?;
         self.open_verified_source(&photo)?;
         let adjustment = Adjustment::LensProfile {
-            version: 1,
             profile: resolve(&selection, &photo.source)?,
         };
         let edit =

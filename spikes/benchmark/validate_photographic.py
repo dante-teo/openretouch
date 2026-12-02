@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Compare versioned photographic operators using R7, pre-R16, and current binaries."""
+"""Compare photographic operators using the R7, pre-cleanup R17 and current binaries."""
 
 import argparse
 from collections import Counter
 import os
+import subprocess
 from pathlib import Path
 
 import numpy as np
@@ -18,7 +19,7 @@ def photographic(parameters):
     return {"type": "photographic", "parameters": parameters}
 
 
-R16_FIXTURES = {
+ADDITIONAL_FIXTURES = {
     "ISS030-E-286160.jpg": {
         "source": "https://commons.wikimedia.org/wiki/File:ISS030-E-286160.jpg",
         "original": "https://upload.wikimedia.org/wikipedia/commons/f/f8/ISS030-E-286160.jpg",
@@ -33,6 +34,32 @@ R16_FIXTURES = {
         "license": "CC BY-SA 4.0",
         "license_url": "https://creativecommons.org/licenses/by-sa/4.0/",
         "sha256": "6ce681735e29970b123641f6cb3c60c8f8be47a06bb59458c576685fb94cebe8",
+    },
+    "liu-yifei-biff-2017-1440.jpg": {
+        "source": "https://commons.wikimedia.org/wiki/File:Liu_Yifei_at_the_Beijing_International_Film_Festival.jpg",
+        "original": "https://upload.wikimedia.org/wikipedia/commons/thumb/d/da/Liu_Yifei_at_the_Beijing_International_Film_Festival.jpg/960px-Liu_Yifei_at_the_Beijing_International_Film_Festival.jpg",
+        "author": "刘亦菲吧官方",
+        "license": "CC BY-SA 2.5",
+        "license_url": "https://creativecommons.org/licenses/by-sa/2.5/",
+        "sha256": "e2fd9747f7c487aa71217a31e35a7619acba75298783cbb963f17b61c9148adb",
+        "subject": "Liu Yifei",
+        "capture_date": "2017-04-16",
+        "age_at_capture": 29,
+        "age_source": "https://www.fandango.com/people/yifei-liu-1177130",
+        "fixture_note": "Wikimedia's 960 × 1440 rendition of the reviewed licensed original.",
+    },
+    "yang-mi-elle-2018-1440.jpg": {
+        "source": "https://commons.wikimedia.org/wiki/File:%E6%9D%A8%E5%B9%82_ELLE30%E5%91%A8%E5%B9%B4%E9%A3%8E%E5%B0%9A%E5%A4%A7%E5%85%B8_%EF%BC%884%EF%BC%89.jpg",
+        "original": "https://upload.wikimedia.org/wikipedia/commons/thumb/f/f7/%E6%9D%A8%E5%B9%82_ELLE30%E5%91%A8%E5%B9%B4%E9%A3%8E%E5%B0%9A%E5%A4%A7%E5%85%B8_%EF%BC%884%EF%BC%89.jpg/960px-%E6%9D%A8%E5%B9%82_ELLE30%E5%91%A8%E5%B9%B4%E9%A3%8E%E5%B0%9A%E5%A4%A7%E5%85%B8_%EF%BC%884%EF%BC%89.jpg",
+        "author": "Mercury水星記·杨幂",
+        "license": "CC BY 2.5",
+        "license_url": "https://creativecommons.org/licenses/by/2.5/",
+        "sha256": "34229643df3367dff0f403c77b8a7bf402eaee4673280f0955e3b35888c7033b",
+        "subject": "Yang Mi",
+        "capture_date": "2018-09-06",
+        "age_at_capture": 31,
+        "age_source": "https://commons.wikimedia.org/wiki/Category:Yang_Mi",
+        "fixture_note": "Wikimedia's 960 × 1440 rendition of the reviewed licensed original.",
     },
 }
 
@@ -59,6 +86,36 @@ VALIDATION.update({
                                      "amount": 0.45, "radius": 1.2}),
                         photographic({"operator": "detail", "kind": "sharpening",
                                      "amount": 0.3, "radius": 0.85, "threshold": 0.012})],
+    },
+    "portrait-complex-boundaries": {
+        "source": "marina-5308.jpg", "roi": [1330, 890, 512, 512], "full_export": True,
+        "adjustments": [
+            photographic({"operator": "tone", "shadows": 0.18, "highlights": -0.12,
+                          "highlight_compression": 0.35}),
+            photographic({"operator": "detail", "kind": "sharpening", "amount": 0.3,
+                          "radius": 0.85, "threshold": 0.012}),
+        ],
+    },
+    "liu-yifei-evening-gown": {
+        "source": "liu-yifei-biff-2017-1440.jpg", "roi": [300, 250, 400, 540],
+        "full_export": True,
+        "adjustments": [
+            photographic({"operator": "white_balance", "kelvin": 6800, "tint": -0.06}),
+            photographic({"operator": "tone", "highlights": -0.22, "shadows": 0.16}),
+            photographic({"operator": "color", "vibrance": 0.12, "saturation": -0.05}),
+        ],
+    },
+    "yang-mi-evening-gown": {
+        "source": "yang-mi-elle-2018-1440.jpg", "roi": [230, 220, 475, 650],
+        "full_export": True,
+        "adjustments": [
+            photographic({"operator": "curve", "points": [
+                {"input": 0.0, "output": 0.0}, {"input": 0.25, "output": 0.27},
+                {"input": 0.72, "output": 0.74}, {"input": 1.0, "output": 1.0},
+            ]}),
+            photographic({"operator": "detail", "kind": "sharpening", "amount": 0.30,
+                          "radius": 0.8, "threshold": 0.01}),
+        ],
     },
     "studio-45mp-delivery": {
         **CASES["export-45mp"], "full_export": True,
@@ -178,7 +235,7 @@ def run(source, fixture, case, label, output):
     after = s.before
     for adjustment in edits:
         change = dict(adjustment)
-        if label == "r16" and change["type"] == "photographic" and not case.get("gamut"):
+        if label == "r17" and change["type"] == "photographic":
             change["version"] = 2
         revision = s.cli.request("edit", ("op", "add", s.photo, "--parameters"), change)
         after = revision["id"]
@@ -195,8 +252,10 @@ def run(source, fixture, case, label, output):
                               input_file, "--region", reference_region, "--space", "oklab")
         settings = {"reference": reference["id"], "region": region(swatches["subject"]),
                     "tone": 0.55, "chroma": 0.55}
-        if label == "r16":
-            settings.update(version=2, contrast=0.5)
+        if label != "r7":
+            settings["contrast"] = 0.5
+        if label == "r17":
+            settings["version"] = 2
         revision = s.cli.request("match", ("samples", "match", s.photo, "--settings"), settings)
         after = revision["id"]
         match = {"reference": reference["statistics"],
@@ -206,7 +265,7 @@ def run(source, fixture, case, label, output):
 
     baseline, native, full = (output / name for name in ("input.png", "native.png", "preview.png"))
     s.native("native-input", s.before, roi, baseline)
-    output_flags = ["--gamut-compression"] if label == "r16" and case.get("gamut") else []
+    output_flags = ["--gamut-compression"] if label != "r7" and case.get("gamut") else []
     if output_flags:
         x, y, width, height = roi
         s.cli.run("native-edited", "inspect", "roi", s.photo, "--revision", after, "--x", x,
@@ -218,6 +277,9 @@ def run(source, fixture, case, label, output):
     timing.pop("receipt")
     s.cli.run("full-preview", "inspect", "image", s.photo, "--revision", after,
               "--max-edge", 640, "--bits", 8, *output_flags, "-o", full)
+    if label == "current":
+        s.cli.run("full-input", "inspect", "image", s.photo, "--revision", s.before,
+                  "--max-edge", 640, "--bits", 8, "-o", output / "original-preview.png")
     values = metrics(rgb16(baseline, roi[2:]), rgb16(native, roi[2:]))
     checks = {}
     for name, bounds in case.get("bounds", {}).items():
@@ -238,20 +300,21 @@ def run(source, fixture, case, label, output):
         s.cli.run("full-size", "export", s.photo, "--revision", after, "-o", full_size)
         result["full_size_export"] = {k: v for k, v in s.cli.events[-1].items() if k != "receipt"}
         result["full_size_sha256"] = sha(full_size)
-        full_size.unlink()
+        if label != "current":
+            full_size.unlink()
     return result, baseline, native, full
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for flag in ("r7", "previous", "cli", "fixtures", "output"):
+    for flag in ("r7", "r17", "cli", "fixtures", "output"):
         parser.add_argument(f"--{flag}", required=True, type=Path)
     parser.add_argument("--case", action="append", choices=sorted(VALIDATION))
     parser.add_argument("--fetch", action="store_true", help="fetch missing checksum-pinned originals")
     args = parser.parse_args()
     root = args.output.resolve()
     root.mkdir(parents=True)
-    versions = {"r7": args.r7.resolve(), "pre-r16": args.previous.resolve(), "r16": args.cli.resolve()}
+    versions = {"r7": args.r7.resolve(), "r17": args.r17.resolve(), "current": args.cli.resolve()}
     report = {"immutable_r7_sha256": sha(BASELINE), "host": machine(),
               "binaries": {label: sha(path) for label, path in versions.items()},
               "settings": {"rayon_threads": 4, "render_cache_mib": 0, "trials": 1}, "cases": {}}
@@ -259,9 +322,19 @@ def main():
         recipe = VALIDATION[name]
         case = {"source": recipe["source"], "roi": rect(recipe["roi"]), "versions": {}}
         report["cases"][name] = case
-        record = R16_FIXTURES.get(recipe["source"]) or CORPUS[recipe["source"]]
-        case["attribution"] = {key: record[key] for key in ("source", "author", "license", "license_url")
-                               if key in record}
+        record = ADDITIONAL_FIXTURES.get(recipe["source"]) or CORPUS[recipe["source"]]
+        attribution_fields = (
+            "source", "author", "license", "license_url", "subject", "capture_date",
+            "age_at_capture", "age_source", "fixture_note",
+        )
+        case["attribution"] = {key: record[key] for key in attribution_fields if key in record}
+        if recipe["source"].startswith("marina-"):
+            recent = recipe["source"] in {"marina-5176.jpg", "marina-5308.jpg"}
+            case["attribution"].update(
+                subject="Marina Nagasawa", capture_date="2024-09-22" if recent else "2022-06-25",
+                age_at_capture=28 if recent else 26,
+                age_source="https://trustar.co.jp/talents/marina-nagasawa/",
+            )
         try:
             fixture = verify_fixture(args.fixtures, recipe["source"], args.fetch, record)
         except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as error:
@@ -279,16 +352,23 @@ def main():
                 native.setdefault("input", original)
                 native[label] = crop
                 full[label] = image
+                if label == "current":
+                    full = {"input": directory / label / "original-preview.png", **full}
                 print(f"{name}: {label} complete", flush=True)
             except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as error:
                 case["versions"][label] = {"error": str(error)}
                 print(f"{name}: {label}: {error}", flush=True)
-        if len(full) != 3:
+        if len(native) != 4:
             case["status"] = "incomplete"
-        elif not all(case["versions"]["r16"]["fixed_checks"].values()):
+        elif not all(case["versions"]["current"]["fixed_checks"].values()):
             case["status"] = "failed_bound"
         else:
             case["status"] = "evaluated"
+            expected = rgb16(native["r17"], recipe["roi"][2:])
+            actual = rgb16(native["current"], recipe["roi"][2:])
+            case["changed_pixels_from_r17"] = int(np.count_nonzero(np.any(expected != actual, axis=2)))
+            if case["changed_pixels_from_r17"]:
+                case["status"] = "changed_from_r17"
         if full:
             comparison(native, "Native pixels", directory / "native-comparison.png")
             comparison(full, "Full image", directory / "full-comparison.png")

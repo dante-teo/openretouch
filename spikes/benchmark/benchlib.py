@@ -60,8 +60,9 @@ def verify_fixture(directory, name, fetch, record=None):
         directory.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=directory) as scratch:
             downloaded = Path(scratch) / name
-            subprocess.run(["curl", "-fLsS", "--retry", "3", "-A", UA, "-o", str(downloaded),
-                            record["original"]], check=True)
+            subprocess.run(["curl", "-fLsS", "--retry", "3", "--retry-max-time", "45",
+                            "--connect-timeout", "15", "-A", UA, "-o", str(downloaded),
+                            record["original"]], check=True, timeout=180)
             if sha(downloaded) != record["sha256"]:
                 raise ValueError(f"Download SHA-256 differs for {name}")
             # Exclusive install. Concurrent fetchers cannot replace a verified original.

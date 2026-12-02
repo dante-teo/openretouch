@@ -6,9 +6,7 @@ mod evidence;
 mod exposure_repair;
 mod hair;
 pub(crate) mod harmonize;
-mod inpaint;
 mod repair;
-mod repair_v2;
 mod reshape;
 mod texture;
 mod tone;
@@ -41,13 +39,15 @@ pub use harmonize::{
     Harmonization, HarmonizationReference, HarmonizationReport, HarmonizationSource, ReferenceTone,
     SkinDistribution, SkinReferenceReport, SkinToneDistribution,
 };
-pub use repair::{Donor, DonorSource, RepairStroke};
-pub use repair_v2::{DonorMatch, DonorRejection, RepairIssue, RepairIssueKind, RepairQuality};
+pub use repair::{
+    Donor, DonorMatch, DonorRejection, DonorSource, RepairIssue, RepairIssueKind, RepairMode,
+    RepairQuality, RepairStroke,
+};
 pub use reshape::{
     AnatomyGeometry, AnatomyMeasurement, ArmGeometry, ArmMeasurement, BodySide, UpperArmReshape,
 };
 pub use texture::{TextureRefinement, TextureReport, TextureSource};
-pub use tone::{Frequency, SkinCorrection, SkinReference};
+pub use tone::{FixedFrequency, SkinCorrection, SkinReference};
 pub use warp::{LiquifyMode, LiquifyStroke};
 pub use warp_refine::{
     WarpConstraints, WarpControlMeasurement, WarpRefinement, WarpRegion, WarpStrokeMeasurement,
@@ -57,18 +57,24 @@ pub use warp_refine::{
 #[serde(tag = "tool", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Retouch {
     Clone {
+        #[serde(default, skip_serializing_if = "RepairMode::is_patch")]
+        mode: RepairMode,
         source: DonorSource,
         strokes: Vec<RepairStroke>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         donor_masks: Option<LocalMask>,
     },
     Heal {
+        #[serde(default, skip_serializing_if = "RepairMode::is_patch")]
+        mode: RepairMode,
         source: DonorSource,
         strokes: Vec<RepairStroke>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         donor_masks: Option<LocalMask>,
     },
     Inpaint {
+        #[serde(default, skip_serializing_if = "RepairMode::is_patch")]
+        mode: RepairMode,
         strokes: Vec<Stroke>,
     },
     Dodge {
@@ -81,10 +87,10 @@ pub enum Retouch {
         strokes: Vec<Stroke>,
         luminance: Option<[f32; 2]>,
     },
-    Frequency {
-        settings: Frequency,
+    FixedFrequency {
+        settings: FixedFrequency,
     },
-    FrequencyV2 {
+    Frequency {
         settings: TextureRefinement,
     },
     Skin {
@@ -110,10 +116,7 @@ impl Retouch {
 
     pub(crate) fn texture(&self) -> Option<&TextureRefinement> {
         match self {
-            Self::FrequencyV2 { settings }
-            | Self::Skin {
-                correction: SkinCorrection::RefineTextureV2 { settings },
-            } => Some(settings),
+            Self::Frequency { settings } => Some(settings),
             _ => None,
         }
     }
@@ -132,8 +135,20 @@ impl Retouch {
         }
     }
 
-    pub(crate) fn is_liquify(&self) -> bool {
-        matches!(self, Self::Liquify { .. })
+    pub(crate) fn is_strand_repair(&self) -> bool {
+        matches!(
+            self,
+            Self::Clone {
+                mode: RepairMode::Strand,
+                ..
+            } | Self::Heal {
+                mode: RepairMode::Strand,
+                ..
+            } | Self::Inpaint {
+                mode: RepairMode::Strand,
+                ..
+            }
+        )
     }
 
     pub(crate) fn validate(&self, masks: Option<&LocalMask>) -> Result<()> {
@@ -144,6 +159,18 @@ impl Retouch {
                     "saved reference images do not have a selection grid",
                 ));
             }
+        }
+        if self.is_strand_repair() {
+            if self.strokes().any(|s| s.brush.radius > 8.0) {
+                return Err(invalid(
+                    "strand repair supports brush radii up to 8 source pixels",
+                ));
+            }
+        } else if self
+            .strokes()
+            .any(|s| s.path.iter().any(|p| p.radius.is_some()))
+        {
+            return Err(invalid("local path radii require strand repair"));
         }
         match self {
             Self::Clone { strokes, .. } | Self::Heal { strokes, .. } => {
@@ -165,11 +192,11 @@ impl Retouch {
                     }
                 }
             }
-            Self::Inpaint { strokes } => {
+            Self::Inpaint { strokes, .. } => {
                 validate_strokes(strokes.iter())?;
                 if strokes.iter().any(|stroke| stroke.brush.radius > 8.0) {
                     return Err(invalid(
-                        "classical reconstruction supports brushes with a radius of 0.5–8 px",
+                        "inpainting supports brushes with a radius of 0.5–8 px",
                     ));
                 }
             }
@@ -199,8 +226,8 @@ impl Retouch {
                 }
                 validate_strokes(strokes.iter())?;
             }
+            Self::FixedFrequency { settings } => settings.validate(masks)?,
             Self::Frequency { settings } => settings.validate(masks)?,
-            Self::FrequencyV2 { settings } => settings.validate(masks)?,
             Self::Skin { correction } => correction.validate(masks)?,
             Self::Liquify {
                 strokes,
@@ -233,11 +260,11 @@ impl Retouch {
             Self::Clone { strokes, .. } | Self::Heal { strokes, .. } => {
                 Box::new(strokes.iter().map(|stroke| &stroke.stroke))
             }
-            Self::Inpaint { strokes }
+            Self::Inpaint { strokes, .. }
             | Self::Dodge { strokes, .. }
             | Self::Burn { strokes, .. } => Box::new(strokes.iter()),
             Self::Liquify { strokes, .. } => Box::new(strokes.iter().map(|stroke| &stroke.stroke)),
-            Self::Frequency { .. } | Self::FrequencyV2 { .. } | Self::Skin { .. } => {
+            Self::FixedFrequency { .. } | Self::Frequency { .. } | Self::Skin { .. } => {
                 Box::new(std::iter::empty())
             }
         }
@@ -615,7 +642,6 @@ pub struct RetouchReport {
     pub photo_id: Uuid,
     pub revision_id: Uuid,
     pub operation_id: Uuid,
-    pub version: u32,
     pub input_stage: usize,
     pub input_stage_key: String,
     pub enabled: bool,
@@ -690,12 +716,7 @@ impl Patch {
 }
 
 fn checked_input(op: &crate::Operation, input: &Stage) -> Result<()> {
-    let crate::Adjustment::Retouch {
-        version,
-        parameters,
-        ..
-    } = &op.adjustment
-    else {
+    let crate::Adjustment::Retouch { parameters, .. } = &op.adjustment else {
         return Ok(());
     };
     let anchor = op
@@ -703,7 +724,7 @@ fn checked_input(op: &crate::Operation, input: &Stage) -> Result<()> {
         .as_ref()
         .ok_or_else(|| invalid("retouch operation is missing its creation anchor"))?;
     if anchor.transform_id != input.transform_id
-        || (*version != 3
+        || (!parameters.is_strand_repair()
             && parameters.sensitive()
             && anchor.input_stage_key.as_ref() != Some(&input.key))
     {
@@ -1085,10 +1106,7 @@ fn make_patch(
     effective_strength: f64,
 ) -> Result<(Option<Patch>, Vec<DonorCandidate>, Option<WarpDiagnostics>)> {
     let crate::Adjustment::Retouch {
-        version,
-        parameters,
-        masks,
-        ..
+        parameters, masks, ..
     } = &op.adjustment
     else {
         return Err(invalid(
@@ -1104,13 +1122,7 @@ fn make_patch(
         return Ok((None, vec![], None));
     };
     let halo = match parameters {
-        Retouch::Frequency { settings } => settings.radius * 3,
-        Retouch::Skin {
-            correction:
-                SkinCorrection::Smooth { radius, .. }
-                | SkinCorrection::ToneEven { radius, .. }
-                | SkinCorrection::TextureRecover { radius, .. },
-        } => radius * 3,
+        Retouch::FixedFrequency { settings } => settings.radius * 3,
         Retouch::Heal { strokes, .. } => strokes
             .iter()
             .filter_map(|stroke| {
@@ -1126,14 +1138,11 @@ fn make_patch(
             strokes,
             max_displacement,
             ..
-        } if *version == 2 => warp_refine::halo(warp::transition_motion(
+        } => warp_refine::halo(warp::transition_motion(
             strokes,
             strength,
             *max_displacement,
         )),
-        Retouch::Liquify {
-            max_displacement, ..
-        } => max_displacement.ceil() as u32 + warp::transition_width(*max_displacement) + 2,
         _ => 0,
     };
     let extended = area.grow(halo, size);
@@ -1152,8 +1161,8 @@ fn make_patch(
     } else {
         0
     };
-    let scratch_per_pixel = if *version >= 2 { 100 } else { 48 };
-    let extended_scratch = if *version == 2 && parameters.is_liquify() {
+    let scratch_per_pixel = if parameters.sensitive() { 100 } else { 48 };
+    let extended_scratch = if matches!(parameters, Retouch::Liquify { .. }) {
         12
     } else {
         8
@@ -1169,10 +1178,7 @@ fn make_patch(
     let mut donors = vec![];
     let mut warp = None;
     match parameters {
-        Retouch::FrequencyV2 { settings }
-        | Retouch::Skin {
-            correction: SkinCorrection::RefineTextureV2 { settings },
-        } => {
+        Retouch::Frequency { settings } => {
             let donor =
                 texture::recovery_input(project, photo, input, &coverage, &mut patch, settings)?;
             texture::apply(
@@ -1194,50 +1200,43 @@ fn make_patch(
                 vec![]
             };
             let heal = matches!(parameters, Retouch::Heal { .. });
-            if *version >= 2 {
-                let donor_masks = parameters.donor_masks();
-                let donor_size = (source.width, source.height);
-                let donor_area =
-                    donor_masks.and_then(|_| repair_v2::donor_area(strokes, donor_size, extended));
-                let donor_weights = donor_area
-                    .zip(donor_masks)
-                    .map(|(area, masks)| {
-                        crate::resource::check_bytes(
-                            readonly
-                                + 4 * u64::from(donor_size.0) * u64::from(donor_size.1)
-                                + 4 * extended.len() as u64
-                                + 12 * area.len() as u64,
-                        )?;
-                        weights(project, Some(masks), area, donor_size)
-                    })
-                    .transpose()?;
-                donors = repair_v2::apply(
-                    input,
-                    source,
-                    &mut patch,
-                    &coverage,
-                    donor_weights.as_ref(),
-                    strokes,
-                    earlier,
-                    strength,
-                    heal,
-                    *version == 3,
-                );
-            } else {
-                donors = repair::apply(
-                    input, source, &mut patch, &coverage, strokes, earlier, strength, heal,
-                )?;
-            }
+            let donor_masks = parameters.donor_masks();
+            let donor_size = (source.width, source.height);
+            let donor_area =
+                donor_masks.and_then(|_| repair::donor_area(strokes, donor_size, extended));
+            let donor_weights = donor_area
+                .zip(donor_masks)
+                .map(|(area, masks)| {
+                    crate::resource::check_bytes(
+                        readonly
+                            + 4 * u64::from(donor_size.0) * u64::from(donor_size.1)
+                            + 4 * extended.len() as u64
+                            + 12 * area.len() as u64,
+                    )?;
+                    weights(project, Some(masks), area, donor_size)
+                })
+                .transpose()?;
+            donors = repair::apply(
+                input,
+                source,
+                &mut patch,
+                &coverage,
+                donor_weights.as_ref(),
+                strokes,
+                earlier,
+                strength,
+                heal,
+                parameters.is_strand_repair(),
+            );
         }
-        Retouch::Inpaint { strokes } => {
-            if *version == 3 {
-                hair::reconstruct(input, &mut patch, &coverage, strokes, strength);
-            } else if *version == 2 {
-                repair_v2::reconstruct(input, &mut patch, &coverage, strokes, strength);
-            } else {
-                inpaint::apply(input, &mut patch, &coverage, strokes, strength)?;
+        Retouch::Inpaint { strokes, mode } => match mode {
+            RepairMode::Patch => {
+                repair::reconstruct(input, &mut patch, &coverage, strokes, strength)
             }
-        }
+            RepairMode::Strand => {
+                hair::reconstruct(input, &mut patch, &coverage, strokes, strength)
+            }
+        },
         Retouch::Dodge {
             ev,
             strokes,
@@ -1263,8 +1262,8 @@ fn make_patch(
                 strength,
             );
         }
-        Retouch::Frequency { settings } => {
-            tone::frequency_edit(input, &mut patch, &coverage, settings, strength, false)?
+        Retouch::FixedFrequency { settings } => {
+            tone::frequency_edit(input, &mut patch, &coverage, settings, strength)?
         }
         Retouch::Skin { correction } => {
             tone::skin(input, &mut patch, &coverage, project, correction, strength)?
@@ -1294,7 +1293,6 @@ fn make_patch(
                 warp::WarpOptions {
                     maximum: *max_displacement,
                     anatomy: anatomy.as_ref(),
-                    refined: *version == 2,
                     constraints: constraints.as_ref(),
                 },
             )?)
@@ -1368,10 +1366,7 @@ impl Project {
             })?;
         let op = &revision.graph.operations[index];
         let crate::Adjustment::Retouch {
-            version,
-            parameters,
-            masks,
-            ..
+            parameters, masks, ..
         } = &op.adjustment
         else {
             return Err(invalid(
@@ -1394,7 +1389,6 @@ impl Project {
             photo_id: photo.id,
             revision_id: revision.id,
             operation_id: operation,
-            version: *version,
             input_stage: index,
             input_stage_key: stages[index].key.clone(),
             enabled: op.enabled,
@@ -1422,11 +1416,11 @@ impl Project {
         report.donors = donors;
         report.warp = warp;
         if let Some(patch) = patch {
-            if *version >= 2 && parameters.is_repair() {
-                report.repair_quality = Some(repair_v2::quality(&input, &patch));
+            if parameters.is_repair() {
+                report.repair_quality = Some(repair::quality(&input, &patch));
                 report.repair_issues = patch.repair_issues.clone();
             }
-            if *version == 3 {
+            if parameters.is_strand_repair() {
                 report.hair_quality = Some(hair::quality(&input, &patch));
             }
             report.harmonization = patch.harmonization;

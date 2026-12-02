@@ -485,6 +485,7 @@ fn prepare_assets(
         id,
         manifest,
         pinned_input,
+        stage_binding: None,
         masks: request.masks.clone(),
         candidates: vec![],
     })
@@ -666,14 +667,6 @@ impl Project {
             check_expected(&photo, Some(application.expected_revision))?;
             let mut revision = revision_in(tx, photo_id, photo.current_revision)?;
             let mut prepared = preparation_in(tx, application.preparation)?;
-            let version = application.version.unwrap_or_else(|| {
-                if application.blend.alignment.is_some() || application.blend.compositing.is_some()
-                {
-                    2
-                } else {
-                    1
-                }
-            });
             let parameters = ExternalPatch {
                 preparation: prepared.id,
                 candidate: application.candidate,
@@ -704,8 +697,10 @@ impl Project {
                 .get(input)
                 .ok_or_else(|| invalid("patch insertion index is out of range"))?;
             let selected = candidate(&prepared, parameters.candidate)?;
-            super::patch::check_placement(&prepared, selected.placement, &parameters, stage)?;
-            if stage.key != prepared.manifest.stage_key && !application.allow_stale {
+            let area =
+                super::patch::check_placement(&prepared, selected.placement, &parameters, stage)?;
+            parameters.check_resampling(selected.content, area)?;
+            if stage.key != prepared.stage_key() && !application.allow_stale {
                 return Err(Error::new(
                     ErrorCode::RetouchNeedsReview,
                     "patch input changed; inspect the placement and set allow_stale to apply",
@@ -717,10 +712,7 @@ impl Project {
             for restoration in parameters.restorations() {
                 selection::check_local(tx, &photo, &restoration.masks, &prefix[..=input])?;
             }
-            let adjustment = Adjustment::ExternalPatch {
-                version,
-                parameters,
-            };
+            let adjustment = Adjustment::ExternalPatch { parameters };
             let edit = match application.replace {
                 Some(id) => Edit::Update {
                     id,

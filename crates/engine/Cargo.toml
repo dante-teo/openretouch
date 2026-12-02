@@ -12,7 +12,7 @@ schemars.workspace = true
 uuid.workspace = true
 blake3 = "1"
 bytemuck = { version = "1", features = ["extern_crate_alloc"] }
-image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "tiff", "rayon"] }
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "tiff"] }
 tiff = "0.11"
 jpeg-encoder = "0.7.1"
 font8x8 = "0.3"

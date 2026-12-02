@@ -179,7 +179,7 @@ def linear(rgb):
 
 
 def evaluate(cli_path, engine, case, path, roi, dimensions, directory, evidence):
-    version = 2 if engine == "r13" else 1
+    qualified = engine != "r7"
     directory.mkdir()
     cli = CLI(cli_path, directory / "scratch.orp", os.environ | {
         "OPENRETOUCH_CACHE_MIB": "0", "RAYON_NUM_THREADS": "4",
@@ -192,9 +192,11 @@ def evaluate(cli_path, engine, case, path, roi, dimensions, directory, evidence)
     ]}
     if case.tool != "inpaint":
         params["source"] = {"type": "input"}
-    spec = {"type": "retouch", "version": version, "parameters": params}
+    spec = {"type": "retouch", "parameters": params}
+    if engine == "r17":
+        spec["version"] = 2
     if (case.donor is None and case.tool == "heal") or case.protected:
-        if version == 2 and case.protected:
+        if qualified and case.protected:
             # Legacy cases keep the same destination/protection with no separate donor selection.
             donor_region = add_mask(cli, name, (0, 0, *dimensions))
             params["donor_masks"] = {"target": donor_region}
@@ -204,7 +206,7 @@ def evaluate(cli_path, engine, case, path, roi, dimensions, directory, evidence)
             px, py = case.protected
             keep = add_mask(cli, name, (px - 1, py - 1, 3, 3))
             spec["masks"]["protections"] = [{"mask": keep, "mode": "hard", "strength": 1.0}]
-            if version == 2:
+            if qualified:
                 params["donor_masks"]["protections"] = spec["masks"]["protections"]
     output = directory / "after.png"
     baseline = directory / "before.png"
@@ -218,10 +220,10 @@ def evaluate(cli_path, engine, case, path, roi, dimensions, directory, evidence)
         report = cli.run("report", "retouch", "report", name, operation)
         cli.run("native", *native, "-o", output)
         pixels = rgb16(output, roi[2:])
-        if version == 2:
+        if qualified:
             for view in ("effect", "repair-seams"):
                 cli.run(view, "retouch", "inspect", name, operation, "--view", view,
-                        "--roi", ",".join(map(str, roi)), "-o", evidence / f"{case.name}-{view}.png")
+                        "--roi", ",".join(map(str, roi)), "-o", evidence / f"{case.name}-{engine}-{view}.png")
     except CliError as error:
         return {"error": error.error}, before, None
     return {"report": report, "timing": {
@@ -244,18 +246,18 @@ def sheet_row(sheet, case, row, frames):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for arg in ("r7", "pre-r13", "r13", "photos", "output"):
+    for arg in ("r7", "r17", "cli", "photos", "output"):
         parser.add_argument("--" + arg, type=Path, required=True)
     parser.add_argument("--case", action="append", choices=[case.name for case in CASES])
     args = parser.parse_args()
     cases = [case for case in CASES if not args.case or case.name in args.case]
     evidence = args.output.resolve()
     evidence.mkdir(parents=True)
-    binaries = {label: getattr(args, label.replace("-", "_")).resolve(strict=True)
-                for label in ("r7", "pre-r13", "r13")}
+    binaries = {"r7": args.r7.resolve(strict=True), "r17": args.r17.resolve(strict=True),
+                "current": args.cli.resolve(strict=True)}
     comparison = {"version": 1, "binaries_sha256": {k: sha(v) for k, v in binaries.items()}, "cases": {}}
     sheet = Image.new("RGB", (584, 90 * len(cases)), "#242424")
-    with TemporaryDirectory(prefix="r13-", dir=evidence) as temporary:
+    with TemporaryDirectory(prefix="repair-", dir=evidence) as temporary:
         work = Path(temporary)
         sources = dict(fixtures(args.photos, work, {case.source for case in cases}))
         comparison["fixtures_sha256"] = {k: sha(v) for k, v in sources.items()}
@@ -263,6 +265,7 @@ def main():
             path, roi, clean, before, dimensions = prepare(case, sources[case.source], work)
             record = {"source": case.source, "dimensions": dimensions, "roi": roi, "engines": {}}
             frames = [("Clean", clean), ("Defect", before)]
+            pre_cleanup = None
             for engine, executable in binaries.items():
                 result, before_native, after = evaluate(executable, engine, case, path, roi, dimensions,
                                          work / f"{case.name}-{engine}", evidence)
@@ -270,6 +273,12 @@ def main():
                     result["metrics"] = measure(case, roi, clean, before_native, after)
                     assert result["metrics"]["protected_changes"] == 0
                     assert result["metrics"]["outside_support_changes"] == 0
+                if engine == "r17":
+                    pre_cleanup = after
+                if engine == "current":
+                    assert (pre_cleanup is None) == (after is None), case.name
+                    if after is not None:
+                        np.testing.assert_array_equal(after, pre_cleanup, err_msg=case.name)
                 record["engines"][engine] = result
                 frames.append((engine, None if after is None else np.rint(after / 257).astype(np.uint8)))
             sheet_row(sheet, case, row, frames)

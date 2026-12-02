@@ -151,7 +151,7 @@ def metrics(before, after, target, protect, swatches):
     }
 
 
-def run(directory, cli, path, case, adaptive):
+def run(directory, cli, path, case, operator):
     source = Source(directory, path.name, cli, dict(os.environ), None)
     source.import_photo(path)
     target = source.mask(case["target"])
@@ -162,9 +162,10 @@ def run(directory, cli, path, case, adaptive):
     references = [source.mask(item) for item in case["references"]]
     settings = {"type": "chroma_match", "reference": {"type": "region", "mask": references[0]},
                 "limit": case.get("settings", {}).get("correction", {}).get("limit", case.get("limit", .035))}
+    adaptive = operator != "chroma_match"
     if adaptive:
         tones = case.get("tones", ["auto"] * len(references))
-        settings = {"type": "harmonize_v2", "settings": {
+        settings = {"type": operator, "settings": {
             "references": [{"source": {"type": "region", "masks": {"target": m}}, "tone": tone}
                            for m, tone in zip(references, tones)],
             "scale": case.get("scale", 56), "transition": case.get("transition", 18),
@@ -214,14 +215,14 @@ def contact_sheet(root, names, native):
     row_height = 304 if native else 255
     image = Image.new("RGB", (width*3, 28 + row_height*len(names)), "#202020")
     draw = ImageDraw.Draw(image)
-    for index, title in enumerate(("Original", "R7 uniform color match", "R11 adaptive correction")):
+    for index, title in enumerate(("Original", "R7 uniform color match", "Current adaptive correction")):
         draw.text((index*width+8, 8), title, fill="white")
     for index, name in enumerate(names):
         destination_y = 28 + index*row_height
         path = root/name
         draw.text((8, destination_y+5), name, fill="white")
         for column in range(3):
-            release = "r11" if column == 2 else "r7"
+            release = "current" if column == 2 else "r7"
             if native:
                 filename = "before.png" if column == 0 else "after.png"
                 with Image.open(path/release/filename) as source:
@@ -297,7 +298,7 @@ def verify_style(args, root, adaptive_texture=False):
 
     style = str(uuid4())
     preset = {
-        "version":1, "edition":1, "id":style, "name":"R11 portrait validation",
+        "version":1, "edition":1, "id":style, "name":"Current portrait validation",
         "items":[{
             "slot_id":str(uuid4()), "enabled":True, "strength":.66,
             "semantic":{"target":{"role":"portrait", "region":"body_skin"},
@@ -305,7 +306,7 @@ def verify_style(args, root, adaptive_texture=False):
                                         "mode":"hard", "strength":1}
                                        for label in ("accessories", "hair", "clothing")]},
             "adjustment":{"type":"retouch", "parameters":{"tool":"skin", "correction":{
-                "type":"harmonize_v2", "settings":{"scale":120, "transition":46, "references":[
+                "type":"harmonize", "settings":{"scale":120, "transition":46, "references":[
                     {"source":{"type":"semantic","region":{"role":"portrait","region":"cheeks"}}}
                 ]}
             }}},
@@ -315,10 +316,8 @@ def verify_style(args, root, adaptive_texture=False):
         preset["items"].append({
             "slot_id": str(uuid4()), "enabled": True, "strength": .64,
             "semantic": preset["items"][0]["semantic"],
-            "adjustment": {"type":"retouch", "parameters":{"tool":"skin","correction":{
-                "type":"refine_texture_v2","settings":{
-                    "smoothing":.36, "texture_preservation":.85, "micro_tone":.25,
-                }
+            "adjustment": {"type":"retouch", "parameters":{"tool":"frequency","settings":{
+                "smoothing":.36, "texture_preservation":.85, "micro_tone":.25,
             }}},
         })
     cli.request("import-preset", ("presets", "import"), preset)
@@ -415,7 +414,7 @@ def check_correction(name, measurements):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for key in ["baseline", "cli", "fixtures", "output"]:
+    for key in ["baseline", "r17", "cli", "fixtures", "output"]:
         parser.add_argument(f"--{key}", type=Path, required=True)
     parser.add_argument("--vision-config", type=Path)
     parser.add_argument("--style-only", action="store_true")
@@ -427,16 +426,23 @@ def main():
     root.mkdir(parents=True)
     r7_cases = json.loads(Path(__file__).with_name("cases.json").read_text())
     result = {"r7_baseline_sha256": sha(Path(__file__).with_name("baseline-v0.3.0.json")),
-              "r7_binary_sha256": sha(args.baseline), "r11_binary_sha256": sha(args.cli),
+              "r7_binary_sha256": sha(args.baseline), "r17_binary_sha256": sha(args.r17),
+              "current_binary_sha256": sha(args.cli),
               "cases": {}}
     names = [] if args.style_only else args.case or [*NECK_CASES, *PORTRAITS]
     for name in names:
         recipe = neck_recipe(name, r7_cases) if name in NECK_CASES else PORTRAITS[name]
         fixture = verify_fixture(args.fixtures.resolve(), recipe["source"], False)
         case = recipe if name in NECK_CASES else coordinates(recipe, fixture)
-        values = {label: run(root/name/label, exe.resolve(), fixture, case, adaptive)
-                  for label, exe, adaptive in [("r7", args.baseline, False), ("r11", args.cli, True)]}
-        checks = values["r11"]
+        values = {label: run(root/name/label, exe.resolve(), fixture, case, operator)
+                  for label, exe, operator in [("r7", args.baseline, "chroma_match"),
+                                                ("r17", args.r17, "harmonize_v2"),
+                                                ("current", args.cli, "harmonize")]}
+        checks = values["current"]
+        dimensions = case["roi"][2:]
+        np.testing.assert_array_equal(rgb16(root/name/"r17"/"after.png", dimensions),
+                                      rgb16(root/name/"current"/"after.png", dimensions),
+                                      err_msg=name)
         if not (checks["working_luminance_mae"] < 1e-6
                 and checks["protected_pixels"] > 0 and checks["protected_changed_pixels"] == 0
                 and checks["outside_support_changed_pixels"] == 0
@@ -447,13 +453,13 @@ def main():
         result["cases"][name] = {"source_sha256": CORPUS[recipe["source"]]["sha256"], **values}
         if name in NECK_CASES:
             legacy = root/name/"current-legacy"
-            run(legacy, args.cli.resolve(), fixture, case, False)
+            run(legacy, args.cli.resolve(), fixture, case, "chroma_match")
             dimensions = case["roi"][2:]
             actual = rgb16(legacy/"after.png", dimensions)
             expected = rgb16(root/name/"r7"/"after.png", dimensions)
             if not np.array_equal(actual, expected):
                 raise RuntimeError(f"{name}: legacy chroma_match pixels no longer match R7")
-            result["cases"][name]["legacy_native_exact"] = True
+            result["cases"][name]["uniform_native_exact"] = True
         print(f"{name}: {values['r7']['color_boundary_step_p95']:.6f} → "
               f"{checks['color_boundary_step_p95']:.6f} boundary OKLab delta", flush=True)
     if names:
@@ -461,7 +467,7 @@ def main():
         contact_sheet(root, names, native=False)
     if args.vision_config:
         result["style"] = verify_style(args, root/"style")
-        print("R8 masks and R10 strength validated on two portraits", flush=True)
+        print("Refined masks and shared style strength validated on two portraits", flush=True)
     save(root/"results.json", result)
 
 

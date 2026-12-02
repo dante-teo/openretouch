@@ -1,6 +1,6 @@
 use rayon::prelude::*;
 
-pub(crate) mod detail_v2;
+pub(crate) mod detail;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -162,17 +162,17 @@ pub enum Photographic {
         #[serde(default)]
         #[schemars(range(min = -4.0, max = 4.0))]
         tone_ev: f32,
-        /// Reference minus subject average OKLab a and b.
+        /// Reference minus subject exposure-normalized OKLab chromaticity.
         #[serde(default)]
         chroma_delta: [f32; 2],
         #[serde(default, skip_serializing_if = "Option::is_none")]
         provenance: Option<crate::MatchProvenance>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        refinement: Option<MatchRefinement>,
+        #[serde(default)]
+        refinement: MatchRefinement,
     },
 }
 
-/// Controls for version 2 reference matching.
+/// Contrast and selective color controls for reference matching.
 #[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct MatchRefinement {
@@ -184,6 +184,17 @@ pub struct MatchRefinement {
     pub range: Option<HueRange>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zone: Option<ToneZone>,
+}
+
+impl Default for MatchRefinement {
+    fn default() -> Self {
+        Self {
+            pivot: 0.18,
+            contrast: 0.0,
+            range: None,
+            zone: None,
+        }
+    }
 }
 
 impl HueRange {
@@ -311,11 +322,9 @@ impl Photographic {
                     && provenance
                         .as_ref()
                         .is_none_or(crate::MatchProvenance::valid)
-                    && refinement.is_none_or(|r| {
-                        (0.000001..=64.0).contains(&r.pivot)
-                            && unit(r.contrast)
-                            && r.range.is_none_or(HueRange::valid)
-                    })
+                    && (0.000001..=64.0).contains(&refinement.pivot)
+                    && unit(refinement.contrast)
+                    && refinement.range.is_none_or(HueRange::valid)
             }
         };
         if valid {
@@ -396,32 +405,8 @@ impl Photographic {
                 chroma_delta,
                 refinement,
                 ..
-            } => {
-                *tone_ev == 0.0
-                    && *chroma_delta == [0.0; 2]
-                    && refinement.is_none_or(|r| r.contrast == 0.0)
-            }
+            } => *tone_ev == 0.0 && *chroma_delta == [0.0; 2] && refinement.contrast == 0.0,
         }
-    }
-}
-
-impl Photographic {
-    pub(crate) fn validate_version(&self, version: u32) -> Result<()> {
-        if version == 1
-            && matches!(
-                self,
-                Self::Match {
-                    refinement: Some(_),
-                    ..
-                }
-            )
-        {
-            return Err(Error::new(
-                ErrorCode::InvalidGraph,
-                "match refinement requires version 2",
-            ));
-        }
-        self.validate()
     }
 }
 
@@ -502,19 +487,6 @@ fn grade_weight(zone: ToneZone, lightness: f32) -> f32 {
         ToneZone::Midtones => 1.0 - shadows - highlights,
         ToneZone::Highlights => highlights,
     }
-}
-
-fn curve(points: &[CurvePoint], value: f32) -> f32 {
-    // Extend the endpoint offset with unit slope to retain out-of-range information.
-    if value < 0.0 {
-        return points[0].output + value;
-    }
-    if value >= 1.0 {
-        return points[points.len() - 1].output + (value - 1.0);
-    }
-    let i = points.partition_point(|point| point.input <= value);
-    let [a, b] = [points[i - 1], points[i]];
-    a.output + (b.output - a.output) * (value - a.input) / (b.input - a.input)
 }
 
 struct SmoothCurve<'a> {
@@ -660,11 +632,6 @@ fn cone_white(x: f32, y: f32) -> [f32; 3] {
     mul(BRADFORD, [x / y, 1.0, (1.0 - x - y) / y])
 }
 
-fn illuminant(kelvin: f32, tint: f32) -> [f32; 3] {
-    let [x, y] = planck_xy(kelvin);
-    cone_white(x, y + tint * 0.025)
-}
-
 fn display_white(kelvin: f32, tint: f32) -> [f32; 3] {
     let uv = |[x, y]: [f32; 2]| {
         let d = -2.0 * x + 12.0 * y + 3.0;
@@ -693,7 +660,6 @@ fn adapt_white(rgb: [f32; 3], gain: [f32; 3]) -> [f32; 3] {
 
 pub(crate) fn apply(
     raster: &mut Raster,
-    version: u32,
     op: &Photographic,
     strength: f32,
     weights: Option<&[f32]>,
@@ -712,35 +678,25 @@ pub(crate) fn apply(
         threshold,
     } = *op
     {
-        if version == 2 {
-            detail_v2::apply(raster, kind, amount * strength, radius, threshold, weights);
-        } else {
-            detail(raster, kind, amount * strength, radius, threshold, weights);
-        }
+        detail::apply(raster, kind, amount * strength, radius, threshold, weights);
         return;
     }
-    let white_balance = if let Photographic::WhiteBalance { kelvin, tint } = *op {
-        let white = if version == 2 {
-            display_white
-        } else {
-            illuminant
-        };
-        let neutral = white(neutral_kelvin(), 0.0);
-        let target = white(kelvin, tint);
-        std::array::from_fn(|i| neutral[i] / target[i])
-    } else {
-        [1.0; 3]
-    };
-    let white_matrix =
-        (version == 2 && matches!(op, Photographic::WhiteBalance { .. })).then(|| {
-            let columns: [[f32; 3]; 3] = std::array::from_fn(|i| {
-                let basis = std::array::from_fn(|j| f32::from(i == j));
-                adapt_white(basis, white_balance)
-            });
-            std::array::from_fn(|i| std::array::from_fn(|j| columns[j][i]))
+    let white_matrix = if let Photographic::WhiteBalance { kelvin, tint } = *op {
+        let neutral = display_white(neutral_kelvin(), 0.0);
+        let target = display_white(kelvin, tint);
+        let gain = std::array::from_fn(|i| neutral[i] / target[i]);
+        let columns: [[f32; 3]; 3] = std::array::from_fn(|i| {
+            let basis = std::array::from_fn(|j| f32::from(i == j));
+            adapt_white(basis, gain)
         });
+        Some(std::array::from_fn(|i| {
+            std::array::from_fn(|j| columns[j][i])
+        }))
+    } else {
+        None
+    };
     let smooth_curve = match op {
-        Photographic::Curve { points, .. } if version == 2 => Some(SmoothCurve::new(points)),
+        Photographic::Curve { points, .. } => Some(SmoothCurve::new(points)),
         _ => None,
     };
     raster
@@ -766,42 +722,19 @@ pub(crate) fn apply(
                     highlight_compression,
                 } => {
                     let y = luminance(rgb);
-                    if version == 2 {
-                        let tone = Tone {
-                            brightness,
-                            contrast,
-                            highlights,
-                            shadows,
-                            whites,
-                            blacks,
-                            midtones,
-                            compression: highlight_compression,
-                        };
-                        set_luminance(rgb, y, tone.render(y))
-                    } else {
-                        let shadow = 1.0 - smooth(0.02, 0.45, y);
-                        let highlight = smooth(0.22, 0.85, y);
-                        let middle = smooth(0.02, 0.26, y) * (1.0 - smooth(0.26, 0.9, y));
-                        let ev = brightness
-                            + shadows * shadow
-                            + highlights * highlight
-                            + midtones * middle
-                            + blacks * (1.0 - smooth(0.0, 0.12, y))
-                            + whites * smooth(0.6, 1.0, y);
-                        let contrast_ev =
-                            contrast * (y.max(0.001) / 0.18).log2().clamp(-4.0, 4.0) * 0.35;
-                        let scaled = y * (ev + contrast_ev).exp2();
-                        let shoulder = (scaled - 0.45).max(0.0);
-                        let compressed = scaled
-                            - shoulder * (shoulder * highlight_compression)
-                                / (1.0 + shoulder * highlight_compression);
-                        set_luminance(rgb, y, compressed)
-                    }
+                    let tone = Tone {
+                        brightness,
+                        contrast,
+                        highlights,
+                        shadows,
+                        whites,
+                        blacks,
+                        midtones,
+                        compression: highlight_compression,
+                    };
+                    set_luminance(rgb, y, tone.render(y))
                 }
-                Photographic::WhiteBalance { .. } => white_matrix.map_or_else(
-                    || adapt_white(rgb, white_balance),
-                    |matrix| mul(matrix, rgb),
-                ),
+                Photographic::WhiteBalance { .. } => mul(white_matrix.unwrap(), rgb),
                 Photographic::Color {
                     saturation,
                     vibrance,
@@ -814,55 +747,34 @@ pub(crate) fn apply(
                     let hue = b.atan2(a);
                     let relative = chroma / l.max(0.025);
                     let coverage = range.map_or(1.0, |range| {
-                        let chromatic = if version == 2 {
-                            smooth(0.015, 0.10, relative)
-                        } else {
-                            smooth(0.003, 0.025, chroma)
-                        };
-                        chromatic * range.coverage(hue)
+                        smooth(0.015, 0.10, relative) * range.coverage(hue)
                     });
                     if coverage == 0.0 {
                         return;
                     }
-                    if version == 2 {
-                        let weight = coverage * mix;
-                        mix = 1.0;
-                        let adjusted_l = l + lightness
-                            * weight
-                            * 0.25
-                            * smooth(0.0, 0.2, l)
-                            * (1.0 - smooth(0.8, 1.1, l));
-                        let saturation = saturation
-                            + vibrance
-                                * (1.0 - smooth(0.025, 0.40, relative))
-                                * smooth(0.008, 0.06, relative);
-                        let gain = 1.0
-                            + weight
-                                * (saturation.min(0.0)
-                                    + saturation.max(0.0) / (1.0 + 8.0 * relative.powi(2)));
-                        let angle =
-                            (hue_degrees * weight * smooth(0.006, 0.05, relative)).to_radians();
-                        let (sin, cos) = angle.sin_cos();
-                        let gain = gain.max(0.0) * if l > 0.025 { adjusted_l / l } else { 1.0 };
-                        from_oklab([
-                            adjusted_l,
-                            gain * (a * cos - b * sin),
-                            gain * (b * cos + a * sin),
-                        ])
-                    } else {
-                        let hue = hue + (hue_degrees * coverage).to_radians();
-                        let chroma = chroma
-                            * (1.0
-                                + coverage
-                                    * (saturation + vibrance * (1.0 - smooth(0.0, 0.24, chroma))))
-                            .max(0.0);
-                        let l = l + lightness
-                            * coverage
-                            * 0.25
-                            * smooth(0.0, 0.2, l)
-                            * (1.0 - smooth(0.8, 1.1, l));
-                        from_oklab([l, chroma * hue.cos(), chroma * hue.sin()])
-                    }
+                    let weight = coverage * mix;
+                    mix = 1.0;
+                    let adjusted_l = l + lightness
+                        * weight
+                        * 0.25
+                        * smooth(0.0, 0.2, l)
+                        * (1.0 - smooth(0.8, 1.1, l));
+                    let saturation = saturation
+                        + vibrance
+                            * (1.0 - smooth(0.025, 0.40, relative))
+                            * smooth(0.008, 0.06, relative);
+                    let gain = 1.0
+                        + weight
+                            * (saturation.min(0.0)
+                                + saturation.max(0.0) / (1.0 + 8.0 * relative.powi(2)));
+                    let angle = (hue_degrees * weight * smooth(0.006, 0.05, relative)).to_radians();
+                    let (sin, cos) = angle.sin_cos();
+                    let gain = gain.max(0.0) * if l > 0.025 { adjusted_l / l } else { 1.0 };
+                    from_oklab([
+                        adjusted_l,
+                        gain * (a * cos - b * sin),
+                        gain * (b * cos + a * sin),
+                    ])
                 }
                 Photographic::ChannelBalance { ev } => {
                     std::array::from_fn(|i| rgb[i] * ev[i].exp2())
@@ -873,24 +785,15 @@ pub(crate) fn apply(
                     chroma,
                 } => {
                     let [l, a, b] = oklab(rgb);
-                    let chroma = if version == 2 {
-                        let existing = a.hypot(b) / l.max(0.025);
-                        chroma * grade_weight(zone, l) * smooth(0.0, 0.15, l)
-                            / (1.0 + 5.0 * existing.powi(2))
-                    } else {
-                        chroma * grade_weight(zone, l) * smooth(0.0, 0.15, l)
-                    };
+                    let existing = a.hypot(b) / l.max(0.025);
+                    let chroma = chroma * grade_weight(zone, l) * smooth(0.0, 0.15, l)
+                        / (1.0 + 5.0 * existing.powi(2));
                     let hue = hue_degrees.to_radians();
                     from_oklab([l, a + chroma * hue.cos(), b + chroma * hue.sin()])
                 }
-                Photographic::Curve {
-                    channel,
-                    ref points,
-                } => channel_map(rgb, channel, |v| {
-                    smooth_curve
-                        .as_ref()
-                        .map_or_else(|| curve(points, v), |curve| curve.sample(v))
-                }),
+                Photographic::Curve { channel, .. } => {
+                    channel_map(rgb, channel, |v| smooth_curve.as_ref().unwrap().sample(v))
+                }
                 Photographic::Levels {
                     channel,
                     black_point,
@@ -913,44 +816,33 @@ pub(crate) fn apply(
                     refinement,
                     ..
                 } => {
-                    if let Some(refinement) = refinement {
-                        let y = luminance(rgb);
-                        let pivot = refinement.pivot;
-                        let contrast =
-                            0.9 * refinement.contrast * (y.max(0.0) - pivot) / (y.max(0.0) + pivot);
-                        let gain = ((tone_ev + contrast) * mix).exp2();
-                        let rgb = rgb.map(|v| v * gain);
-                        let chroma_mix = mix;
-                        mix = 1.0;
-                        if chroma_delta == [0.0; 2] {
-                            rgb
-                        } else {
-                            let [l, a, b] = oklab(rgb);
-                            let before_l = l / gain.cbrt();
-                            let weight = refinement
-                                .zone
-                                .map_or(1.0, |zone| grade_weight(zone, before_l));
-                            let weight = weight
-                                * refinement.range.map_or(1.0, |range| {
-                                    range.coverage(b.atan2(a))
-                                        * smooth(0.015, 0.10, a.hypot(b) / l.max(0.025))
-                                });
-                            let weight = weight * chroma_mix * l.max(0.0) * smooth(0.0, 0.15, l);
-                            from_oklab([
-                                l,
-                                a + weight * chroma_delta[0],
-                                b + weight * chroma_delta[1],
-                            ])
-                        }
+                    let y = luminance(rgb);
+                    let pivot = refinement.pivot;
+                    let contrast =
+                        0.9 * refinement.contrast * (y.max(0.0) - pivot) / (y.max(0.0) + pivot);
+                    let gain = ((tone_ev + contrast) * mix).exp2();
+                    let rgb = rgb.map(|v| v * gain);
+                    let chroma_mix = mix;
+                    mix = 1.0;
+                    if chroma_delta == [0.0; 2] {
+                        rgb
                     } else {
-                        let rgb = rgb.map(|v| v * tone_ev.exp2());
-                        if chroma_delta == [0.0; 2] {
-                            rgb
-                        } else {
-                            let [l, a, b] = oklab(rgb);
-                            let w = smooth(0.0, 0.15, l);
-                            from_oklab([l, a + w * chroma_delta[0], b + w * chroma_delta[1]])
-                        }
+                        let [l, a, b] = oklab(rgb);
+                        let before_l = l / gain.cbrt();
+                        let weight = refinement
+                            .zone
+                            .map_or(1.0, |zone| grade_weight(zone, before_l));
+                        let weight = weight
+                            * refinement.range.map_or(1.0, |range| {
+                                range.coverage(b.atan2(a))
+                                    * smooth(0.015, 0.10, a.hypot(b) / l.max(0.025))
+                            });
+                        let weight = weight * chroma_mix * l.max(0.0) * smooth(0.0, 0.15, l);
+                        from_oklab([
+                            l,
+                            a + weight * chroma_delta[0],
+                            b + weight * chroma_delta[1],
+                        ])
                     }
                 }
                 Photographic::Exposure { .. } => unreachable!("exposure uses an EV-weighted gain"),
@@ -979,112 +871,12 @@ pub(crate) fn apply_exposure(raster: &mut Raster, ev: f64, strength: f64, weight
         });
 }
 
-fn detail(
-    raster: &mut Raster,
-    kind: DetailKind,
-    amount: f32,
-    radius: f32,
-    threshold: f32,
-    weights: Option<&[f32]>,
-) {
-    let (w, h) = (raster.width as usize, raster.height as usize);
-    let half = (radius * 3.0).ceil() as isize;
-    let mut kernel: Vec<f32> = (-half..=half)
-        .map(|i| (-0.5 * (i as f32 / radius).powi(2)).exp())
-        .collect();
-    let norm = kernel.iter().sum::<f32>();
-    kernel.iter_mut().for_each(|value| *value /= norm);
-
-    // Blur associated samples and alpha together, so transparent pixels cannot introduce colored fringes.
-    let use_chroma = kind == DetailKind::ChromaNoiseReduction;
-    let mut horizontal = vec![[0.0; 4]; w * h];
-    horizontal
-        .par_chunks_mut(w)
-        .zip(raster.pixels.par_chunks(w))
-        .for_each(|(out, row)| {
-            for (x, pixel) in out.iter_mut().enumerate() {
-                for (i, &weight) in (-half..=half).zip(&kernel) {
-                    let [r, g, b, a] = row[(x as isize + i).clamp(0, w as isize - 1) as usize];
-                    if use_chroma {
-                        pixel[0] += weight * r;
-                        pixel[1] += weight * g;
-                        pixel[2] += weight * b;
-                    } else {
-                        pixel[0] += weight * luminance([r, g, b]);
-                    }
-                    pixel[3] += weight * a;
-                }
-            }
-        });
-    raster
-        .pixels
-        .par_chunks_mut(w)
-        .enumerate()
-        .for_each(|(y, row)| {
-            for (x, pixel) in row.iter_mut().enumerate() {
-                let [r, g, b, a] = *pixel;
-                let amount = amount * weights.map_or(1.0, |wts| wts[y * w + x]);
-                if a == 0.0 || amount == 0.0 {
-                    continue;
-                }
-                let mut blur = [0.0; 4];
-                for (i, &weight) in (-half..=half).zip(&kernel) {
-                    let source =
-                        horizontal[(y as isize + i).clamp(0, h as isize - 1) as usize * w + x];
-                    for c in 0..4 {
-                        blur[c] += source[c] * weight;
-                    }
-                }
-                if blur[3] <= 0.0 {
-                    continue;
-                }
-                let rgb = [r / a, g / a, b / a];
-                let y = luminance(rgb);
-                let adjusted = if use_chroma {
-                    let blurred = [blur[0] / blur[3], blur[1] / blur[3], blur[2] / blur[3]];
-                    let [_, aa, bb] = oklab(blurred);
-                    let [l, ca, cb] = oklab(rgb);
-                    let coverage = 1.0
-                        - smooth(
-                            threshold * 0.5,
-                            threshold * 3.0,
-                            (y - luminance(blurred)).abs(),
-                        );
-                    from_oklab([
-                        l,
-                        ca + amount * coverage * (aa - ca),
-                        cb + amount * coverage * (bb - cb),
-                    ])
-                } else {
-                    let delta = y - blur[0] / blur[3];
-                    let edge = smooth(threshold * 0.5, threshold * 3.0, delta.abs());
-                    let adjustment = match kind {
-                        DetailKind::LuminanceNoiseReduction => -delta * (1.0 - edge),
-                        DetailKind::Sharpening => {
-                            delta * smooth(threshold * 0.1, threshold, delta.abs())
-                        }
-                        DetailKind::Clarity => {
-                            delta * grade_weight(ToneZone::Midtones, y.max(0.0).cbrt())
-                        }
-                        DetailKind::Texture => {
-                            delta * (1.0 - edge) * smooth(threshold * 0.1, threshold, delta.abs())
-                        }
-                        DetailKind::ChromaNoiseReduction => unreachable!(),
-                    };
-                    // Add a neutral detail component rather than changing color ratios at dark edges.
-                    rgb.map(|value| value + amount * adjustment)
-                };
-                *pixel = [adjusted[0] * a, adjusted[1] * a, adjusted[2] * a, a];
-            }
-        });
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn version_two_white_adapts_display_relative_whites_to_neutral() {
+    fn white_adapts_display_relative_whites_to_neutral() {
         let neutral = display_white(neutral_kelvin(), 0.0);
         for kelvin in [2500.0, 4000.0, 6500.0, 12000.0] {
             for tint in [-1.0, 0.0, 1.0] {
@@ -1099,7 +891,7 @@ mod tests {
     }
 
     #[test]
-    fn version_two_tone_orders_luminance_and_rolls_off_highlights() {
+    fn tone_orders_luminance_and_rolls_off_highlights() {
         for mask in 0..64 {
             let sign = |bit: u32| if mask & (1 << bit) == 0 { -1.0 } else { 1.0 };
             let tone = Tone {
@@ -1125,7 +917,7 @@ mod tests {
     }
 
     #[test]
-    fn version_two_curve_has_continuous_slopes_and_respects_the_authored_points() {
+    fn curve_has_continuous_slopes_and_respects_the_authored_points() {
         let points = [(0.0, 0.05), (0.25, 0.5), (0.7, 0.55), (1.0, 0.95)]
             .map(|(input, output)| CurvePoint { input, output });
         let smooth = SmoothCurve::new(&points);
@@ -1144,7 +936,7 @@ mod tests {
     }
 
     #[test]
-    fn version_two_color_uses_mask_strength_as_a_hue_angle() {
+    fn color_uses_mask_strength_as_a_hue_angle() {
         let swatch = |lightness| {
             let [r, g, b] = from_oklab([lightness, 0.2 * lightness, 0.0]);
             [r, g, b, 1.0]
@@ -1162,7 +954,7 @@ mod tests {
             lightness: 0.0,
             range: None,
         };
-        apply(&mut raster, 2, &op, 1.0, Some(&[0.5, 0.5, 0.0]));
+        apply(&mut raster, &op, 1.0, Some(&[0.5, 0.5, 0.0]));
         let mut relative_chroma = Vec::new();
         for [r, g, b, _] in raster.pixels[..2].iter().copied() {
             let [l, a, b] = oklab([r, g, b]);
@@ -1183,27 +975,6 @@ mod tests {
     }
 
     #[test]
-    fn curves_are_linear_between_points_and_keep_endpoint_headroom() {
-        let points = [
-            CurvePoint {
-                input: 0.0,
-                output: 0.1,
-            },
-            CurvePoint {
-                input: 0.5,
-                output: 0.7,
-            },
-            CurvePoint {
-                input: 1.0,
-                output: 0.9,
-            },
-        ];
-        for (input, expected) in [(0.25, 0.4), (0.75, 0.8), (-0.15, -0.05), (1.5, 1.4)] {
-            assert!((curve(&points, input) - expected).abs() < 1e-6);
-        }
-    }
-
-    #[test]
     fn spatial_detail_separates_noise_and_edges() {
         let original = [0.2, 0.2, 0.22, 0.2, 0.2, 0.8, 0.8, 0.8];
         let run = |kind| {
@@ -1212,13 +983,13 @@ mod tests {
                 height: 1,
                 pixels: original.map(|v| [v, v, v, 1.0]).to_vec(),
             };
-            detail(&mut raster, kind, 1.0, 0.8, 0.03, None);
+            detail::apply(&mut raster, kind, 1.0, 0.8, 0.03, None);
             raster.pixels
         };
         let denoised = run(DetailKind::LuminanceNoiseReduction);
         let sharpened = run(DetailKind::Sharpening);
         assert!(denoised[2][0] < original[2]);
-        assert_eq!(denoised[5][0], original[5]);
-        assert!(sharpened[5][0] > original[5]);
+        assert!((denoised[5][0] - original[5]).abs() <= 4.0 * f32::EPSILON);
+        assert!((sharpened[5][0] - original[5]).abs() <= 4.0 * f32::EPSILON);
     }
 }

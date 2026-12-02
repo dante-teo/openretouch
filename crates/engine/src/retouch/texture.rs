@@ -128,7 +128,6 @@ impl TextureRefinement {
 
 #[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
 pub struct TextureReport {
-    pub algorithm_version: u32,
     pub requested: TextureRefinement,
     pub effective_operation_strength: f32,
     pub effective_separation_radius: Option<u32>,
@@ -147,7 +146,6 @@ impl TextureReport {
     ) -> Self {
         let scales = area.map(|area| Scales::new(settings, area, size));
         Self {
-            algorithm_version: 2,
             requested: settings.clone(),
             effective_operation_strength: strength,
             effective_separation_radius: scales.map(|s| s.separation),

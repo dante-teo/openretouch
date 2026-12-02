@@ -15,7 +15,7 @@ use super::{
 
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct Frequency {
+pub struct FixedFrequency {
     /// Source pixels. Choose a scale just above the texture to retain.
     #[schemars(range(min = 1, max = 64))]
     pub radius: u32,
@@ -25,20 +25,19 @@ pub struct Frequency {
     #[serde(default = "one")]
     #[schemars(range(min = 0.0, max = 2.0))]
     pub texture: f32,
+    /// Even low-frequency luminance while preserving the base color ratios.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub luminance_only: bool,
     /// Low-frequency correction in Oklab coordinates.
     #[serde(default)]
     pub low_oklab: [f32; 3],
 }
 
-fn unit(value: f32) -> bool {
-    (0.0..=1.0).contains(&value)
-}
-
-impl Frequency {
+impl FixedFrequency {
     pub(super) fn validate(&self, masks: Option<&LocalMask>) -> Result<()> {
         if masks.is_none()
             || !(1..=64).contains(&self.radius)
-            || !unit(self.smoothing)
+            || !(0.0..=1.0).contains(&self.smoothing)
             || !(0.0..=2.0).contains(&self.texture)
             || self.low_oklab.iter().any(|v| !(-0.25..=0.25).contains(v))
         {
@@ -61,12 +60,9 @@ pub enum SkinReference {
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SkinCorrection {
-    HarmonizeV2 {
+    Harmonize {
         #[serde(default)]
         settings: super::Harmonization,
-    },
-    RefineTextureV2 {
-        settings: super::TextureRefinement,
     },
     ChromaMatch {
         reference: SkinReference,
@@ -78,21 +74,6 @@ pub enum SkinCorrection {
         threshold: f32,
         #[serde(default = "chroma_limit")]
         limit: f32,
-    },
-    ToneEven {
-        radius: u32,
-        #[serde(default = "smoothing")]
-        amount: f32,
-    },
-    TextureRecover {
-        radius: u32,
-        #[serde(default = "texture_gain")]
-        amount: f32,
-    },
-    Smooth {
-        radius: u32,
-        #[serde(default = "smoothing")]
-        amount: f32,
     },
     Brighten {
         ev: f32,
@@ -108,12 +89,6 @@ fn chroma_limit() -> f32 {
 fn redness_threshold() -> f32 {
     0.04
 }
-fn smoothing() -> f32 {
-    0.35
-}
-fn texture_gain() -> f32 {
-    0.15
-}
 
 impl SkinCorrection {
     pub(super) fn validate(&self, masks: Option<&LocalMask>) -> Result<()> {
@@ -121,8 +96,7 @@ impl SkinCorrection {
             return Err(invalid("skin correction requires a verified local mask"));
         }
         let valid = match self {
-            Self::HarmonizeV2 { settings } => return settings.validate(),
-            Self::RefineTextureV2 { settings } => return settings.validate(masks),
+            Self::Harmonize { settings } => return settings.validate(),
             Self::ChromaMatch { reference, limit } => {
                 (0.0..=0.15).contains(limit)
                     && match reference {
@@ -139,9 +113,6 @@ impl SkinCorrection {
             }
             Self::Brighten { ev } => (0.0..=2.0).contains(ev),
             Self::Saturation { amount } => (-1.0..=1.0).contains(amount),
-            Self::ToneEven { radius, amount }
-            | Self::TextureRecover { radius, amount }
-            | Self::Smooth { radius, amount } => (1..=64).contains(radius) && unit(*amount),
         };
         if !valid {
             return Err(invalid(
@@ -153,7 +124,7 @@ impl SkinCorrection {
 
     pub(crate) fn harmonization(&self) -> Option<&super::Harmonization> {
         match self {
-            Self::HarmonizeV2 { settings } => Some(settings),
+            Self::Harmonize { settings } => Some(settings),
             _ => None,
         }
     }
@@ -312,37 +283,6 @@ pub(super) fn skin(
     if let Some(settings) = correction.harmonization() {
         return super::harmonize::apply(input, patch, coverage, project, settings, strength);
     }
-    let frequency = match correction {
-        SkinCorrection::Smooth { radius, amount } => Some(Frequency {
-            radius: *radius,
-            smoothing: *amount,
-            texture: 1.0,
-            low_oklab: [0.0; 3],
-        }),
-        SkinCorrection::ToneEven { radius, amount } => Some(Frequency {
-            radius: *radius,
-            smoothing: *amount,
-            texture: 1.0,
-            low_oklab: [0.0; 3],
-        }),
-        SkinCorrection::TextureRecover { radius, amount } => Some(Frequency {
-            radius: *radius,
-            smoothing: 0.0,
-            texture: 1.0 + amount,
-            low_oklab: [0.0; 3],
-        }),
-        _ => None,
-    };
-    if let Some(settings) = frequency {
-        return frequency_edit(
-            input,
-            patch,
-            coverage,
-            &settings,
-            strength,
-            matches!(correction, SkinCorrection::ToneEven { .. }),
-        );
-    }
     let delta = if let SkinCorrection::ChromaMatch { reference, limit } = correction {
         match_delta(input, coverage, reference, project, *limit)?
     } else {
@@ -451,9 +391,8 @@ pub(super) fn frequency_edit(
     input: &Raster,
     patch: &mut Patch,
     coverage: &Coverage,
-    settings: &Frequency,
+    settings: &FixedFrequency,
     strength: f32,
-    tone_only: bool,
 ) -> Result<()> {
     if settings.smoothing == 0.0 && settings.texture == 1.0 && settings.low_oklab == [0.0; 3] {
         return Ok(());
@@ -497,7 +436,7 @@ pub(super) fn frequency_edit(
                 let base = low[j];
                 let mut corrected = base;
                 if let Some(smooth) = &smooth {
-                    let target = if tone_only {
+                    let target = if settings.luminance_only {
                         set_luminance(base, luminance(base), luminance(smooth[j]))
                     } else {
                         smooth[j]
@@ -573,13 +512,14 @@ mod tests {
             }
         }
         let mut patch = Patch::new(&image, area);
-        let settings = Frequency {
+        let settings = FixedFrequency {
+            luminance_only: false,
             radius: 7,
             smoothing: 0.75,
             texture: 1.0,
             low_oklab: [0.0; 3],
         };
-        frequency_edit(&image, &mut patch, &coverage, &settings, 1.0, false).unwrap();
+        frequency_edit(&image, &mut patch, &coverage, &settings, 1.0).unwrap();
         for i in 0..area.len() {
             let (x, y) = area.xy(i);
             if x >= 54 {

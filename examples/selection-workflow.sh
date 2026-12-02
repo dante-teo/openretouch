@@ -15,9 +15,9 @@ width=$(jq -r '.result.data[0].source.width' "$out/photo.json")
 height=$(jq -r '.result.data[0].source.height' "$out/photo.json")
 
 jq -n --arg rev "$revision" --argjson w "$width" --argjson h "$height" \
-  '{expect_revision:$rev,definition:{type:"ellipse",rect:{x:$w*0.10,y:$h*0.10,width:$w*0.80,height:$h*0.80}}}' > "$out/target.json"
+  '{expect_revision:$rev,definition:{type:"ellipse",rect:{x:($w*0.10),y:($h*0.10),width:($w*0.80),height:($h*0.80)}}}' > "$out/target.json"
 jq -n --arg rev "$revision" --argjson w "$width" --argjson h "$height" \
-  '{expect_revision:$rev,definition:{type:"rectangle",rect:{x:$w*0.45,y:$h*0.35,width:$w*0.10,height:$h*0.30}}}' > "$out/protect.json"
+  '{expect_revision:$rev,definition:{type:"rectangle",rect:{x:($w*0.45),y:($h*0.35),width:($w*0.10),height:($h*0.30)}}}' > "$out/protect.json"
 cli masks resolve "$photo" "$out/target.json" --request-id target > "$out/target-mask.json"
 cli masks resolve "$photo" "$out/protect.json" --request-id protect > "$out/protect-mask.json"
 target=$(jq -r .result.data.mask.id "$out/target-mask.json")

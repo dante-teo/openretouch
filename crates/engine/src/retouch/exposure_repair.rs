@@ -62,6 +62,7 @@ impl Project {
         let size = (photo.source.width, photo.source.height);
         let silhouette = crate::vision::subject_silhouette(self, &analysis.subjects[index], size)?;
         let parameters = Retouch::Inpaint {
+            mode: super::RepairMode::Patch,
             strokes: request.strokes,
         };
         parameters.validate(Some(&request.masks))?;
@@ -109,7 +110,6 @@ impl Project {
         drop(coverage);
         let edit = Edit::Add {
             adjustment: Adjustment::Retouch {
-                version: 2,
                 parameters,
                 masks: Some(request.masks),
                 group: None,

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare R12 and the two legacy releases on the same native portrait pixels."""
+"""Compare adaptive texture to the R7 and pre-cleanup R17 binaries on native portrait pixels."""
 
 import argparse
 import os
@@ -11,7 +11,7 @@ import tempfile
 import numpy as np
 from PIL import Image, ImageDraw
 
-from benchmark import Source, rect, region
+from benchmark import Source, region
 from benchlib import CASES, save, sha, verify_fixture
 from measure import lab, linear, luma, rgb16
 from validate_harmonization import PORTRAITS, color_edge, coordinates, verify_style
@@ -190,17 +190,17 @@ def verify_recovery(source, fixture, case, out):
         return cmd.request(label, ("op", "add", source.photo, "--parameters"), adjustment)
 
     softened = add("soften", {"type": "retouch", "masks": masks,
-        "parameters": {"tool": "frequency", "settings": {"radius": 6, "texture": .55}}})
+        "parameters": {"tool": "fixed_frequency", "settings": {"radius": 6, "texture": .55}}})
     edited = add("grade", {"type": "photographic",
         "parameters": {"operator": "white_balance", "kelvin": 5850, "tint": .1}})
     before, after = out / "graded-soft.png", out / "graded-recovered.png"
     source.native("graded-soft", edited["id"], roi, before)
     recovery = add("recover", {"type": "retouch", "masks": masks, "parameters": {
-        "tool": "skin", "correction": {"type": "refine_texture_v2", "settings": {
+        "tool": "frequency", "settings": {
             "separation_radius": 6, "texture_recovery": 1,
             "recovery_source": {"revision": softened["id"],
                 "operation": softened["graph"]["operations"][-1]["id"]},
-        }}}})
+        }}})
     source.native("graded-recovered", recovery["id"], roi, after)
     support, locked = coverage(source, roi, masks, out)
     result = measurement(rgb16(before, roi[2:]), rgb16(after, roi[2:]), support, locked, case)
@@ -227,15 +227,15 @@ def verify_recovery(source, fixture, case, out):
 def contact(out, labels):
     for name in labels:
         root = out / name
-        images = [root / "r12" / "before.png", root / "r7" / "after.png",
-                  root / "pre-r12" / "after.png", root / "r12" / "after.png"]
+        images = [root / "current" / "before.png", root / "r7" / "after.png",
+                  root / "r17" / "after.png", root / "current" / "after.png"]
         with Image.open(images[0]) as first:
             width, height = first.size
         sizes = dict(context=(width, height), detail=(min(272, width), min(228, height)))
         for mode, (w,h) in sizes.items():
             # Keep the selected detail at 1:1. The full native PNGs carry the rest of the ROI.
             view = Image.new("RGB", (4*w + 18, h+28), "#222222")
-            for i, (label, path) in enumerate(zip(("Original", "R7", "0.8.0", "R12"), images)):
+            for i, (label, path) in enumerate(zip(("Original", "R7", "R17", "Current"), images)):
                 with Image.open(path) as image:
                     cx, cy = DETAIL_CENTERS.get(name, (.5, .5))
                     x = max(0, min(width-w, round(cx*width-w/2)))
@@ -249,14 +249,14 @@ def contact(out, labels):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for flag in ("baseline", "previous", "cli", "fixtures", "output"):
+    for flag in ("baseline", "r17", "cli", "fixtures", "output"):
         parser.add_argument("--"+flag, type=Path, required=True)
     parser.add_argument("--case", action="append")
     parser.add_argument("--vision-config", type=Path)
     args = parser.parse_args()
     args.output.mkdir(parents=True)
     args.output = args.output.resolve()
-    stages = {"r7": args.baseline.resolve(), "pre-r12": args.previous.resolve(), "r12": args.cli.resolve()}
+    stages = {"r7": args.baseline.resolve(), "r17": args.r17.resolve(), "current": args.cli.resolve()}
     env = os.environ | {"OPENRETOUCH_MEMORY_MIB": "4096", "OPENRETOUCH_CACHE_MIB": "1024",
                         "RAYON_NUM_THREADS": "10", "MAGICK_THREAD_LIMIT": "1"}
     results = {"immutable_r7_results_sha256": sha(Path(__file__).with_name("baseline-v0.3.0.json")),
@@ -268,25 +268,34 @@ def main():
             continue
         fixture = verify_fixture(args.fixtures, case["source"], False).resolve()
         result = results["cases"][name] = {"source": case["source"], "source_sha256": sha(fixture), "roi": case["roi"], "stages": {}}
-        v2 = {"tool": "frequency_v2", "settings": adaptive} if name == "frequency" else {
-            "tool": "skin", "correction": {"type": "refine_texture_v2", "settings": adaptive}}
+        def parameters(stage):
+            if stage == "r7":
+                return legacy
+            if stage == "r17":
+                return {"tool": "frequency_v2", "settings": adaptive}
+            return {"tool": "frequency", "settings": adaptive}
+
         for stage, cli in stages.items():
             out = args.output / name / stage
             out.mkdir(parents=True)
             with tempfile.TemporaryDirectory(dir=out) as scratch:
                 src = Source(Path(scratch), case["source"], cli, env, None)
                 evidence = ()
-                if stage == "r12":
+                if stage == "current":
                     evidence = VIEWS if name in {"micro-forehead-spot", "frequency",
                                                  "makeup-and-jewelry", "redhead-cheek"} else ("luminance-difference",)
-                result["stages"][stage] = run(src, fixture, case, v2 if stage == "r12" else legacy,
+                result["stages"][stage] = run(src, fixture, case, parameters(stage),
                                               evidence, out)
             m = result["stages"][stage]
             print(name, stage, f"fine={m['fine_band_ratio']:.4f}", f"tone={m['local_tonal_band_ratio']:.4f}",
                   f"texture={m['texture_retention_r7']:.4f}", m["timing"], flush=True)
-        result["legacy_pixels_identical"] = (result["stages"]["r7"]["checksums"] ==
-                                             result["stages"]["pre-r12"]["checksums"])
-        old, new = [result["stages"][stage] for stage in ("pre-r12", "r12")]
+        dimensions = case["roi"][2:]
+        np.testing.assert_array_equal(
+            rgb16(args.output / name / "r17" / "after.png", dimensions),
+            rgb16(args.output / name / "current" / "after.png", dimensions),
+            err_msg=name,
+        )
+        old, new = [result["stages"][stage] for stage in ("r7", "current")]
         assert new["hard_protected_changed"] == new["outside_changed"] == 0, name
         assert new["newly_clipped"] <= old["newly_clipped"], name
         if case.get("spot_probe"):
@@ -297,7 +306,7 @@ def main():
     if not results["cases"]:
         parser.error("no cases matched")
     contact(args.output, results["cases"])
-    pairs = [(r["stages"]["pre-r12"]["timing"], r["stages"]["r12"]["timing"])
+    pairs = [(r["stages"]["r17"]["timing"], r["stages"]["current"]["timing"])
              for r in results["cases"].values()]
     results["median_runtime_ratio"] = statistics.median(new["seconds"]/old["seconds"] for old,new in pairs)
     results["largest_peak_rss_increase"] = max(new["peak_rss_bytes"]-old["peak_rss_bytes"] for old,new in pairs)
@@ -307,7 +316,7 @@ def main():
         out = args.output / "pinned-recovery"
         out.mkdir()
         with tempfile.TemporaryDirectory(dir=out) as scratch:
-            src = Source(Path(scratch), recipe["source"], stages["r12"], env, None)
+            src = Source(Path(scratch), recipe["source"], stages["current"], env, None)
             results["recovery"] = verify_recovery(src, fixture, coordinates(recipe, fixture), out)
         print("Pinned photographic recovery checked", flush=True)
     save(args.output / "results.json", results)
@@ -322,7 +331,7 @@ def main():
             } for photo, item in photos.items()}
         save(args.output / "style-results.json", style)
     if not all(r.get("r7_texture_bound_passed", True) for r in results["cases"].values()):
-        raise SystemExit("An R12 recipe missed its unchanged R7 texture bound")
+        raise SystemExit("An adaptive texture recipe missed its unchanged R7 texture bound")
 
 
 if __name__ == "__main__":

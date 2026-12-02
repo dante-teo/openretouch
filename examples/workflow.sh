@@ -19,6 +19,6 @@ run inspect compare "$short" -o "$work/comparison.png"
 second=$(run op update "$short" "$op" --ev 1 --expect-revision "$edit" --request-id edit-2)
 latest=$(jq -er '.result.data.id' <<<"$second")
 run history undo "$short" --expect-revision "$latest" --request-id undo-1
-run project open
+run project info
 run project validate
 run export "$short" --revision "$edit" -o "$work/final.jpg" --request-id export-1

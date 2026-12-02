@@ -1,10 +1,11 @@
-"""Measure and inspect native flyaway repairs against the pinned R7 and R13 executables."""
+"""Measure and inspect native flyaway repairs against R7 and R17."""
 
 import argparse
 from copy import deepcopy
 from dataclasses import dataclass
 from io import BytesIO
 import os
+import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import uuid
@@ -260,7 +261,7 @@ def refined_hair(cli, name, case, panels):
     return refined
 
 
-def evaluate(binary,label,version,case,source,clean,path,guard,defect,directory,panels):
+def evaluate(binary,engine,version,case,source,clean,path,guard,defect,directory,panels):
     directory.mkdir()
     cli = CLI(binary, directory/"session.orp", os.environ | {
         "OPENRETOUCH_CACHE_MIB":"0","RAYON_NUM_THREADS":"4","OPENRETOUCH_MEMORY_MIB":"3072",
@@ -280,16 +281,19 @@ def evaluate(binary,label,version,case,source,clean,path,guard,defect,directory,
                            {"masks":{"target":target},"min_length":12,"threshold":.013,
                             "limit":36,"roi":rect(case.roi),**context})
         out["detection"] = detector_accuracy(set_,path,case)
-        overlay = panels/f"{case.name}-detection.png"
+        overlay = panels/f"{case.name}-{engine}-detection.png"
         cli.run("overlay","retouch","hair","overlay",set_["id"],"-o",overlay)
     if path is None:
         after = native(cli,"after",ident,case.roi,directory/"after.png")
         out["metrics"] = {"changed_pixels": int(np.count_nonzero(np.any(after != before,axis=2)))}
     else:
         try:
-            revision = cli.request("repair",("op","add",ident,"--parameters"),{
-                "type":"retouch","version":version,"parameters":authored(case,path,version),"masks":masks,
-            })
+            recipe = {"type": "retouch", "parameters": authored(case, path, version), "masks": masks}
+            if engine == "current":
+                recipe["parameters"]["mode"] = "strand"
+            elif engine == "r17":
+                recipe["version"] = 3
+            revision = cli.request("repair", ("op", "add", ident, "--parameters"), recipe)
             operation = revision["graph"]["operations"][-1]["id"]
             report = cli.run("report","retouch","report",ident,operation)
             out["repair_issues"] = report.get("repair_issues",[])
@@ -322,7 +326,7 @@ def sheet(case, columns, output):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for flag in ("r7","previous","cli","fixtures","output"):
+    for flag in ("r7","r17","cli","fixtures","output"):
         parser.add_argument("--"+flag,type=Path,required=True)
     parser.add_argument("--fetch",action="store_true")
     parser.add_argument("--case",action="append",choices=[c.name for c in FIXTURES])
@@ -330,7 +334,7 @@ def main():
     root = args.output.resolve()
     root.mkdir(parents=True)
     binaries = {label:getattr(args,field).resolve(strict=True)
-                for label,field in [("r7","r7"),("pre-r14","previous"),("r14","cli")]}
+                for label,field in [("r7","r7"),("r17","r17"),("current","cli")]}
     result = {"binaries_sha256":{k:sha(p) for k,p in binaries.items()},"cases":{}}
     sources = CORPUS | ADDITIONAL_SOURCES
     failure = False
@@ -338,7 +342,14 @@ def main():
         if args.case and case.name not in args.case:
             continue
         record = sources[case.source] if case.source else None
-        source = verify_fixture(args.fixtures,case.source,args.fetch,record) if record else None
+        try:
+            source = verify_fixture(args.fixtures,case.source,args.fetch,record) if record else None
+        except (FileNotFoundError, subprocess.SubprocessError) as error:
+            result["cases"][case.name] = {"status": "missing_fixture", "source": record,
+                                          "error": str(error)}
+            print(f"{case.name}: {error}", flush=True)
+            failure = True
+            continue
         case_record = {"source": record,
                        "roi":case.roi,"note":case.hint,"engines":{}}
         with TemporaryDirectory(prefix=case.name+"-",dir=root) as work:
@@ -347,20 +358,22 @@ def main():
             case_record["reference_path"] = path
             case_record["protected_rect"] = guard
             columns = []
-            for version,(label,binary) in enumerate(binaries.items(),1):
+            for label,binary in binaries.items():
+                version = 1 if label == "r7" else 3
                 data,before,after = evaluate(binary,label,version,case,prepared,clean,path,guard,defect,stage/label,root)
                 if not columns:
                     columns = [("Native input",before),("Clean reference",clean.astype(np.uint16)*257 if clean is not None else None)]
                 columns.append((label,after))
                 case_record["engines"][label] = data
-                if label == "r14":
+                if label == "current":
+                    np.testing.assert_array_equal(after, columns[-2][1], err_msg=case.name)
                     failure |= bool(data["metrics"].get("protected_changes",0) or
                                     data["metrics"].get("outside_maximum_support_changes",0) or "error" in data)
             ir = root/f"{case.name}-native.png"
             sheet(case,columns,ir)
             case_record["native_sheet"] = {"path":ir.name,"sha256":sha(ir)}
         engines = case_record["engines"]
-        current = engines["r14"]
+        current = engines["current"]
         metrics = current["metrics"]
         if case.background == "preserve":
             failure |= current["detection"]["total"] != current["detection"]["unreviewed"] or metrics["changed_pixels"] != 0
@@ -370,8 +383,7 @@ def main():
             failure |= current["detection"]["path_recall"] < .6
             failure |= metrics["defect_mae_after"] > .4 * metrics["defect_mae_before"]
         if case.background == "frame":
-            failure |= any(metrics["defect_mae_after"] >= item["metrics"]["defect_mae_after"]
-                           for label,item in engines.items() if label != "r14")
+            failure |= metrics["defect_mae_after"] >= engines["r7"]["metrics"]["defect_mae_after"]
         result["cases"][case.name] = case_record
         print(case.name,metrics,flush=True)
     if result["binaries_sha256"] != {label:sha(path) for label,path in binaries.items()}:
