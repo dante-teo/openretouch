@@ -334,7 +334,7 @@ pub enum Adjustment {
     },
     Photographic {
         #[serde(default = "operation_version")]
-        #[schemars(range(min = 1, max = 1))]
+        #[schemars(range(min = 1, max = 2))]
         version: u32,
         parameters: Photographic,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -359,7 +359,7 @@ pub enum Adjustment {
     },
     Localized {
         #[serde(default = "operation_version")]
-        #[schemars(range(min = 1, max = 1))]
+        #[schemars(range(min = 1, max = 2))]
         version: u32,
         parameters: Photographic,
         masks: crate::LocalMask,
@@ -459,8 +459,8 @@ impl Adjustment {
                 parameters,
                 masks,
             } => {
-                validate_operation_version(*version, "localized")?;
-                parameters.validate()?;
+                validate_photographic_version(*version, "localized")?;
+                parameters.validate_version(*version)?;
                 masks.validate()
             }
             Self::Photographic {
@@ -468,8 +468,8 @@ impl Adjustment {
                 parameters,
                 mask,
             } => {
-                validate_operation_version(*version, "photographic")?;
-                parameters.validate()?;
+                validate_photographic_version(*version, "photographic")?;
+                parameters.validate_version(*version)?;
                 if let Some(mask) = mask {
                     mask.validate()?;
                 }
@@ -477,6 +477,13 @@ impl Adjustment {
             }
         }
     }
+}
+
+fn validate_photographic_version(version: u32, operation: &str) -> Result<()> {
+    if version == 2 {
+        return Ok(());
+    }
+    validate_operation_version(version, operation)
 }
 
 fn validate_operation_version(version: u32, operation: &str) -> Result<()> {
@@ -702,6 +709,8 @@ pub enum RenderKind {
         before: RenderTarget,
         after: RenderTarget,
         max_edge: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        roi: Option<PixelRegion>,
     },
     FlyawayEvidence {
         set: Uuid,
@@ -1315,6 +1324,8 @@ pub enum RenderInput {
         selection: Selection,
         operation: Uuid,
         max_edge: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        roi: Option<PixelRegion>,
     },
     Clipping {
         photo: String,
@@ -1326,6 +1337,8 @@ pub enum RenderInput {
         before: Selection,
         after: Selection,
         max_edge: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        roi: Option<PixelRegion>,
     },
     FlyawayEvidence {
         set: Uuid,

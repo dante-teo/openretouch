@@ -5673,3 +5673,133 @@ fn refined_liquify_reports_control_loss_to_batch_review_and_pins_the_line() {
             > 0.4
     );
 }
+
+#[test]
+fn photographic_version_two_keeps_historical_pixels_and_reports_edge_overshoot() {
+    use serde_json::json;
+
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path();
+    let project = root.join("photographic.orp");
+    let source = root.join("edge.png");
+    image::RgbImage::from_fn(48, 36, |x, _| {
+        image::Rgb([if x < 24 { 76 } else { 182 }; 3])
+    })
+    .save(&source)
+    .unwrap();
+    ok(&project, &["project", "create"]);
+    let photos = ok(&project, &["import", as_path(&source)]);
+    let photo = as_str(&photos[0]["short_id"]);
+    let settings = root.join("sharp.json");
+    let write = |version| {
+        json_file(
+            &settings,
+            json!({
+                "type":"photographic", "version":version,
+                "parameters":{"operator":"detail","kind":"sharpening","amount":0.9,"radius":1.1,"threshold":0.01}
+            }),
+        );
+    };
+    write(1);
+    let legacy = ok(
+        &project,
+        &["op", "add", photo, "--parameters", as_path(&settings)],
+    );
+    let revision = as_str(&legacy["id"]);
+    let operation = as_str(&legacy["graph"]["operations"][0]["id"]);
+    let inspect = |selection, other: &[&str]| {
+        let mut args = vec![
+            "inspect",
+            "quality",
+            photo,
+            "--revision",
+            selection,
+            "--roi",
+            "0,0,48,36",
+        ];
+        args.extend(other);
+        ok(&project, &args)
+    };
+    let before = inspect(revision, &["--before", "original"]);
+    assert!(
+        before["change"]["new_local_overshoot_pixels"]
+            .as_u64()
+            .unwrap()
+            > 20
+    );
+    let review = ok(&project, &["review", "batch", "--photo", photo]);
+    assert!(
+        review["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|finding| finding["issue"] == "sharpening_halo")
+    );
+
+    write(2);
+    let updated = ok(
+        &project,
+        &[
+            "op",
+            "update",
+            photo,
+            operation,
+            "--parameters",
+            as_path(&settings),
+        ],
+    );
+    let comparison = inspect(
+        as_str(&updated["id"]),
+        &["--operation", operation, "--profile", "display-p3"],
+    );
+    assert_eq!(comparison["change"]["new_local_overshoot_pixels"], 0);
+    assert_eq!(
+        comparison["after"]["luminance_histogram"],
+        comparison["before"]["luminance_histogram"]
+    );
+    assert_eq!(inspect(revision, &["--before", "original"]), before);
+
+    let native = root.join("comparison.png");
+    let job = ok(
+        &project,
+        &[
+            "inspect",
+            "operation",
+            photo,
+            operation,
+            "--roi",
+            "12,0,24,36",
+            "-o",
+            as_path(&native),
+        ],
+    );
+    assert_eq!(job["artifact"]["width"], 52);
+    assert_eq!(job["artifact"]["height"], 36);
+    assert_eq!(job["artifact"]["mappings"][1]["artifact"]["x"], 28.0);
+
+    json_file(
+        &settings,
+        json!({
+            "profile":{"type":"display_p3"},"gamut_mapping":"compress",
+            "resize":{"mode":"fit","width":24},"sharpening":0.7,"edge_aware_sharpening":true
+        }),
+    );
+    let export = root.join("final.png");
+    let job = ok(
+        &project,
+        &[
+            "export",
+            photo,
+            "--settings",
+            as_path(&settings),
+            "-o",
+            as_path(&export),
+        ],
+    );
+    assert_eq!(job["artifact"]["width"], 24);
+    assert_eq!(job["artifact"]["height"], 18);
+    assert_eq!(
+        ok(&project, &["photos", "show", photo])["current_revision"],
+        updated["id"]
+    );
+}

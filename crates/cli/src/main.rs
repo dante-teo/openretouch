@@ -159,10 +159,10 @@ enum Command {
         #[command(flatten)]
         output: Output,
         /// One-off JSON settings using the export-options schema.
-        #[arg(long, conflicts_with_all=["preset", "profile", "icc", "bits", "metadata", "metadata_fields", "metadata_tags"])]
+        #[arg(long, conflicts_with_all=["preset", "profile", "icc", "bits", "metadata", "metadata_fields", "metadata_tags", "gamut_compression"])]
         settings: Option<PathBuf>,
         /// Reuse a saved export preset. The output extension must match its format.
-        #[arg(long, conflicts_with_all=["quality", "profile", "icc", "bits", "metadata", "metadata_fields", "metadata_tags"])]
+        #[arg(long, conflicts_with_all=["quality", "profile", "icc", "bits", "metadata", "metadata_fields", "metadata_tags", "gamut_compression"])]
         preset: Option<Uuid>,
     },
     /// Plan, inspect and run persistent recipe and delivery batches.
@@ -246,6 +246,7 @@ enum SchemaName {
     ReviewIntent,
     ReviewReport,
     ReviewFinding,
+    QualityInspection,
 }
 
 #[derive(Args, Clone, Copy)]
@@ -565,6 +566,9 @@ struct Output {
     #[arg(long)]
     bits: Option<u8>,
     /// Policy for copying selected Exif fields from the original.
+    /// Compress chroma near the built-in output profile's gamut boundary.
+    #[arg(long)]
+    gamut_compression: bool,
     #[arg(long, value_enum, default_value = "strip")]
     metadata: MetadataArg,
     /// Fields to copy when using custom metadata. GPS requires explicit selection.
@@ -629,6 +633,11 @@ impl Output {
             quality: self.quality,
             options: ExportOptions {
                 profile,
+                gamut_mapping: if self.gamut_compression {
+                    GamutMapping::Compress
+                } else {
+                    GamutMapping::Clip
+                },
                 bits: self.bits,
                 metadata,
                 ..Default::default()
@@ -808,6 +817,9 @@ enum InspectCommand {
         after: Selection,
         #[arg(long, default_value_t = 1200, value_parser = clap::value_parser!(u32).range(1..=32768))]
         max_edge: u32,
+        /// Compare aligned pixels from the native revision grid.
+        #[arg(long, value_parser = parse_roi, conflicts_with = "max_edge")]
+        roi: Option<PixelRegion>,
         #[command(flatten)]
         output: Output,
     },
@@ -818,8 +830,24 @@ enum InspectCommand {
         operation: Uuid,
         #[arg(long, default_value_t = 1200, value_parser = clap::value_parser!(u32).range(1..=32768))]
         max_edge: u32,
+        /// Compare aligned pixels from the native revision grid.
+        #[arg(long, value_parser = parse_roi, conflicts_with = "max_edge")]
+        roi: Option<PixelRegion>,
         #[command(flatten)]
         output: Output,
+    },
+    /// Measure tonal, gamut, color and detail changes on a native pixel rectangle.
+    Quality {
+        #[command(flatten)]
+        target: Target,
+        #[arg(long, value_parser = parse_roi)]
+        roi: PixelRegion,
+        #[arg(long, conflicts_with = "operation")]
+        before: Option<Selection>,
+        #[arg(long)]
+        operation: Option<Uuid>,
+        #[arg(long, value_enum, default_value = "srgb")]
+        profile: ProfileArg,
     },
     /// Show sRGB black clipping in blue and white/channel clipping in red.
     Clipping {
@@ -1874,6 +1902,7 @@ enum Response {
     PatchDependency(PatchDependency),
     ReviewReport(ReviewReport),
     ReviewFinding(ReviewFinding),
+    QualityInspection(QualityInspection),
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -1949,6 +1978,7 @@ fn schema(name: SchemaName) -> Result<Response> {
         SchemaName::ReviewIntent => schema_for!(Vec<ReviewIntent>),
         SchemaName::ReviewReport => schema_for!(ReviewReport),
         SchemaName::ReviewFinding => schema_for!(ReviewFinding),
+        SchemaName::QualityInspection => schema_for!(QualityInspection),
     })?))
 }
 
@@ -2439,6 +2469,7 @@ fn run(cli: Cli) -> Result<Response> {
                 before,
                 after,
                 max_edge,
+                roi,
                 output,
             } => render(
                 RenderInput::Compare {
@@ -2446,6 +2477,7 @@ fn run(cli: Cli) -> Result<Response> {
                     before,
                     after,
                     max_edge,
+                    roi,
                 },
                 output,
             ),
@@ -2453,6 +2485,7 @@ fn run(cli: Cli) -> Result<Response> {
                 target,
                 operation,
                 max_edge,
+                roi,
                 output,
             } => render(
                 RenderInput::OperationComparison {
@@ -2460,9 +2493,24 @@ fn run(cli: Cli) -> Result<Response> {
                     selection: target.revision,
                     operation,
                     max_edge,
+                    roi,
                 },
                 output,
             ),
+            InspectCommand::Quality {
+                target,
+                roi,
+                before,
+                operation,
+                profile,
+            } => Ok(Response::QualityInspection(open()?.inspect_quality(
+                &target.photo,
+                &target.revision,
+                before.as_ref(),
+                operation,
+                roi,
+                select_profile(profile, None)?,
+            )?)),
             InspectCommand::Clipping {
                 target,
                 max_edge,

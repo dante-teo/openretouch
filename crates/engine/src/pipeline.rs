@@ -301,6 +301,24 @@ pub(crate) fn crop_mapping(
     Ok(())
 }
 
+fn apply_photographic(
+    raster: &mut Raster,
+    version: u32,
+    parameters: &Photographic,
+    strength: f64,
+    weights: Option<&[f32]>,
+) -> Result<()> {
+    if matches!(parameters, Photographic::Detail { .. }) {
+        resource::check_pixels(
+            raster.width,
+            raster.height,
+            if weights.is_some() { 36 } else { 32 },
+        )?;
+    }
+    adjustment::apply(raster, version, parameters, strength as f32, weights);
+    Ok(())
+}
+
 pub(crate) fn photographic_mask_weights(
     mask: &Mask,
     raster: &Raster,
@@ -585,32 +603,36 @@ impl Project {
                     )?;
                 }
                 Adjustment::Photographic {
-                    parameters, mask, ..
+                    version,
+                    parameters,
+                    mask,
                 } => {
                     let weights = mask
                         .as_ref()
                         .map(|mask| photographic_mask_weights(mask, &raster, previous.geometry))
                         .transpose()?;
-                    if matches!(parameters, Photographic::Detail { .. }) {
-                        crate::resource::check_pixels(
-                            raster.width,
-                            raster.height,
-                            if weights.is_some() { 36 } else { 32 },
-                        )?;
-                    }
-                    crate::adjustment::apply(
+                    apply_photographic(
                         &mut raster,
+                        *version,
                         parameters,
-                        strength as f32,
+                        strength,
                         weights.as_deref(),
-                    );
+                    )?;
                 }
                 Adjustment::Localized {
-                    parameters, masks, ..
+                    version,
+                    parameters,
+                    masks,
                 } => {
                     let weights =
                         crate::selection::sample_local(self, &raster, previous.geometry, masks)?;
-                    adjustment::apply(&mut raster, parameters, strength as f32, Some(&weights));
+                    apply_photographic(
+                        &mut raster,
+                        *version,
+                        parameters,
+                        strength,
+                        Some(&weights),
+                    )?;
                 }
                 Adjustment::Retouch { .. } => {
                     crate::retouch::apply(self, photo, &mut raster, op, strength)?;
@@ -881,9 +903,24 @@ impl Project {
                 before,
                 after,
                 max_edge,
+                roi,
             } => {
-                let (before, bmap) = self.render_target(before, None, Some(*max_edge))?;
-                let (after, mut amap) = self.render_target(after, None, Some(*max_edge))?;
+                if let Some(roi) = roi {
+                    resource::check_pixels(
+                        roi.width.saturating_mul(2).saturating_add(4),
+                        roi.height,
+                        32,
+                    )?;
+                }
+                let edge = roi.is_none().then_some(*max_edge);
+                let (before, bmap) = self.render_target(before, *roi, edge)?;
+                let (after, mut amap) = self.render_target(after, *roi, edge)?;
+                if roi.is_some() && bmap.transform_id != amap.transform_id {
+                    return Err(error(
+                        ErrorCode::InvalidArgument,
+                        "native comparison requires aligned revision grids",
+                    ));
+                }
                 let mut result = canvas(
                     before.width + 4 + after.width,
                     before.height.max(after.height),

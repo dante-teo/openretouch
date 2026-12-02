@@ -22,7 +22,7 @@ use crate::{
     selection, *,
 };
 
-const VERSION: &str = "review-v2";
+const VERSION: &str = "review-v3";
 const CACHE_DIRECTORY: &str = "review-cache-v1";
 const MAX_ARTIFACTS: usize = 24;
 
@@ -38,6 +38,7 @@ pub enum ReviewIssue {
     ExternalPatchSeam,
     ExternalPatchMisalignment,
     TextureLoss,
+    SharpeningHalo,
     HealingArtifact,
     HairResidual,
     HairDirectionDiscontinuity,
@@ -67,6 +68,9 @@ impl ReviewIssue {
             }
             Self::TextureLoss => {
                 "Native high-frequency luminance energy fell substantially in the affected region."
+            }
+            Self::SharpeningHalo => {
+                "The detail operation increased luminance overshoot near a photographic edge."
             }
             Self::HealingArtifact => {
                 "The repair introduced a strong edge across its blend boundary."

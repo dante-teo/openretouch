@@ -36,13 +36,40 @@ pub(super) fn tonal_mask(op: &Operation) -> bool {
 pub(super) const UNRESOLVED_REPAIR: &str = "unreconstructed_repair_support";
 
 fn issues(op: &Operation) -> &'static [ReviewIssue] {
+    const LOCAL: &[ReviewIssue] = &[
+        ProtectionViolation,
+        OutsideMaskChange,
+        MaskBoundaryLeakage,
+        IncompleteCoverage,
+    ];
     match &op.adjustment {
-        Adjustment::Localized { .. } | Adjustment::Photographic { mask: Some(_), .. } => &[
-            ProtectionViolation,
-            OutsideMaskChange,
-            MaskBoundaryLeakage,
-            IncompleteCoverage,
-        ],
+        Adjustment::Localized { parameters, .. }
+        | Adjustment::Photographic {
+            parameters,
+            mask: Some(_),
+            ..
+        } => match detail_issue(parameters) {
+            Some(SharpeningHalo) => &[
+                ProtectionViolation,
+                OutsideMaskChange,
+                MaskBoundaryLeakage,
+                IncompleteCoverage,
+                SharpeningHalo,
+            ],
+            Some(TextureLoss) => &[
+                ProtectionViolation,
+                OutsideMaskChange,
+                MaskBoundaryLeakage,
+                IncompleteCoverage,
+                TextureLoss,
+            ],
+            _ => LOCAL,
+        },
+        Adjustment::Photographic { parameters, .. } => match detail_issue(parameters) {
+            Some(SharpeningHalo) => &[SharpeningHalo],
+            Some(TextureLoss) => &[TextureLoss],
+            _ => &[],
+        },
         Adjustment::ExternalPatch { .. } => &[
             ProtectionViolation,
             OutsideMaskChange,
@@ -75,6 +102,17 @@ fn issues(op: &Operation) -> &'static [ReviewIssue] {
             _ => &[ProtectionViolation],
         },
         _ => &[],
+    }
+}
+
+fn detail_issue(parameters: &Photographic) -> Option<ReviewIssue> {
+    use crate::DetailKind;
+    let Photographic::Detail { kind, .. } = parameters else {
+        return None;
+    };
+    match kind {
+        DetailKind::Sharpening | DetailKind::Clarity | DetailKind::Texture => Some(SharpeningHalo),
+        DetailKind::LuminanceNoiseReduction | DetailKind::ChromaNoiseReduction => Some(TextureLoss),
     }
 }
 
@@ -116,6 +154,7 @@ pub(super) fn unsupported_checks() -> Vec<ReviewCheck> {
         ExternalPatchSeam,
         ExternalPatchMisalignment,
         TextureLoss,
+        SharpeningHalo,
         HealingArtifact,
         HairResidual,
         HairDirectionDiscontinuity,
@@ -137,6 +176,7 @@ pub(super) fn evidence_floor(issue: ReviewIssue) -> f64 {
         IncompleteCoverage => 0.4,
         ExternalPatchMisalignment => 0.38,
         TextureLoss => 0.28,
+        SharpeningHalo => 0.006,
         GeometricDeformation => 0.5,
         HairResidual => 0.025,
         HairDirectionDiscontinuity => 0.075,
@@ -307,21 +347,38 @@ pub(super) fn frame(
     let strength = review.revision.graph.operation_strength(review.op) as f32;
     let patch = match &review.op.adjustment {
         Adjustment::Localized {
-            masks, parameters, ..
+            version,
+            masks,
+            parameters,
         } => {
             let weights = selection::sample_local(review.project, &input, stage.geometry, masks)?;
             Some(adjusted_frame(
-                &input, review.op, parameters, strength, weights,
+                &input, review.op, *version, parameters, strength, weights,
             )?)
         }
         Adjustment::Photographic {
+            version,
             parameters,
             mask: Some(mask),
-            ..
         } => {
             let weights = crate::pipeline::photographic_mask_weights(mask, &input, stage.geometry)?;
             Some(adjusted_frame(
-                &input, review.op, parameters, strength, weights,
+                &input, review.op, *version, parameters, strength, weights,
+            )?)
+        }
+        Adjustment::Photographic {
+            version,
+            parameters,
+            mask: None,
+        } => {
+            crate::resource::check_pixels(
+                input.width,
+                input.height,
+                frame_bytes_per_pixel(review.op),
+            )?;
+            let weights = vec![1.0; input.pixels.len()];
+            Some(adjusted_frame(
+                &input, review.op, *version, parameters, strength, weights,
             )?)
         }
         Adjustment::ExternalPatch { parameters, .. } => Some(crate::external::patch::review_patch(
@@ -392,6 +449,7 @@ pub(super) fn frame_bytes_per_pixel(op: &Operation) -> u64 {
 fn adjusted_frame(
     input: &Raster,
     op: &Operation,
+    version: u32,
     settings: &Photographic,
     strength: f32,
     mut weights: Vec<f32>,
@@ -402,7 +460,7 @@ fn adjusted_frame(
         width: input.width,
         height: input.height,
     };
-    adjustment::apply(&mut output, settings, strength, Some(&weights));
+    adjustment::apply(&mut output, version, settings, strength, Some(&weights));
     weights.iter_mut().for_each(|weight| *weight *= strength);
     Ok(ReviewPatch {
         area: bounds(input),
@@ -596,6 +654,7 @@ impl Observations {
                 let unit = match issue {
                     IncompleteCoverage => "coverage_weight_gap",
                     TextureLoss => "relative_high_frequency_energy_loss",
+                    SharpeningHalo => "linear_rec2020_luminance_overshoot_increase",
                     HairResidual => "oklab_lightness_ridge_contrast",
                     HairDirectionDiscontinuity => "oklab_directional_gradient_delta",
                     _ => "linear_rec2020_channel_delta",
@@ -677,6 +736,7 @@ pub(super) fn scan(review: &OperationReview<'_>, intent: Option<IntentMasks<'_>>
     let checks = issues(review.op);
     let check_locality = checks.contains(&OutsideMaskChange);
     let check_texture = checks.contains(&TextureLoss);
+    let check_halo = checks.contains(&SharpeningHalo);
     let check_hair = checks.contains(&HairResidual);
     let boundary_issue = checks
         .iter()
@@ -750,6 +810,9 @@ pub(super) fn scan(review: &OperationReview<'_>, intent: Option<IntentMasks<'_>>
                 if gradient > 0.075 {
                     samples.record(HairDirectionDiscontinuity, Suspected, x, y, gradient, &[]);
                 }
+            }
+            if check_halo && weight >= 0.15 {
+                halo_check(&mut samples, &frame, x, y);
             }
             if let Some(issue) = boundary_issue {
                 let edge =
@@ -1152,6 +1215,35 @@ pub(crate) fn texture_amplitude(x: u32, y: u32, get: impl Fn(u32, u32) -> f32) -
         }
     }
     sum / 25.0
+}
+
+fn halo_check(samples: &mut Observations, frame: &Frame, x: u32, y: u32) {
+    use crate::quality::{edge_overshoot_increase, opaque};
+    if x == 0 || y == 0 || x + 1 >= frame.input.width || y + 1 >= frame.input.height {
+        return;
+    }
+    let ramp = |get: &dyn Fn(u32, u32) -> Pixel| {
+        let lightness = |x, y| opaque(get(x, y)).map(adjustment::luminance);
+        Some((
+            lightness(x, y)?,
+            [
+                lightness(x - 1, y)?,
+                lightness(x + 1, y)?,
+                lightness(x, y - 1)?,
+                lightness(x, y + 1)?,
+            ],
+        ))
+    };
+    let (Some((before, prior)), Some((after, current))) = (
+        ramp(&|x, y| frame.input_at(x, y)),
+        ramp(&|x, y| frame.output_at(x, y)),
+    ) else {
+        return;
+    };
+    let delta = edge_overshoot_increase(before, after, prior, current);
+    if f64::from(delta) >= evidence_floor(SharpeningHalo) {
+        samples.record(SharpeningHalo, Suspected, x, y, delta, &[]);
+    }
 }
 
 fn texture_check(samples: &mut Observations, frame: &Frame, x: u32, y: u32) {

@@ -17,6 +17,7 @@ mod pipeline;
 mod preset;
 mod preset_shape;
 mod project;
+mod quality;
 mod raw;
 mod render;
 mod resource;
@@ -28,14 +29,16 @@ mod style;
 mod vision;
 mod watermark;
 
-pub use adjustment::{Channel, CurvePoint, DetailKind, HueRange, Photographic, ToneZone};
+pub use adjustment::{
+    Channel, CurvePoint, DetailKind, HueRange, MatchRefinement, Photographic, ToneZone,
+};
 pub use batch::*;
 pub use collection::*;
 pub use delivery::{ExportResample, ExportResize, ResizeMode};
 pub use error::{Error, ErrorCode, Result};
 pub use export::{
-    ExportOptions, ExportProfile, JpegSubsampling, MetadataField, MetadataPolicy, PngCompression,
-    ProfileInfo, TiffCompression,
+    ExportOptions, ExportProfile, GamutMapping, JpegSubsampling, MetadataField, MetadataPolicy,
+    PngCompression, ProfileInfo, TiffCompression,
 };
 pub use export_preset::ExportPreset;
 pub use external::*;
@@ -53,6 +56,7 @@ pub use preset_shape::{
     ReshapeMaskDependency,
 };
 pub use project::Project;
+pub use quality::{QualityChange, QualityInspection, QualityMeasurements};
 pub use raw::{
     CameraProfile, Demosaic, RawDevelopment, RawSettings, RawVignetting, RawWhiteBalance,
 };

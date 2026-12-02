@@ -486,14 +486,21 @@ impl PresetItem {
     ) -> Result<Operation> {
         let mut operation = self.operation(existing.id, preset, category);
         let mut adjustment = existing.adjustment.clone();
-        let replacement = photographic_parameters(&operation.adjustment);
+        let (replacement_version, replacement) = photographic_parameters(&operation.adjustment);
         match &mut adjustment {
             Adjustment::Photographic {
+                version,
                 parameters,
                 mask: Some(_),
-                ..
             }
-            | Adjustment::Localized { parameters, .. } => *parameters = replacement,
+            | Adjustment::Localized {
+                version,
+                parameters,
+                ..
+            } => {
+                *parameters = replacement;
+                *version = replacement_version;
+            }
             _ => {
                 return Err(Error::new(
                     ErrorCode::InvalidGraph,
@@ -931,9 +938,10 @@ fn synchronize(
                     operation.anchor = existing.as_ref().and_then(|op| op.anchor.clone());
                 }
                 adjustment => {
+                    let (version, parameters) = photographic_parameters(adjustment);
                     *adjustment = Adjustment::Localized {
-                        version: 1,
-                        parameters: photographic_parameters(adjustment),
+                        version,
+                        parameters,
                         masks: resolved_item.masks.clone(),
                     };
                 }
@@ -984,10 +992,14 @@ fn synchronize(
     Ok(())
 }
 
-fn photographic_parameters(adjustment: &Adjustment) -> Photographic {
+fn photographic_parameters(adjustment: &Adjustment) -> (u32, Photographic) {
     match adjustment {
-        Adjustment::Photographic { parameters, .. } => parameters.clone(),
-        Adjustment::Exposure { ev } => Photographic::Exposure { ev: *ev },
+        Adjustment::Photographic {
+            version,
+            parameters,
+            ..
+        } => (*version, parameters.clone()),
+        Adjustment::Exposure { ev } => (1, Photographic::Exposure { ev: *ev }),
         _ => unreachable!("validated preset adjustment"),
     }
 }

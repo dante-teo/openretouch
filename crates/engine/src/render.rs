@@ -148,6 +148,7 @@ impl Project {
                 selection,
                 operation,
                 max_edge,
+                roi,
             } => {
                 check_edge(*max_edge)?;
                 let after = self.target(photo, selection)?;
@@ -170,6 +171,7 @@ impl Project {
                     },
                     after,
                     max_edge: *max_edge,
+                    roi: *roi,
                 }
             }
             RenderInput::Clipping {
@@ -188,12 +190,14 @@ impl Project {
                 before,
                 after,
                 max_edge,
+                roi,
             } => {
                 check_edge(*max_edge)?;
                 RenderKind::Compare {
                     before: self.target(photo, before)?,
                     after: self.target(photo, after)?,
                     max_edge: *max_edge,
+                    roi: *roi,
                 }
             }
             RenderInput::FlyawayEvidence { set, roi } => {
@@ -811,7 +815,19 @@ impl Project {
             raster = crate::delivery::resize(raster, settings, &mut mappings[0])?;
         }
         if options.sharpening != 0.0 {
-            crate::delivery::sharpen(&mut raster, options.sharpening)?;
+            if options.edge_aware_sharpening {
+                resource::check_pixels(raster.width, raster.height, 32)?;
+                crate::adjustment::detail_v2::apply(
+                    &mut raster,
+                    crate::DetailKind::Sharpening,
+                    options.sharpening,
+                    0.65,
+                    0.008,
+                    None,
+                );
+            } else {
+                crate::delivery::sharpen(&mut raster, options.sharpening)?;
+            }
         }
         for watermark in &options.watermarks {
             crate::watermark::apply(self, &mut raster, watermark)?;

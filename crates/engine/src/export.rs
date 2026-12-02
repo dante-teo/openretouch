@@ -30,6 +30,7 @@ use tiff::{
 
 use crate::{
     Error, ErrorCode, ExportResize, OutputFormat, Result, Watermark,
+    adjustment::{from_oklab, oklab},
     color::{self, Raster},
 };
 
@@ -108,10 +109,26 @@ pub enum TiffCompression {
     Deflate,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, JsonSchema, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GamutMapping {
+    #[default]
+    Clip,
+    Compress,
+}
+
+impl GamutMapping {
+    fn is_clip(&self) -> bool {
+        *self == Self::Clip
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ExportOptions {
     pub profile: ExportProfile,
+    #[serde(skip_serializing_if = "GamutMapping::is_clip")]
+    pub gamut_mapping: GamutMapping,
     /// Defaults to 8 for JPEG and 16 for PNG and TIFF.
     pub bits: Option<u8>,
     pub metadata: MetadataPolicy,
@@ -126,6 +143,9 @@ pub struct ExportOptions {
     #[schemars(range(min = 0.0, max = 2.0))]
     #[serde(skip_serializing_if = "is_zero")]
     pub sharpening: f32,
+    /// Use edge-protected sharpening on the final output pixel grid.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub edge_aware_sharpening: bool,
     #[schemars(length(max = 16))]
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub watermarks: Vec<Watermark>,
@@ -138,6 +158,14 @@ fn is_zero(value: &f32) -> bool {
 impl ExportOptions {
     pub(crate) fn validate(&self, format: OutputFormat) -> Result<()> {
         self.bits(format)?;
+        if self.gamut_mapping == GamutMapping::Compress
+            && matches!(self.profile, ExportProfile::Custom { .. })
+        {
+            return Err(Error::new(
+                ErrorCode::Unsupported,
+                "gamut compression requires a built-in output profile",
+            ));
+        }
         if self.png_compression.is_some() && format != OutputFormat::Png
             || self.tiff_compression.is_some() && format != OutputFormat::Tiff
             || self.jpeg_subsampling.is_some() && format != OutputFormat::Jpeg
@@ -222,8 +250,39 @@ impl ExportProfile {
     }
 
     pub fn icc(&self) -> Result<Vec<u8>> {
+        if *self == Self::Srgb {
+            return color::srgb_profile();
+        }
+        if let Self::Custom { icc } = self {
+            if !(128..=1024 * 1024).contains(&icc.len()) {
+                return Err(Error::new(
+                    ErrorCode::InvalidArgument,
+                    "custom ICC size must be 128 bytes to 1 MiB",
+                ));
+            }
+            let profile = color::parse_icc(icc)?;
+            if profile.color_space() != ColorSpaceSignature::RgbData {
+                return Err(Error::new(
+                    ErrorCode::Unsupported,
+                    "custom output ICC must describe RGB",
+                ));
+            }
+            output_transform(&profile)?;
+            return Ok(icc.clone());
+        }
+        let (name, profile) = self.builtin_profile(false)?;
+        named(profile, name)
+    }
+
+    fn builtin_profile(&self, linear: bool) -> Result<(&'static str, Profile)> {
+        let identity = || ToneCurve::new(1.0);
         let (name, primaries, white, curve) = match self {
-            Self::Srgb => return color::srgb_profile(),
+            Self::Srgb => (
+                "sRGB",
+                [(0.640, 0.330), (0.300, 0.600), (0.150, 0.060)],
+                (0.3127, 0.3290),
+                identity(),
+            ),
             Self::DisplayP3 => (
                 "Display P3",
                 [(0.680, 0.320), (0.265, 0.690), (0.150, 0.060)],
@@ -243,25 +302,15 @@ impl ExportProfile {
                 ToneCurve::new_parametric(4, &[1.8, 1.0, 0.0, 1.0 / 16.0, 0.03125])
                     .map_err(color::cms_error)?,
             ),
-            Self::Custom { icc } => {
-                if !(128..=1024 * 1024).contains(&icc.len()) {
-                    return Err(Error::new(
-                        ErrorCode::InvalidArgument,
-                        "custom ICC size must be 128 bytes to 1 MiB",
-                    ));
-                }
-                let profile = color::parse_icc(icc)?;
-                if profile.color_space() != ColorSpaceSignature::RgbData {
-                    return Err(Error::new(
-                        ErrorCode::Unsupported,
-                        "custom output ICC must describe RGB",
-                    ));
-                }
-                output_transform(&profile)?;
-                return Ok(icc.clone());
+            Self::Custom { .. } => {
+                return Err(Error::new(
+                    ErrorCode::Unsupported,
+                    "custom ICC has no built-in linear equivalent",
+                ));
             }
         };
-        named(color::rgb_profile(white, primaries, &curve)?, name)
+        let curve = if linear { identity() } else { curve };
+        Ok((name, color::rgb_profile(white, primaries, &curve)?))
     }
 }
 
@@ -276,21 +325,82 @@ fn output_transform(profile: &Profile) -> Result<Transform<[f32; 3], [f32; 3]>> 
     .map_err(color::cms_error)
 }
 
+pub(crate) struct Gamut {
+    columns: [[f32; 3]; 3],
+}
+
+impl Gamut {
+    pub(crate) fn new(profile: &ExportProfile) -> Result<Self> {
+        let (_, linear) = profile.builtin_profile(true)?;
+        let identity = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let mut columns = [[0.0; 3]; 3];
+        output_transform(&linear)?.transform_pixels(&identity, &mut columns);
+        Ok(Self { columns })
+    }
+
+    pub(crate) fn linear_rgb(&self, [r, g, b]: [f32; 3]) -> [f32; 3] {
+        std::array::from_fn(|i| {
+            r * self.columns[0][i] + g * self.columns[1][i] + b * self.columns[2][i]
+        })
+    }
+
+    fn fits(&self, rgb: [f32; 3]) -> bool {
+        self.linear_rgb(rgb)
+            .iter()
+            .all(|v| (-0.00002..=1.00002).contains(v))
+    }
+
+    fn compress(&self, rgb: [f32; 3]) -> [f32; 3] {
+        let [l, a, b] = oklab(rgb);
+        if !(0.0..1.0).contains(&l) {
+            return [f32::from(l >= 1.0); 3];
+        }
+        if a.abs().max(b.abs()) < 0.00001 {
+            return rgb;
+        }
+        let candidate = |scale| from_oklab([l, a * scale, b * scale]);
+        const KNEE: f32 = 0.88;
+        let mut upper = KNEE.recip();
+        if self.fits(candidate(upper)) {
+            return rgb;
+        }
+        // Find the target profile boundary along a constant-OKLab hue ray.
+        let mut lower = 0.0;
+        for _ in 0..15 {
+            let middle = 0.5 * (lower + upper);
+            if self.fits(candidate(middle)) {
+                lower = middle;
+            } else {
+                upper = middle;
+            }
+        }
+        let start = lower * KNEE;
+        let headroom = lower - start;
+        let excess = 1.0 - start;
+        let scale = start + excess * headroom / (headroom + excess);
+        candidate(scale)
+    }
+}
+
 fn color_samples<T: Send>(
     raster: &Raster,
-    color: &ExportProfile,
+    options: &ExportOptions,
     icc: &[u8],
     composite: bool,
     quantize: impl Fn([f32; 3], f32) -> T + Sync,
 ) -> Result<Vec<T>> {
+    let gamut = (options.gamut_mapping == GamutMapping::Compress)
+        .then(|| Gamut::new(&options.profile))
+        .transpose()?;
     let unassociate = |[r, g, b, a]: [f32; 4]| {
-        if composite {
+        let rgb = if composite {
             [r, g, b]
         } else if a > 0.0 {
             [r / a, g / a, b / a]
         } else {
             [0.0; 3]
-        }
+        };
+        gamut.as_ref().map_or(rgb, |gamut| gamut.compress(rgb))
     };
     let checked = |rgb: [f32; 3], alpha| {
         if rgb.iter().all(|value| value.is_finite()) {
@@ -302,7 +412,7 @@ fn color_samples<T: Send>(
             ))
         }
     };
-    if *color == ExportProfile::Srgb {
+    if options.profile == ExportProfile::Srgb {
         return raster
             .pixels
             .par_iter()
@@ -880,9 +990,8 @@ pub(crate) fn encode(
     let size = (raster.width, raster.height);
     let sample8 = |v: f32| (v * 255.0).round() as u8;
     let sample16 = |v: f32| (v * 65535.0).round() as u16;
-    let color = &options.profile;
     if format == OutputFormat::Jpeg {
-        let samples = color_samples(raster, color, icc, true, |rgb, _| rgb.map(sample8))?;
+        let samples = color_samples(raster, options, icc, true, |rgb, _| rgb.map(sample8))?;
         if let Some(sampling) = options.jpeg_subsampling {
             let jpeg_error = |message: jpeg_encoder::EncodingError| {
                 if let jpeg_encoder::EncodingError::IoError(err) = message {
@@ -916,7 +1025,7 @@ pub(crate) fn encode(
             )?;
         }
     } else if bits == 8 {
-        let samples = color_samples(raster, color, icc, false, |[r, g, b], a| {
+        let samples = color_samples(raster, options, icc, false, |[r, g, b], a| {
             [r, g, b, a].map(sample8)
         })?;
         if png {
@@ -940,7 +1049,7 @@ pub(crate) fn encode(
             )?;
         }
     } else {
-        let samples = color_samples(raster, color, icc, false, |[r, g, b], a| {
+        let samples = color_samples(raster, options, icc, false, |[r, g, b], a| {
             [r, g, b, a].map(sample16)
         })?;
         if png {
@@ -1069,6 +1178,84 @@ mod tests {
     use super::*;
 
     #[test]
+    fn builtin_icc_paths_preserve_in_gamut_color_and_map_high_chroma() {
+        // Reference encodings for linear Rec.2020 [0.23, 0.34, 0.45]
+        // from the CSS Color 4 matrices and transfer functions.
+        for (profile, reference) in [
+            (ExportProfile::Srgb, [0.42269435, 0.62846065, 0.7118551]),
+            (ExportProfile::DisplayP3, [0.4678167, 0.62297845, 0.7024848]),
+            (ExportProfile::AdobeRgb, [0.48892644, 0.6226559, 0.7028141]),
+            (
+                ExportProfile::ProPhotoRgb,
+                [0.47402737, 0.5455142, 0.6389494],
+            ),
+        ] {
+            let gamut = Gamut::new(&profile).unwrap();
+            let icc_data = profile.icc().unwrap();
+            let swatch = Raster {
+                width: 1,
+                height: 1,
+                pixels: vec![[0.23, 0.34, 0.45, 1.0]],
+            };
+            let encoding = color_samples(
+                &swatch,
+                &ExportOptions {
+                    profile: profile.clone(),
+                    ..Default::default()
+                },
+                &icc_data,
+                false,
+                |rgb, _| rgb,
+            )
+            .unwrap();
+            for (actual, expected) in encoding[0].into_iter().zip(reference) {
+                assert!(
+                    (actual - expected).abs() < 0.0002,
+                    "{profile:?}: {actual} vs {expected}"
+                );
+            }
+            let icc = color::parse_icc(&icc_data).unwrap();
+            let reverse = Transform::<[f32; 3], [f32; 3]>::new(
+                &icc,
+                PixelFormat::RGB_FLT,
+                &color::linear_rec2020().unwrap(),
+                PixelFormat::RGB_FLT,
+                Intent::RelativeColorimetric,
+            )
+            .unwrap();
+            let forward = output_transform(&icc).unwrap();
+            let references = [
+                [0.003; 3],
+                [0.18; 3],
+                [0.9; 3],
+                [0.42, 0.24, 0.18],
+                [0.22, 0.31, 0.34],
+            ];
+            let mut encoded = [[0.0; 3]; 5];
+            let mut roundtrip = [[0.0; 3]; 5];
+            forward.transform_pixels(&references, &mut encoded);
+            reverse.transform_pixels(&encoded, &mut roundtrip);
+            for (actual, expected) in roundtrip.into_iter().zip(references) {
+                assert_eq!(gamut.compress(expected), expected);
+                assert!(
+                    actual
+                        .into_iter()
+                        .zip(expected)
+                        .all(|(a, b)| (a - b).abs() < 8e-5)
+                );
+            }
+
+            let input = from_oklab([0.66, -0.48, 0.21]);
+            let mapped = gamut.compress(input);
+            assert!(gamut.fits(mapped));
+            let [l, a, b] = oklab(mapped);
+            assert!((l - 0.66).abs() < 1e-5);
+            assert!((b.atan2(a) - 0.21f32.atan2(-0.48)).abs() < 1e-4);
+            assert!(a.hypot(b) < 0.48f32.hypot(0.21));
+        }
+    }
+
+    #[test]
     fn display_p3_reference_red_round_trips_in_rec2020() {
         let srgb = ExportProfile::Srgb.icc().unwrap();
         let p3 = ExportProfile::DisplayP3.icc().unwrap();
@@ -1086,8 +1273,17 @@ mod tests {
             height: 1,
             pixels: pixels.to_vec(),
         };
-        let encoded =
-            color_samples(&raster, &ExportProfile::DisplayP3, &p3, false, |rgb, _| rgb).unwrap();
+        let encoded = color_samples(
+            &raster,
+            &ExportOptions {
+                profile: ExportProfile::DisplayP3,
+                ..Default::default()
+            },
+            &p3,
+            false,
+            |rgb, _| rgb,
+        )
+        .unwrap();
         assert!(encoded[0][0] > 0.9999);
         assert!(encoded[0][1] < 0.0002);
         assert!(encoded[0][2] < 0.0002);
