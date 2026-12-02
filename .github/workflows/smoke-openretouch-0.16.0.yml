@@ -1,0 +1,30 @@
+name: Verify the published OpenRetouch 0.16.0 Homebrew package
+on:
+  push:
+    branches: [release-build/smoke-v0.16.0]
+permissions:
+  contents: read
+jobs:
+  live-homebrew:
+    runs-on: macos-15
+    timeout-minutes: 12
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      HOMEBREW_NO_INSTALL_CLEANUP: '1'
+    steps:
+      - name: Install and check the published release from the tap
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          formula=dante-teo/tap/openretouch
+          brew tap dante-teo/tap
+          brew install "$formula"
+          prefix="$(brew --prefix "$formula")"
+          test "$("$prefix/bin/openretouch" --version)" = 'openretouch 0.16.0'
+          test -f "$prefix/licenses/lcms2-sys-4.2.0/LICENSE"
+          stage="$(mktemp -d)"
+          "$prefix/bin/openretouch" --project "$stage/check.orp" project create
+          "$prefix/bin/openretouch" --project "$stage/check.orp" project migrate-operations
+          "$prefix/bin/openretouch" capabilities correction_trials
+          brew test "$formula"
