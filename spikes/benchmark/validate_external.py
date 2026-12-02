@@ -431,14 +431,15 @@ def validate_case(case, engines, native_delta):
         checks["unchanged_qualification"] = current["status"] == reference["status"]
         checks["unchanged_alignment"] = error == reference["alignment"]
         if case.get("cast"):
-            # Excluding unsupported samples changes the robust color fit. Require
-            # sub-8-bit differences and retain the qualified boundary performance.
+            # Excluding unsupported samples changes the robust color fit. Keep the
+            # pixel delta sub-8-bit and use an absolute boundary budget so near-zero
+            # reference errors do not magnify a difference below four 16-bit steps.
             checks["near_identical_pre_cleanup_output"] = (
                 native_delta["maximum_channel_delta_lsb"] <= 16
                 and native_delta["mean_channel_delta_lsb"] <= 1
             )
             checks["retained_pre_cleanup_boundary_quality"] = all(
-                measurements[metric] <= reference["composite"][metric] * 1.01
+                measurements[metric] - reference["composite"][metric] <= 4 / 65535
                 for metric in ("boundary_oklab_mean", "boundary_luma_mae", "boundary_gradient_mae")
             )
         else:
