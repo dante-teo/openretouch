@@ -1,5 +1,6 @@
 mod adjustment;
 mod batch;
+mod cache;
 mod collection;
 mod color;
 mod delivery;
@@ -9,6 +10,7 @@ mod export_preset;
 mod external;
 mod geometry;
 mod heif;
+mod inspection;
 mod lens;
 mod model;
 mod operation_migration;
@@ -26,6 +28,7 @@ mod retouch;
 mod review;
 mod sampling;
 mod selection;
+mod storage;
 mod style;
 mod vision;
 mod watermark;
@@ -71,6 +74,7 @@ pub use sampling::{
 };
 
 pub use selection::*;
+pub use storage::*;
 pub use style::*;
 pub use vision::*;
 

@@ -784,6 +784,8 @@ pub struct Diagnostics {
     pub memory_budget_mib: Option<u64>,
     pub cache_budget_mib: Option<u64>,
     pub stage_budget_mib: Option<u64>,
+    pub review_cache_budget_mib: Option<u64>,
+    pub inspection_budget_mib: Option<u64>,
     pub rawtherapee_path: Option<PathBuf>,
 }
 
@@ -832,6 +834,8 @@ pub(crate) struct Stage {
     pub(crate) deformation_key: Option<String>,
 }
 
+pub(crate) const SOURCE_CACHE_PREFIX: &str = "r2-linear-rec2020-f32-v1-";
+
 pub(crate) fn base_stage(photo: &Photo, raw_develop: Option<&crate::RawDevelopment>) -> Stage {
     let (width, height) = (photo.source.width, photo.source.height);
     let source_key = photo.development(raw_develop).map_or_else(
@@ -844,7 +848,7 @@ pub(crate) fn base_stage(photo: &Photo, raw_develop: Option<&crate::RawDevelopme
             blake3::hash(identity.as_bytes()).to_string()
         },
     );
-    let key = format!("r2-linear-rec2020-f32-v1-{source_key}");
+    let key = format!("{SOURCE_CACHE_PREFIX}{source_key}");
     Stage {
         geometry: Geometry {
             window: Rect::image(width, height),

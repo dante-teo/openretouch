@@ -18,7 +18,7 @@ use crate::{
     },
 };
 
-const DATABASE: &str = "project.sqlite3";
+pub(crate) const DATABASE: &str = "project.sqlite3";
 const MANIFEST: &str = "openretouch-package.json";
 
 #[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
@@ -64,11 +64,11 @@ fn invalid(message: impl Into<String>) -> Error {
     Error::new(ErrorCode::InvalidProject, message)
 }
 
-fn is_digest(text: &str) -> bool {
+pub(crate) fn is_digest(text: &str) -> bool {
     text.len() == 64 && text.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-fn normal_path(path: &Path) -> bool {
+pub(crate) fn normal_path(path: &Path) -> bool {
     let Some(text) = path.to_str() else {
         return false;
     };
@@ -103,9 +103,9 @@ fn manifest_path_allowed(path: &Path) -> bool {
 }
 
 #[cfg(any(target_vendor = "apple", target_os = "linux"))]
-fn open_regular(root: &Path, relative: &Path) -> io::Result<File> {
+pub(crate) fn open_regular(root: &Path, relative: &Path) -> io::Result<File> {
     use rustix::fs::{Mode, OFlags, openat};
-    let mut parent = File::open(root)?;
+    let mut parent = Project::read_directory(root)?;
     let mut components = relative.components().peekable();
     while let Some(component) = components.next() {
         let Component::Normal(name) = component else {
@@ -127,7 +127,7 @@ fn open_regular(root: &Path, relative: &Path) -> io::Result<File> {
 }
 
 #[cfg(not(any(target_vendor = "apple", target_os = "linux")))]
-fn open_regular(_root: &Path, _relative: &Path) -> io::Result<File> {
+pub(crate) fn open_regular(_root: &Path, _relative: &Path) -> io::Result<File> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "safe package access requires macOS or Linux",
@@ -139,7 +139,7 @@ fn file_at(root: &Path, relative: &Path) -> Result<File> {
         .map_err(|e| invalid(format!("package dependency {}: {e}", relative.display())))
 }
 
-fn records<T: DeserializeOwned>(db: &Connection, sql: &str) -> Result<Vec<T>> {
+pub(crate) fn records<T: DeserializeOwned>(db: &Connection, sql: &str) -> Result<Vec<T>> {
     let mut query = db.prepare(sql)?;
     query
         .query_map([], |row| row.get::<_, String>(0))?
@@ -171,7 +171,7 @@ fn add_raw(deps: &mut BTreeSet<PathBuf>, root: &Path, raw: &RawDevelopment) -> R
     Ok(())
 }
 
-fn dependencies(
+pub(crate) fn dependencies(
     root: &Path,
     db: &Connection,
     photos: &[Photo],
@@ -221,7 +221,7 @@ fn dependencies(
     Ok(deps)
 }
 
-fn photos(db: &Connection) -> Result<Vec<Photo>> {
+pub(crate) fn photos(db: &Connection) -> Result<Vec<Photo>> {
     Ok(db
         .prepare(&format!("SELECT {PHOTO_COLUMNS} FROM photos"))?
         .query_map([], row_photo)?
@@ -354,6 +354,7 @@ fn validate_snapshot(root: &Path, manifest: &PackageManifest) -> Result<()> {
     let project = Project {
         root: root.to_owned(),
         db,
+        _access: Project::lock_access(root, false)?,
     };
     let schema: u32 = project
         .db

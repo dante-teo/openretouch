@@ -2,7 +2,6 @@ use image::{ImageEncoder, codecs::png::PngEncoder};
 
 use crate::{
     color::{self, Raster},
-    export::{self, Metadata},
     geometry,
     model::Geometry,
     pipeline,
@@ -244,42 +243,6 @@ fn cached_artifact(path: &Path, revision: Option<Uuid>) -> Option<ReviewArtifact
     Some(artifact)
 }
 
-fn publish(directory: &Path, name: &str, raster: &Raster) -> Result<(PathBuf, String)> {
-    let mut staged = tempfile::NamedTempFile::new_in(directory)?;
-    let options = ExportOptions::default();
-    let profile = options.profile.icc()?;
-    export::encode(
-        raster,
-        OutputFormat::Png,
-        90,
-        &options,
-        &Metadata::default(),
-        &profile,
-        staged.as_file_mut(),
-    )?;
-    persist_png(directory, name, staged)
-}
-
-fn persist_png(
-    directory: &Path,
-    name: &str,
-    mut staged: tempfile::NamedTempFile,
-) -> Result<(PathBuf, String)> {
-    let hash = crate::project::hash_file(staged.as_file_mut())?;
-    let mut path = directory.join(format!("{name}.png"));
-    match staged.persist_noclobber(&path) {
-        Ok(_) => {}
-        Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
-            if hash_path(&path).ok().as_ref() != Some(&hash) {
-                path = directory.join(format!("{name}-{}.png", Uuid::new_v4()));
-                error.file.persist_noclobber(&path).map_err(|e| e.error)?;
-            }
-        }
-        Err(error) => return Err(error.error.into()),
-    }
-    Ok((path, hash))
-}
-
 pub(super) fn comparison(
     project: &Project,
     scope: &ReviewScope,
@@ -307,8 +270,7 @@ pub(super) fn comparison(
     ))?;
     let digest = blake3::hash(&key).to_hex();
     let filename = format!("review-{}-{}", item.id, &digest[..12]);
-    fs::create_dir_all(&output.directory)?;
-    let directory = output.directory.canonicalize()?;
+    let directory = crate::inspection::directory(project, &output.directory)?;
     let record = cache_record(project, &directory, &filename)?;
     let original_ready = if original_stage.key == prefix[0].key {
         Ok(())
@@ -553,7 +515,7 @@ pub(super) fn comparison(
     } else {
         None
     };
-    let (path, blake3) = publish(&directory, &filename, &sheet)?;
+    let (path, blake3) = crate::inspection::publish(project, &directory, &filename, &sheet, None)?;
     let artifact = ReviewArtifact {
         path,
         blake3,
@@ -566,7 +528,7 @@ pub(super) fn comparison(
         reused: false,
     };
     if cacheable {
-        let _ = write_cache(&record, &artifact);
+        let _ = write_cache(project, &record, &artifact);
     }
     Ok(artifact)
 }
@@ -687,14 +649,19 @@ fn repair_mask(
             pixels.push(if failed { u16::MAX } else { 0 });
         }
     }
-    let mut staged = tempfile::NamedTempFile::new_in(directory)?;
+    let mut staged = crate::storage::staging_file(directory)?;
     PngEncoder::new(staged.as_file_mut()).write_image(
         bytemuck::cast_slice(&pixels),
         area.width,
         area.height,
         image::ExtendedColorType::L16,
     )?;
-    let (path, blake3) = persist_png(directory, &format!("{name}-unresolved"), staged)?;
+    let (path, blake3) = crate::inspection::persist_png(
+        review.project,
+        directory,
+        &format!("{name}-unresolved"),
+        staged,
+    )?;
     let mapping = stage_mapping(review, area)?;
     Ok(Some(ReviewRegionMask {
         path, blake3, mapping, operation_region: area,
@@ -766,7 +733,7 @@ pub(super) fn contact_sheet(
         );
         pipeline::label(&mut sheet, &item.id, x + 6, y + image_height + 26);
     }
-    let (path, blake3) = publish(&directory, &filename, &sheet)?;
+    let (path, blake3) = crate::inspection::publish(project, &directory, &filename, &sheet, None)?;
     let artifact = ReviewArtifact {
         path,
         blake3,
@@ -778,7 +745,7 @@ pub(super) fn contact_sheet(
         region_mask: None,
         reused: false,
     };
-    let _ = write_cache(&record, &artifact);
+    let _ = write_cache(project, &record, &artifact);
     Ok(Some(artifact))
 }
 
@@ -812,8 +779,7 @@ pub(super) fn trial_comparison(
                 .verify_dependencies(0..count, &[], &mut verified)?;
         }
     }
-    fs::create_dir_all(directory)?;
-    let directory = directory.canonicalize()?;
+    let directory = crate::inspection::directory(project, directory)?;
     let render = |roi: Option<PixelRegion>| -> Result<ReviewArtifact> {
         let key = serde_json::to_vec(&(VERSION, accepted.id, proposed.id, roi))?;
         let key = blake3::hash(&key).to_hex();
@@ -876,7 +842,7 @@ pub(super) fn trial_comparison(
         if left_warped || right_warped {
             limitations.push("Nonlinear retouch panels show pixel positions with no verified inverse source mapping.".into());
         }
-        let (path, blake3) = publish(&directory, &name, &sheet)?;
+        let (path, blake3) = crate::inspection::publish(project, &directory, &name, &sheet, None)?;
         let artifact = ReviewArtifact {
             path,
             blake3,
@@ -888,7 +854,7 @@ pub(super) fn trial_comparison(
             region_mask: None,
             reused: false,
         };
-        let _ = write_cache(&record, &artifact);
+        let _ = write_cache(project, &record, &artifact);
         Ok(artifact)
     };
     let comparison = render(roi)?;

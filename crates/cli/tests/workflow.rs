@@ -6161,3 +6161,257 @@ fn correction_trial_preserves_history_and_rechecks_changed_operations() {
     );
     ok(&project, &["project", "validate"]);
 }
+
+#[cfg(any(target_vendor = "apple", target_os = "linux"))]
+#[test]
+fn storage_cleanup_preserves_history_deliverables_and_unknown_paths() {
+    use serde_json::json;
+    use std::os::unix::fs::symlink;
+
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path();
+    let (project, imported) = texture_regression_project(root);
+    let photo = as_str(&imported["short_id"]);
+    let request = root.join("operation.json");
+    let mask = texture_regression_mask(&project, photo, &request, 8);
+    let mask_path = project.join("masks-v1").join(as_str(&mask["asset_blake3"]));
+    let mask_bytes = fs::read(&mask_path).unwrap();
+    json_file(
+        &request,
+        json!({"type":"retouch","masks":{"target":mask["id"]},
+            "parameters":{"tool":"dodge","ev":0.4,"strokes":[]}}),
+    );
+    let historical = ok(
+        &project,
+        &["op", "add", photo, "--parameters", as_path(&request)],
+    );
+    let revision = as_str(&historical["id"]);
+    let op = &historical["graph"]["operations"][0];
+    let run = |args: &[&str]| {
+        decode(
+            command(&project)
+                .env("OPENRETOUCH_CACHE_MIB", "32")
+                .env_remove("OPENRETOUCH_REVIEW_CACHE_MIB")
+                .args(args)
+                .output()
+                .unwrap(),
+            0,
+        )["result"]["data"]
+            .clone()
+    };
+    let before = root.join("retained.png");
+    run(&[
+        "inspect",
+        "image",
+        photo,
+        "--revision",
+        revision,
+        "-o",
+        as_path(&before),
+    ]);
+    json_file(
+        &request,
+        json!({"photo":photo,"operation":op["id"],"expected_revision":revision,"strength":0.5}),
+    );
+    let trial = run(&[
+        "review",
+        "trial",
+        as_path(&request),
+        "--compare-roi",
+        "8,8,30,30",
+    ]);
+    let disposable = std::path::PathBuf::from(as_str(&trial["comparison"]["path"]));
+    let preserved = std::path::PathBuf::from(as_str(&trial["context"]["path"]));
+    let preserve = as_path(preserved.strip_prefix(&project).unwrap());
+    assert!(disposable.is_file());
+    assert!(preserved.is_file());
+    let original = project.join(as_str(&imported["original_path"]));
+    let original_bytes = fs::read(&original).unwrap();
+    let cache = project.join("cache-v1");
+    let unexpected = cache.join("user.txt");
+    fs::write(&unexpected, "user data").unwrap();
+    let corrupt = cache.join("c".repeat(64));
+    fs::write(&corrupt, "broken cache").unwrap();
+    let abandoned = cache.join(".openretouch-stage-Ab12Xy");
+    fs::write(&abandoned, "interrupted").unwrap();
+    let foreign = root.join("foreign");
+    fs::create_dir(&foreign).unwrap();
+    let target = foreign.join("f".repeat(64));
+    fs::write(&target, "outside").unwrap();
+    symlink(&foreign, cache.join("directory")).unwrap();
+    let symlinked = cache.join("a".repeat(64));
+    symlink(&target, &symlinked).unwrap();
+    let hardlink = cache.join("d".repeat(64));
+    fs::hard_link(&original, &hardlink).unwrap();
+
+    let size = ok(&project, &["project", "size", "--details"]);
+    assert_eq!(
+        size["categories"]["originals"]["usage"]["logical_bytes"],
+        original_bytes.len() as u64
+    );
+    let schema = ok(&project, &["schema", "project-storage"]);
+    assert!(jsonschema::is_valid(&schema, &size));
+    let project_link = root.join("linked.orp");
+    symlink(&project, &project_link).unwrap();
+    assert_eq!(
+        invoke(&project_link, &["project", "clean", "--dry-run"], 2)["error"]["code"],
+        "invalid_argument"
+    );
+    let detail = |path: &Path| {
+        let path = as_path(path.strip_prefix(&project).unwrap());
+        size["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|file| file["path"] == path)
+            .unwrap()
+    };
+    assert_eq!(detail(&symlinked)["retention"], "unknown");
+    assert_eq!(detail(&hardlink)["eligible"], false);
+    assert_eq!(detail(&unexpected)["retention"], "unknown");
+    assert_eq!(detail(&corrupt)["eligible"], true);
+    assert_eq!(detail(&abandoned)["category"], "temporary");
+
+    let database = project.join("project.sqlite3");
+    let accepted = fs::read(&database).unwrap();
+    let stale = ok(&project, &["project", "clean", "--dry-run"]);
+    assert_eq!(fs::read(&database).unwrap(), accepted);
+    assert!(corrupt.is_file());
+    let undone = ok(&project, &["history", "undo", photo]);
+    assert_eq!(
+        invoke(
+            &project,
+            &["project", "clean", "--apply", as_str(&stale["plan_id"])],
+            4
+        )["error"]["code"],
+        "revision_conflict"
+    );
+    assert!(corrupt.is_file());
+    assert_eq!(
+        invoke(
+            &project,
+            &["project", "clean", "--preserve", "../foreign"],
+            2
+        )["error"]["code"],
+        "invalid_argument"
+    );
+    let reader = openretouch_engine::Project::open_for_review(&project).unwrap();
+    let blocked = ok(&project, &["project", "clean", "--dry-run"]);
+    assert!(blocked["plan_id"].is_null());
+    assert!(!blocked["conflicts"].as_array().unwrap().is_empty());
+    assert_eq!(
+        invoke(
+            &project,
+            &["project", "clean", "--apply", as_str(&stale["plan_id"])],
+            4
+        )["error"]["code"],
+        "job_conflict"
+    );
+    drop(reader);
+
+    let plan = ok(
+        &project,
+        &[
+            "project",
+            "clean",
+            "--dry-run",
+            "--preserve",
+            preserve,
+            "--details",
+        ],
+    );
+    let cleaned = ok(
+        &project,
+        &[
+            "project",
+            "clean",
+            "--apply",
+            as_str(&plan["plan_id"]),
+            "--preserve",
+            preserve,
+        ],
+    );
+    assert_eq!(cleaned["reclaimed"], plan["eligible"]);
+    assert_eq!(cleaned["integrity"]["checked_revisions"], 2);
+    assert_eq!(fs::read(&original).unwrap(), original_bytes);
+    assert_eq!(fs::read(&mask_path).unwrap(), mask_bytes);
+    assert!(!corrupt.exists() && !abandoned.exists() && !disposable.exists());
+    assert!(preserved.is_file() && unexpected.is_file() && hardlink.is_file());
+    assert_eq!(fs::read(&symlinked).unwrap(), b"outside");
+    assert_eq!(fs::read(&target).unwrap(), b"outside");
+    assert_eq!(
+        ok(
+            &project,
+            &[
+                "history",
+                "redo",
+                photo,
+                "--expect-revision",
+                as_str(&undone["id"])
+            ]
+        )["id"],
+        revision
+    );
+    let after = root.join("recreated.png");
+    run(&[
+        "inspect",
+        "image",
+        photo,
+        "--revision",
+        revision,
+        "-o",
+        as_path(&after),
+    ]);
+    assert_eq!(fs::read(before).unwrap(), fs::read(after).unwrap());
+    let regenerated = run(&[
+        "review",
+        "trial",
+        as_path(&request),
+        "--compare-roi",
+        "8,8,30,30",
+    ]);
+    assert_eq!(
+        trial["comparison"]["blake3"],
+        regenerated["comparison"]["blake3"]
+    );
+    assert!(disposable.is_file());
+}
+
+#[cfg(any(target_vendor = "apple", target_os = "linux"))]
+#[test]
+fn render_cache_evicts_older_entries_and_can_be_bypassed() {
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path();
+    let project = root.join("budget.orp");
+    let source = root.join("source.png");
+    image::RgbImage::from_pixel(240, 200, image::Rgb([100, 80, 90]))
+        .save(&source)
+        .unwrap();
+    ok(&project, &["project", "create"]);
+    let imported = ok(&project, &["import", as_path(&source)]);
+    let photo = as_str(&imported[0]["short_id"]);
+    let render = |name, budget: &str| {
+        let dest = root.join(name);
+        decode(
+            command(&project)
+                .env("OPENRETOUCH_CACHE_MIB", budget)
+                .args(["inspect", "image", photo, "-o", as_path(&dest)])
+                .output()
+                .unwrap(),
+            0,
+        );
+        fs::read(dest).unwrap()
+    };
+    render("source-preview.png", "1");
+    ok(&project, &["op", "exposure", photo, "--ev", "0.3"]);
+    let warm = render("warm.png", "1");
+    let size = ok(&project, &["project", "size"]);
+    let cache = &size["categories"]["render_cache"]["eligible"];
+    assert_eq!(cache["files"], 1);
+    assert_eq!(cache["logical_bytes"], 240 * 200 * 16 + 32);
+    assert_eq!(render("uncached.png", "0"), warm);
+    assert_eq!(
+        ok(&project, &["project", "size"])["categories"]["render_cache"]["eligible"],
+        *cache
+    );
+}

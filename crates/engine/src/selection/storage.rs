@@ -73,7 +73,7 @@ pub(super) fn save(project: &Project, values: &[f32], width: u32, height: u32) -
     sync_dir(&project.root)?;
     let dest = directory.join(&digest);
     if !dest.exists() {
-        let mut temp = NamedTempFile::new_in(&directory)?;
+        let mut temp = crate::storage::staging_file(&directory)?;
         temp.write_all(MAGIC)?;
         let mut encoder = ZlibEncoder::new(temp.as_file_mut(), Compression::fast());
         encoder.write_all(bytes)?;

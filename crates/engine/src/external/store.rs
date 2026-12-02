@@ -114,7 +114,7 @@ fn write_asset(
     size: (u32, u32),
     data: &[u8],
 ) -> Result<ExternalAsset> {
-    let mut file = tempfile::NamedTempFile::new_in(directory(project, id))?;
+    let mut file = crate::storage::staging_file(&directory(project, id))?;
     file.write_all(data)?;
     let result = observation(id, name, size, file.as_file_mut())?;
     publish(file, project, id, name)?;
@@ -199,7 +199,7 @@ pub(super) fn mask_samples(project: &Project, id: Uuid, asset: &ExternalAsset) -
 }
 
 fn raster_file(project: &Project, id: Uuid, name: &str, raster: &Raster) -> Result<ExternalAsset> {
-    let mut file = tempfile::NamedTempFile::new_in(directory(project, id))?;
+    let mut file = crate::storage::staging_file(&directory(project, id))?;
     if cfg!(target_endian = "little") {
         file.write_all(bytemuck::cast_slice(&raster.pixels))?;
     } else {
@@ -255,7 +255,7 @@ fn encode(
     options: &ExportOptions,
     metadata: &Metadata,
 ) -> Result<ExternalAsset> {
-    let mut file = tempfile::NamedTempFile::new_in(directory(project, id))?;
+    let mut file = crate::storage::staging_file(&directory(project, id))?;
     export::encode(
         raster,
         format,
@@ -268,27 +268,6 @@ fn encode(
     let result = observation(id, name, (raster.width, raster.height), file.as_file_mut())?;
     publish(file, project, id, name)?;
     Ok(result)
-}
-
-pub(super) fn png(
-    project: &Project,
-    id: Uuid,
-    name: &str,
-    raster: &Raster,
-) -> Result<ExternalAsset> {
-    let output = ExportOptions {
-        bits: Some(8),
-        ..Default::default()
-    };
-    encode(
-        project,
-        id,
-        name,
-        raster,
-        OutputFormat::Png,
-        &output,
-        &Metadata::default(),
-    )
 }
 
 fn crop_for(
@@ -478,7 +457,7 @@ fn prepare_assets(
         bit_depth: request.output.bits(format)?,
         manifest_path: relative(id).join("manifest.json"),
     };
-    let mut file = tempfile::NamedTempFile::new_in(directory(project, id))?;
+    let mut file = crate::storage::staging_file(&directory(project, id))?;
     serde_json::to_writer_pretty(file.as_file_mut(), &manifest)?;
     publish(file, project, id, "manifest.json")?;
     Ok(ExternalPreparation {

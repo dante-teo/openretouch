@@ -239,6 +239,9 @@ enum SchemaName {
     ExternalAlignmentRequest,
     ExternalAlignment,
     PackageManifest,
+    ProjectStorage,
+    CleanupPlan,
+    CleanupResult,
     ExportPreset,
     ExportOptions,
     Watermark,
@@ -408,6 +411,33 @@ enum ProjectCommand {
     },
     /// Check SQLite, revision graphs and the hash of every imported original.
     Validate,
+    /// Report project-owned file sizes and safely reclaimable storage.
+    Size {
+        /// Include individual paths and retention reasons.
+        #[arg(long)]
+        details: bool,
+    },
+    /// Plan storage cleanup, or apply a previously reviewed plan.
+    Clean {
+        /// Inspect the cleanup plan without removing files (the default).
+        #[arg(long, conflicts_with = "apply")]
+        dry_run: bool,
+        /// Confirm a plan ID from a dry-run with the same selection.
+        #[arg(long, value_name = "PLAN_ID")]
+        apply: Option<String>,
+        /// Select render_cache, review_cache, inspection, temporary or orphans.
+        #[arg(long = "category", value_delimiter = ',', value_parser = parse_storage_category)]
+        categories: Vec<StorageCategory>,
+        /// Preserve every file in these storage categories.
+        #[arg(long = "preserve-category", value_delimiter = ',', value_parser = parse_storage_category)]
+        preserve_categories: Vec<StorageCategory>,
+        /// Preserve a project-relative file or directory. Repeat as needed.
+        #[arg(long = "preserve")]
+        preserve: Vec<PathBuf>,
+        /// Include individual paths and retention reasons.
+        #[arg(long)]
+        details: bool,
+    },
     /// Write a verified portable project directory.
     Package {
         destination: PathBuf,
@@ -419,6 +449,10 @@ enum ProjectCommand {
     ValidatePackage { package: PathBuf },
     /// Restore a portable directory to a new --project PATH.orp.
     Restore { package: PathBuf },
+}
+
+fn parse_storage_category(value: &str) -> std::result::Result<StorageCategory, String> {
+    serde_json::from_value(Value::String(value.to_owned())).map_err(|error| error.to_string())
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -715,6 +749,7 @@ impl ReviewFilters {
 #[derive(Subcommand)]
 enum ReviewCommand {
     /// Review all current photos, or select photos and exact revisions.
+    #[command(group(clap::ArgGroup::new("review_output").args(["artifacts_dir", "temporary_artifacts"])))]
     Batch {
         /// Photo UUID or short ID, repeatable or comma-separated.
         #[arg(long = "photo", value_delimiter = ',', conflicts_with = "targets")]
@@ -737,19 +772,22 @@ enum ReviewCommand {
         /// Write comparison PNGs for the highest ranked findings to this directory.
         #[arg(long)]
         artifacts_dir: Option<PathBuf>,
+        /// Generate disposable project-managed evidence.
+        #[arg(long, conflicts_with = "artifacts_dir")]
+        temporary_artifacts: bool,
         #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u32).range(0..=24))]
         artifact_limit: u32,
         /// Add this many surrounding native pixels on each side.
         #[arg(long, default_value_t = 24, value_parser = clap::value_parser!(u32).range(0..=1024))]
         context: u32,
         /// Keep one pixel per operation-grid pixel in the evidence panels.
-        #[arg(long, requires = "artifacts_dir")]
+        #[arg(long, requires = "review_output")]
         native: bool,
         /// Also write a labeled contact sheet of those findings.
-        #[arg(long, requires = "artifacts_dir")]
+        #[arg(long, requires = "review_output")]
         contact_sheet: bool,
         /// Add issue-specific diagnostic panels to generated finding artifacts.
-        #[arg(long, requires = "artifacts_dir")]
+        #[arg(long, requires = "review_output")]
         diagnostics: bool,
     },
     /// Compare prior findings against the current or a pinned replacement revision.
@@ -1886,6 +1924,7 @@ fn capabilities() -> Capabilities {
             "semantic_retouch_presets",
             "external_patch_integration",
             "external_patch_registration",
+            "project_storage_management",
         ],
         unsupported: vec!["generative_editing", "project_archive", "gui"],
     }
@@ -1905,6 +1944,9 @@ enum Response {
     OperationMigration(OperationMigration),
     Validation(Validation),
     PackageManifest(PackageManifest),
+    ProjectStorage(StorageReport),
+    CleanupPlan(CleanupPlan),
+    CleanupResult(CleanupResult),
     ExportPreset(ExportPreset),
     ExportPresets(Vec<ExportPreset>),
     WatermarkAsset(String),
@@ -2032,6 +2074,9 @@ fn schema(name: SchemaName) -> Result<Response> {
         SchemaName::ExternalAlignmentRequest => schema_for!(ExternalAlignmentRequest),
         SchemaName::ExternalAlignment => schema_for!(ExternalAlignment),
         SchemaName::PackageManifest => schema_for!(PackageManifest),
+        SchemaName::ProjectStorage => schema_for!(StorageReport),
+        SchemaName::CleanupPlan => schema_for!(CleanupPlan),
+        SchemaName::CleanupResult => schema_for!(CleanupResult),
         SchemaName::ExportPreset => schema_for!(ExportPreset),
         SchemaName::ExportOptions => schema_for!(ExportOptions),
         SchemaName::Watermark => schema_for!(Watermark),
@@ -2348,6 +2393,35 @@ fn run(cli: Cli) -> Result<Response> {
                 Ok(Response::OperationMigration(report))
             }
             ProjectCommand::Validate => Ok(Response::Validation(open()?.validate()?)),
+            ProjectCommand::Size { details } => Ok(Response::ProjectStorage(
+                Project::storage_size(path()?, details)?,
+            )),
+            ProjectCommand::Clean {
+                dry_run: _,
+                apply,
+                categories,
+                preserve_categories,
+                preserve,
+                details,
+            } => {
+                let options = CleanupOptions {
+                    categories: categories.into_iter().collect(),
+                    preserve_categories: preserve_categories.into_iter().collect(),
+                    preserve: preserve.into_iter().collect(),
+                    details,
+                };
+                match apply {
+                    Some(token) => Ok(Response::CleanupResult(Project::clean_storage(
+                        path()?,
+                        &options,
+                        &token,
+                    )?)),
+                    None => Ok(Response::CleanupPlan(Project::plan_cleanup(
+                        path()?,
+                        &options,
+                    )?)),
+                }
+            }
             ProjectCommand::Package {
                 destination,
                 current_revision_only,
@@ -2461,6 +2535,7 @@ fn run(cli: Cli) -> Result<Response> {
                     min_priority,
                     limit,
                     artifacts_dir,
+                    temporary_artifacts,
                     artifact_limit,
                     context,
                     native,
@@ -2472,7 +2547,12 @@ fn run(cli: Cli) -> Result<Response> {
                         revision: revision.clone(),
                     }));
                     let scope = filters.scope(targets)?;
-                    let output = artifacts_dir.map(|directory| ReviewOutput {
+                    let directory = match artifacts_dir {
+                        Some(directory) => Some(project.retained_review_directory(&directory)?),
+                        None if temporary_artifacts => Some(project.review_artifact_directory()),
+                        None => None,
+                    };
+                    let output = directory.map(|directory| ReviewOutput {
                         directory,
                         limit: artifact_limit as usize,
                         context,
@@ -2513,8 +2593,10 @@ fn run(cli: Cli) -> Result<Response> {
                     filters,
                 } => {
                     let definition = read_json(&definition)?;
-                    let directory =
-                        artifacts_dir.unwrap_or_else(|| project.review_artifact_directory());
+                    let directory = match artifacts_dir {
+                        Some(directory) => project.retained_review_directory(&directory)?,
+                        None => project.review_artifact_directory(),
+                    };
                     Ok(Response::CorrectionTrial(project.trial_correction(
                         &definition,
                         &filters.scope(vec![])?,
@@ -2543,8 +2625,10 @@ fn run(cli: Cli) -> Result<Response> {
                         revision: target.revision,
                     }])?;
                     let output = ReviewOutput {
-                        directory: artifacts_dir
-                            .unwrap_or_else(|| project.review_artifact_directory()),
+                        directory: match artifacts_dir {
+                            Some(directory) => project.retained_review_directory(&directory)?,
+                            None => project.review_artifact_directory(),
+                        },
                         limit: 1,
                         context,
                         native: !preview,

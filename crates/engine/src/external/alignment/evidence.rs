@@ -1,5 +1,3 @@
-use uuid::Uuid;
-
 use crate::{
     Project, Result,
     color::{Pixel, Raster},
@@ -8,7 +6,7 @@ use crate::{
 
 use super::{
     AlignmentEvidence, AlignmentProposal, AlignmentRegionStatus, Registration, XY, luminance,
-    store, transform,
+    transform,
 };
 
 fn paint(image: &mut Raster, x: i32, y: i32, color: Pixel) {
@@ -57,7 +55,6 @@ fn edge(r: &Raster, i: usize) -> f32 {
 
 pub(super) fn render(
     project: &Project,
-    id: Uuid,
     reg: &Registration<'_>,
     proposal: &AlignmentProposal,
     opacity: f32,
@@ -126,12 +123,7 @@ pub(super) fn render(
         }
     }
     pipeline::blit(&mut sheet, &panel, 2 * w, h);
-    let artifact = store::png(
-        project,
-        id,
-        &format!("alignment-{}.png", Uuid::new_v4()),
-        &sheet,
-    )?;
+    let artifact = crate::inspection::external_evidence(project, "alignment", &sheet)?;
     let panel_mappings = (0..6)
         .map(|i| {
             let mut mapping = reg

@@ -19,7 +19,20 @@ pub(crate) fn budget() -> Result<u64> {
 }
 
 pub(crate) fn cache_limit() -> Result<Option<u64>> {
-    storage_limit("OPENRETOUCH_CACHE_MIB")
+    Ok(Some(
+        storage_limit("OPENRETOUCH_CACHE_MIB")?.unwrap_or(512 * 1024 * 1024),
+    ))
+}
+
+pub(crate) fn review_cache_limit() -> Result<u64> {
+    if cache_limit()? == Some(0) {
+        return Ok(0);
+    }
+    Ok(storage_limit("OPENRETOUCH_REVIEW_CACHE_MIB")?.unwrap_or(64 * 1024 * 1024))
+}
+
+pub(crate) fn inspection_limit() -> Result<u64> {
+    Ok(storage_limit("OPENRETOUCH_INSPECTION_MIB")?.unwrap_or(256 * 1024 * 1024))
 }
 
 pub(crate) fn stage_limit() -> Result<Option<u64>> {

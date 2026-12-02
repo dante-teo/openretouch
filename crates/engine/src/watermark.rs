@@ -10,7 +10,6 @@ use resvg::{
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use tempfile::NamedTempFile;
 
 use crate::{
     Error, ErrorCode, Point, Project, Resample, Result,
@@ -291,7 +290,7 @@ impl Project {
         let destination = self.root.join(relative_path(&digest)?);
         let directory = destination.parent().expect("watermark directory");
         fs::create_dir_all(directory)?;
-        let mut stage = NamedTempFile::new_in(directory)?;
+        let mut stage = crate::storage::staging_file(directory)?;
         stage.write_all(&bytes)?;
         parse(stage.as_file_mut(), &bytes, &digest)?;
         stage.as_file().sync_all()?;

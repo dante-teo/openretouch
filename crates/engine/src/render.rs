@@ -30,6 +30,12 @@ pub fn doctor() -> Diagnostics {
             .flatten()
             .map(|bytes| bytes / 1024 / 1024),
         memory_budget_mib: resource::budget().ok().map(|bytes| bytes / 1024 / 1024),
+        review_cache_budget_mib: resource::review_cache_limit()
+            .ok()
+            .map(|bytes| bytes / 1024 / 1024),
+        inspection_budget_mib: resource::inspection_limit()
+            .ok()
+            .map(|bytes| bytes / 1024 / 1024),
         stage_budget_mib: resource::stage_limit()
             .ok()
             .flatten()

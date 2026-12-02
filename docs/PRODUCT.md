@@ -42,6 +42,7 @@ Run `openretouch --help`, then `openretouch <command> --help` or `openretouch <c
 | --- | --- |
 | `doctor`, `capabilities`, `schema` | Check linked runtimes, discover features and publish JSON Schema |
 | `project create`, `project info`, `project validate`, `project migrate-operations` | Manage a `.orp` directory and verify original bytes and revision integrity |
+| `project size`, `project clean` | Measure project storage, preview reclaimable files, and apply a verified cleanup plan |
 | `project package`, `project validate-package`, `project restore` | Verify and relocate a portable project directory |
 | `import` | Import files or directories with optional `--reference` |
 | `photos list`, `photos show`, `photos tag` | Find files and assign ratings 0–5 and flags `none`, `pick` or `reject` |
@@ -109,7 +110,7 @@ openretouch --json --project SOURCE.orp batch photos BATCH --limit 50 --offset 0
 - `error` describes a photo-level failure. If a candidate makes an existing repair, mask or patch stale, the batch reports `needs_review` and leaves the previous revision active. Inspect the dependency and prepare a new plan for the affected photo. Also create a new plan after intentional changes to a pinned revision or binding.
 - `output_errors` and `export_jobs` follow the order of `outputs`. After an interruption or a delivery failure with unchanged inputs, run `batch resume BATCH` or add `--photo PHOTO_UUID` to retry one photo. Resume verifies successful output checksums before reusing the existing job IDs. An already completed output whose file is missing or changed needs a new export request at an unused path.
 
-The runner handles one photo at a time. Set `OPENRETOUCH_MEMORY_MIB` to bound estimated raster allocations and `RAYON_NUM_THREADS` to limit rendering threads. Set `OPENRETOUCH_CACHE_MIB` to cap new disposable render cache writes in the project. Use 0 to disable writes. `OPENRETOUCH_STAGE_MIB` limits the size of each temporary encoded output. A file exceeding that limit is never published. Status reports include each photo’s elapsed time and render job IDs. Recipe and export errors do not discard completed work on other photos.
+The runner handles one photo at a time. Set `OPENRETOUCH_MEMORY_MIB` to bound estimated raster allocations and `RAYON_NUM_THREADS` to limit rendering threads. The render and review caches use the [project storage budgets](#project-storage-and-cleanup). Status reports include each photo’s elapsed time and render job IDs. Recipe and export errors do not discard completed work on other photos.
 
 ### Adjust a collection with one style control
 
@@ -190,6 +191,22 @@ cmp approved.tiff restored.tiff
 ```
 
 Use an active revision UUID, a stored TIFF preset UUID and `jq` for this example. The destination directories and export paths must be new.
+
+### Project storage and cleanup
+
+```sh
+openretouch --project session.orp project size --json
+openretouch --project session.orp project clean --dry-run --json
+openretouch --project session.orp project clean --apply PLAN_ID --json
+```
+
+Size and dry-run report per-category file counts, logical bytes, allocated blocks, retention and eligible bytes. Use `--details` for project-relative paths and reasons. File counts include aliases, but byte totals count each inode once. Filesystem block reporting can include shared copy-on-write extents. External sources are counted separately from the project footprint. A conflict lists the reason and suppresses the plan ID. Schema names are `project-storage`, `cleanup-plan` and `cleanup-result`.
+
+The default plan selects `render_cache`, `review_cache`, `inspection` and `temporary`. Use `--category` to pick a subset or explicitly opt into `orphans`, which includes verifiable unreferenced semantic and RAW assets. Repeat `--preserve` with project-relative paths or `--preserve-category` to exempt files. Pass the same selection and preservation options to dry-run and apply. The plan ID expires when the project database or a selected file changes. Apply reports reclaimed bytes, skipped items and project integrity. Cleanup protects all retained revisions, copied and referenced originals, RAW materializations, masks, retained alternatives, export settings and assets, and unknown files. A running project operation can block cleanup.
+
+`review inspect` and `review trial` use temporary evidence by default. `review batch --temporary-artifacts` saves a disposable selection of findings and can include a contact sheet. External patch comparisons and alignment evidence are also disposable. Regenerate evidence by repeating the same review or external command with its pinned inputs. Supply `--artifacts-dir` for review evidence you intend to retain, or use an explicit output file for native crops, mask overlays, comparisons and export. Copy any automatic evidence you intend to keep to a destination outside the project's automatic evidence directory. Earlier review files with ambiguous ownership are preserved.
+
+The render cache defaults to 512 MiB (`OPENRETOUCH_CACHE_MIB`) and the review cache to 64 MiB (`OPENRETOUCH_REVIEW_CACHE_MIB`). New cache entries evict older unused entries as needed, and successful reads refresh the entry's recency. Set `OPENRETOUCH_CACHE_MIB=0` to bypass both caches or `OPENRETOUCH_REVIEW_CACHE_MIB=0` to bypass review cache only. Use cleanup to reclaim existing entries. Automatic evidence defaults to 256 MiB (`OPENRETOUCH_INSPECTION_MIB`). At its limit, reclaim temporary evidence or supply a retained output directory where supported. `OPENRETOUCH_STAGE_MIB` caps individual encoded staging outputs. Check the effective settings with `doctor --json`.
 
 ### Migrate saved operations
 

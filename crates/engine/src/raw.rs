@@ -502,7 +502,9 @@ pub(crate) fn develop(
     {
         return Ok((saved.record, saved.info));
     }
-    let work = tempfile::tempdir_in(&directory)?;
+    let work = tempfile::Builder::new()
+        .prefix(crate::storage::TEMP_PREFIX)
+        .tempdir_in(&directory)?;
     fs::create_dir(work.path().join("settings"))?;
     fs::create_dir(work.path().join("cache"))?;
     let reported = command(&backend, work.path()).arg("-v").output()?;
@@ -597,7 +599,7 @@ pub(crate) fn develop(
     info.interpretation = record.source_interpretation.clone();
     fs::rename(&output, materialized_path(&directory, &record.tiff_blake3))?;
     sync_dir(&directory)?;
-    let mut temp = tempfile::NamedTempFile::new_in(&directory)?;
+    let mut temp = crate::storage::staging_file(&directory)?;
     serde_json::to_writer(
         &mut temp,
         &Developed {

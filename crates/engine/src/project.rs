@@ -9,7 +9,6 @@ use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
 };
 use serde::{Serialize, de::DeserializeOwned};
-use tempfile::NamedTempFile;
 use uuid::Uuid;
 
 use crate::{color, model::stages, *};
@@ -75,6 +74,7 @@ const MIGRATIONS: &[&str] = &[
 pub struct Project {
     pub(crate) root: PathBuf,
     pub(crate) db: Connection,
+    pub(crate) _access: Option<File>,
 }
 
 pub(crate) fn now() -> i64 {
@@ -242,7 +242,7 @@ pub(crate) fn prepare_edit(
 }
 
 fn connect(path: &Path, create: bool) -> Result<Connection> {
-    let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE;
+    let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW;
     if create {
         flags |= OpenFlags::SQLITE_OPEN_CREATE;
     }
@@ -582,7 +582,12 @@ impl Project {
             }
         })?;
         let database = root.join("project.sqlite3");
-        if !database.is_file() || !root.join("originals").is_dir() {
+        if !database.symlink_metadata().is_ok_and(|m| m.is_file())
+            || !root
+                .join("originals")
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_dir())
+        {
             return Err(Error::new(
                 ErrorCode::InvalidProject,
                 "project database or originals directory is missing",
@@ -593,11 +598,15 @@ impl Project {
 
     /// Inspect or explicitly apply the saved operation conversion in one transaction.
     pub fn migrate_operations(path: &Path, apply: bool) -> Result<OperationMigration> {
-        let (_, database) = Self::locate(path)?;
+        let (root, database) = Self::locate(path)?;
+        let _access = Self::lock_access(&root, false)?;
         let mut db = if apply {
             connect(&database, false)?
         } else {
-            Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)?
+            Connection::open_with_flags(
+                database,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            )?
         };
         db.busy_timeout(Duration::from_secs(20))?;
         let tx = db.transaction_with_behavior(if apply {
@@ -635,8 +644,97 @@ impl Project {
 
     fn open_with_access(path: &Path, read_only: bool) -> Result<Self> {
         let (root, database) = Self::locate(path)?;
+        let access = Self::lock_access(&root, false)?;
+        Self::open_located(root, database, read_only, access)
+    }
+
+    pub(crate) fn lock_access(root: &Path, exclusive: bool) -> Result<Option<File>> {
+        #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+        {
+            let file = Self::read_directory(root)?;
+            let lock = if exclusive {
+                file.try_lock()
+            } else {
+                file.try_lock_shared()
+            };
+            lock.map_err(|error| match error {
+                std::fs::TryLockError::WouldBlock => Error::new(
+                    ErrorCode::JobConflict,
+                    if exclusive {
+                        "project is open in another process or operation"
+                    } else {
+                        "project cleanup or storage planning is active"
+                    },
+                ),
+                std::fs::TryLockError::Error(error) => error.into(),
+            })?;
+            Ok(Some(file))
+        }
+        #[cfg(not(any(target_vendor = "apple", target_os = "linux")))]
+        {
+            let _ = root;
+            if exclusive {
+                return Err(Error::new(
+                    ErrorCode::Unsupported,
+                    "safe cleanup requires macOS or Linux",
+                ));
+            }
+            Ok(None)
+        }
+    }
+
+    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+    pub(crate) fn read_directory(path: &Path) -> io::Result<File> {
+        use rustix::fs::{Mode, OFlags, open};
+        Ok(File::from(open(
+            path,
+            OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::RDONLY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?))
+    }
+
+    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+    pub(crate) fn storage_handle(&self) -> Result<File> {
+        Ok(match &self._access {
+            Some(file) => file.try_clone()?,
+            None => Self::read_directory(&self.root)?,
+        })
+    }
+
+    pub(crate) fn open_storage(path: &Path, require_idle: bool) -> Result<(Self, Option<String>)> {
+        if let Some(name) = path.file_name()
+            && path
+                .with_file_name(name)
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_symlink())
+        {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                "storage commands require the project directory itself",
+            ));
+        }
+        let (root, database) = Self::locate(path)?;
+        let (access, conflict) = match Self::lock_access(&root, true) {
+            Ok(access) => (access, None),
+            Err(error) if error.code == ErrorCode::JobConflict && !require_idle => {
+                (None, Some(error.message))
+            }
+            Err(error) => return Err(error),
+        };
+        Ok((Self::open_located(root, database, true, access)?, conflict))
+    }
+
+    fn open_located(
+        root: PathBuf,
+        database: PathBuf,
+        read_only: bool,
+        access: Option<File>,
+    ) -> Result<Self> {
         let db = if read_only {
-            let db = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            let db = Connection::open_with_flags(
+                database,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            )?;
             db.busy_timeout(Duration::from_secs(20))?;
             let application: u32 =
                 db.pragma_query_value(None, "application_id", |row| row.get(0))?;
@@ -664,7 +762,11 @@ impl Project {
             migrate(&mut db, None)?;
             db
         };
-        Ok(Self { root, db })
+        Ok(Self {
+            root,
+            db,
+            _access: access,
+        })
     }
 
     pub fn info(&self) -> Result<ProjectInfo> {
@@ -838,13 +940,27 @@ impl Project {
     }
 
     pub(crate) fn prepare_import(&self, source: PathBuf, mode: ImportMode) -> Result<Photo> {
+        if mode == ImportMode::Reference
+            && [
+                crate::storage::RENDER_CACHE,
+                crate::storage::REVIEW_CACHE,
+                crate::storage::INSPECTION,
+            ]
+            .iter()
+            .any(|dir| source.starts_with(self.root.join(dir)))
+        {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                "copy disposable evidence into the project or reference a retained source",
+            ));
+        }
         let name =
             path_text(source.file_name().map(Path::new).ok_or_else(|| {
                 Error::new(ErrorCode::InvalidArgument, "source has no file name")
             })?)?
             .to_owned();
         let originals = self.root.join("originals");
-        let mut snapshot = NamedTempFile::new_in(&originals)?;
+        let mut snapshot = crate::storage::staging_file(&originals)?;
         io::copy(&mut File::open(&source)?, snapshot.as_file_mut())?;
         let asset_hash = hash_file(snapshot.as_file_mut())?;
         let extension = source

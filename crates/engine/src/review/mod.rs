@@ -8,8 +8,8 @@ pub use correction::*;
 
 use std::{
     collections::{BTreeMap, HashSet},
-    fs::{self, File},
-    io::{Read, Write},
+    fs::File,
+    io::Read,
     ops::Range,
     path::{Path, PathBuf},
     time::Instant,
@@ -27,7 +27,7 @@ use crate::{
 };
 
 const VERSION: &str = "review-v5";
-const CACHE_DIRECTORY: &str = "review-cache-v1";
+use crate::storage::REVIEW_CACHE as CACHE_DIRECTORY;
 const MAX_ARTIFACTS: usize = 24;
 
 #[derive(
@@ -561,8 +561,8 @@ fn invalid(message: impl Into<String>) -> Error {
 
 fn read_cache<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
     let mut bytes = Vec::new();
-    File::open(path)
-        .ok()?
+    let file = crate::cache::read(path)?;
+    (&file)
         .take(32 * 1024 * 1024)
         .read_to_end(&mut bytes)
         .ok()?;
@@ -570,20 +570,16 @@ fn read_cache<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
     if blake3::hash(data).as_bytes() != checksum {
         return None;
     }
-    serde_json::from_slice(data).ok()
+    let value = serde_json::from_slice(data).ok()?;
+    crate::cache::used(&file);
+    Some(value)
 }
 
-fn write_cache(path: &Path, data: &impl Serialize) -> Result<()> {
-    if crate::resource::cache_limit()? == Some(0) {
-        return Ok(());
-    }
-    let directory = path.parent().expect("cache file has a parent");
-    fs::create_dir_all(directory)?;
-    let mut file = tempfile::NamedTempFile::new_in(directory)?;
+fn write_cache(project: &Project, path: &Path, data: &impl Serialize) -> Result<()> {
     let data = serde_json::to_vec(data)?;
-    file.write_all(blake3::hash(&data).as_bytes())?;
-    file.write_all(&data)?;
-    file.persist(path).map_err(|e| e.error)?;
+    if data.len() + blake3::OUT_LEN <= 32 * 1024 * 1024 {
+        crate::cache::write(project, path, blake3::hash(&data).as_bytes(), &data)?;
+    }
     Ok(())
 }
 
@@ -864,7 +860,7 @@ impl Project {
                     let pinned_masks = review.pinned_mask_ids(op)?;
                     review.verify_dependencies(0..index, &pinned_masks, &mut verified_masks)?;
                     let scan = detection::scan(&review, intent)?;
-                    let _ = write_cache(&cache, &scan);
+                    let _ = write_cache(self, &cache, &scan);
                     scan
                 };
                 item.effect.sampled_effect = scan.sampled_effect;
@@ -1012,7 +1008,28 @@ impl Project {
     }
 
     pub fn review_artifact_directory(&self) -> PathBuf {
-        self.root.join("review-artifacts-v1")
+        self.root.join(crate::storage::INSPECTION)
+    }
+
+    pub fn retained_review_directory(&self, path: &Path) -> Result<PathBuf> {
+        let path = std::path::absolute(path)?;
+        for ancestor in path.ancestors() {
+            if let Ok(canonical) = ancestor.canonicalize()
+                && canonical
+                    .join(path.strip_prefix(ancestor).expect("ancestor"))
+                    .starts_with(self.review_artifact_directory())
+            {
+                return Err(invalid(
+                    "choose a retained evidence directory outside automatic inspection storage",
+                ));
+            }
+        }
+        if path.starts_with(self.review_artifact_directory()) {
+            return Err(invalid(
+                "choose a retained evidence directory outside automatic inspection storage",
+            ));
+        }
+        Ok(path)
     }
 }
 

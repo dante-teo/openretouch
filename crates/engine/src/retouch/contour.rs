@@ -827,6 +827,27 @@ mod tests {
             )
             .unwrap();
 
+        #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+        let mut project = {
+            drop(project);
+            let options = crate::CleanupOptions {
+                categories: std::collections::BTreeSet::from([crate::StorageCategory::Orphans]),
+                ..Default::default()
+            };
+            let plan = Project::plan_cleanup(&root, &options).unwrap();
+            assert_eq!(
+                plan.storage.categories[&crate::StorageCategory::SemanticAnalysis]
+                    .usage
+                    .files,
+                1
+            );
+            assert_eq!(plan.storage.eligible.files, 0);
+            let result =
+                Project::clean_storage(&root, &options, plan.plan_id.as_deref().unwrap()).unwrap();
+            assert!(result.integrity.is_some());
+            Project::open(&root).unwrap()
+        };
+
         let proposals = project
             .propose_contour(
                 &photo.short_id,

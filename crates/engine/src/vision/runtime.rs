@@ -11,7 +11,6 @@ use image::{ImageEncoder, codecs::png::PngEncoder};
 use rayon::prelude::*;
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
-use tempfile::NamedTempFile;
 
 use super::*;
 use crate::{
@@ -390,6 +389,12 @@ struct Proposal {
     decoder_ms: u64,
 }
 
+pub(crate) fn frozen_grid_size(bytes: u64) -> bool {
+    [1, 6]
+        .into_iter()
+        .any(|channels| bytes == (GRID * GRID * channels * size_of::<f32>()) as u64)
+}
+
 fn load_grid(file: &Path, len: usize) -> Result<(Vec<f32>, Vec<u8>)> {
     let file = File::open(file).map_err(|e| failure(format!("missing vision evidence: {e}")))?;
     let mut bytes = Vec::with_capacity(len * 4);
@@ -414,7 +419,7 @@ fn freeze_grid(dir: &Path, file: &Path, channels: u32) -> Result<(EvidenceGrid, 
     let (values, bytes) = load_grid(file, GRID * GRID * channels as usize)?;
     let blake3 = blake3::hash(&bytes).to_string();
     let dest = dir.join(&blake3);
-    let mut temp = NamedTempFile::new_in(dir)?;
+    let mut temp = crate::storage::staging_file(dir)?;
     temp.write_all(&bytes)?;
     temp.as_file().sync_all()?;
     match temp.persist_noclobber(&dest) {
@@ -895,7 +900,9 @@ impl Project {
         )));
         drop(File::create(&marker.0)?);
         verify_installation(&installation)?;
-        let work = tempfile::tempdir_in(&directory)?;
+        let work = tempfile::Builder::new()
+            .prefix(crate::storage::TEMP_PREFIX)
+            .tempdir_in(&directory)?;
         let (width, height) = (photo.source.width, photo.source.height);
         let prompts = command
             .prompts

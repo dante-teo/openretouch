@@ -690,7 +690,6 @@ impl Project {
                         if request.evidence {
                             proposal.evidence = Some(evidence::render(
                                 self,
-                                prep.id,
                                 &reg,
                                 &proposal,
                                 request.overlay_opacity,
@@ -771,7 +770,6 @@ impl Project {
             for proposal in &mut proposals {
                 proposal.evidence = Some(evidence::render(
                     self,
-                    prep.id,
                     &reg,
                     proposal,
                     request.overlay_opacity,

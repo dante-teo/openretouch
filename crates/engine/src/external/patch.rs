@@ -1358,12 +1358,7 @@ impl Project {
                 );
             }
         }
-        let artifact = store::png(
-            self,
-            prepared.id,
-            &format!("comparison-{}.png", Uuid::new_v4()),
-            &sheet,
-        )?;
+        let artifact = crate::inspection::external_evidence(self, "comparison", &sheet)?;
         if !context {
             pipeline::crop_mapping(&mut mapping, stage.geometry, view_area)?;
         }

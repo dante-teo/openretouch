@@ -1,12 +1,7 @@
-use std::{
-    fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
-    path::Path,
-};
+use std::{fs::File, io::Read, path::Path};
 
 use font8x8::UnicodeFonts;
 use rayon::prelude::*;
-use tempfile::NamedTempFile;
 use uuid::Uuid;
 
 use crate::{
@@ -42,7 +37,7 @@ fn cache_hasher(stage: &Stage) -> blake3::Hasher {
 }
 
 fn open_cache(directory: &Path, stage: &Stage) -> Option<(File, blake3::Hash)> {
-    let mut file = File::open(directory.join(&stage.key)).ok()?;
+    let mut file = crate::cache::read(&directory.join(&stage.key))?;
     let Geometry { width, height, .. } = stage.geometry;
     let pixels = u64::from(width) * u64::from(height);
     let bytes = blake3::OUT_LEN as u64 + pixels * std::mem::size_of::<Pixel>() as u64;
@@ -66,6 +61,7 @@ pub(crate) fn cached(directory: &Path, stage: &Stage) -> Option<Raster> {
     if cache_hasher(stage).update(bytes).finalize() != digest {
         return None;
     }
+    crate::cache::used(&file);
     Some(Raster {
         width,
         height,
@@ -101,6 +97,7 @@ fn cached_region(directory: &Path, stage: &Stage, roi: PixelRegion) -> Option<Ra
     if hash.finalize() != digest {
         return None;
     }
+    crate::cache::used(&file);
     Some(Raster {
         width: roi.width,
         height: roi.height,
@@ -108,44 +105,13 @@ fn cached_region(directory: &Path, stage: &Stage, roi: PixelRegion) -> Option<Ra
     })
 }
 
-fn cache_stage(directory: &Path, stage: &Stage, raster: &Raster) {
-    // Caches are disposable. An unavailable or interrupted cache write cannot block a correct render.
-    let write = || -> io::Result<()> {
-        let budget = match resource::cache_limit() {
-            Ok(Some(0)) | Err(_) => return Ok(()),
-            Ok(budget) => budget,
-        };
-        fs::create_dir_all(directory)?;
-        let bytes = bytemuck::cast_slice(&raster.pixels);
-        let _lock = if let Some(budget) = budget {
-            let lock = OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .write(true)
-                .open(directory.join("budget.lock"))?;
-            lock.lock()?;
-            let mut used = (bytes.len() + blake3::OUT_LEN) as u64;
-            for entry in fs::read_dir(directory)? {
-                let metadata = entry?.path().symlink_metadata()?;
-                if metadata.is_file() {
-                    used = used.saturating_add(metadata.len());
-                }
-            }
-            if used > budget {
-                return Ok(());
-            }
-            Some(lock)
-        } else {
-            None
-        };
-        let mut staged = NamedTempFile::new_in(directory)?;
+fn cache_stage(project: &Project, directory: &Path, stage: &Stage, raster: &Raster) {
+    let bytes = bytemuck::cast_slice(&raster.pixels);
+    let path = directory.join(&stage.key);
+    if crate::cache::fits(&path, bytes.len() + blake3::OUT_LEN) {
         let digest = cache_hasher(stage).update(bytes).finalize();
-        staged.write_all(digest.as_bytes())?;
-        staged.write_all(bytes)?;
-        staged.persist(directory.join(&stage.key))?;
-        Ok(())
-    };
-    let _ = write();
+        let _ = crate::cache::write(project, &path, digest.as_bytes(), bytes);
+    }
 }
 
 pub(crate) fn region(raster: &Raster, roi: PixelRegion) -> Raster {
@@ -531,7 +497,7 @@ impl Project {
                 .map(|map| map.multiply(Homography::rect(artifact))),
         };
         let mut source = self.open_verified_source(photo)?;
-        let cache = self.root.join("cache-v1");
+        let cache = self.root.join(crate::storage::RENDER_CACHE);
         if let Some(roi) = roi {
             crate::resource::check_pixels(roi.width, roi.height, 20)?;
             crop_mapping(&mut mapping, final_stage.geometry, roi)?;
@@ -569,7 +535,7 @@ impl Project {
                 let raster = self.read_photo_source(photo, &mut source, development, |file| {
                     Ok(color::decode(file)?.1)
                 })?;
-                cache_stage(&cache, &stages[0], &raster);
+                cache_stage(self, &cache, &stages[0], &raster);
                 (0, raster)
             }
         };
@@ -635,7 +601,7 @@ impl Project {
                     );
                 }
             }
-            cache_stage(&cache, next, &raster);
+            cache_stage(self, &cache, next, &raster);
         }
         if let Some(roi) = roi {
             crate::resource::check_bytes(
