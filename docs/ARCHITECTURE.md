@@ -162,7 +162,7 @@ The [fixture manifest](../spikes/benchmark/corpus.json) pins 34 photographic ori
 
 Use Python with NumPy and Pillow, ImageMagick and the system `time` executable. The complete suite also uses RawTherapee 5.13 and the qualified local Apple Silicon vision installation. See the [vision setup](PRODUCT.md#analyze-subjects-on-apple-silicon) and [macOS replay example](../examples/benchmark-macos.sh).
 
-Build the immutable R7 release from Git revision `67ef340` and the pre-cleanup R17 release from `c7a673c` in separate checkouts. Keep each binary and record its hash. Run historical case recipes using the benchmark runner from the matching revision. The R17 runner accepts `--repair-version 2` to exercise its qualified patch repair. Run the current runner against the consolidated binary.
+Build the immutable R7 release from Git revision `67ef340`. For historical comparisons, use the published 0.13.0 photographic reference and the published 0.14.0 external patch reference, or build the corresponding tagged sources in separate checkouts. Keep each binary and record its hash. Run historical case recipes using the benchmark runner from the matching revision. The R17 runner accepts `--repair-version 2` to exercise its qualified patch repair. Run the current runner against the consolidated binary.
 
 ```sh
 python3 spikes/benchmark/benchmark.py fetch target/photographic-fixtures

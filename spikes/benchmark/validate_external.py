@@ -394,11 +394,25 @@ def run_case(directory, label, case, binaries, fixtures, fetch):
     sheet(outputs["native"], directory / "native-comparison.png", f"{label} | 1:1 crop")
     if outputs["full"]:
         sheet(outputs["full"], directory / "full-comparison.jpg", label, max_edge=880)
-    data["acceptance"] = validate_case(case, data["engines"])
+    if "pre-cleanup" in binaries and "current" in data["engines"] and "composite" in data["engines"]["current"]:
+        data["native_delta_from_pre_cleanup"] = compare_native_outputs(case, directory)
+    data["acceptance"] = validate_case(case, data["engines"], data.get("native_delta_from_pre_cleanup"))
     data["artifacts"] = {p.name: sha(p) for p in directory.iterdir() if p.is_file()}
     return data
 
-def validate_case(case, engines):
+def compare_native_outputs(case, directory):
+    size = case["crop"][2:]
+    reference = rgb16(directory / "pre-cleanup-native.png", size).astype(np.int32)
+    current = rgb16(directory / "current-native.png", size).astype(np.int32)
+    delta = np.abs(current - reference)
+    return {
+        "changed_pixels": int(np.any(delta != 0, axis=2).sum()),
+        "maximum_channel_delta_lsb": int(delta.max()),
+        "mean_channel_delta_lsb": float(delta.mean()),
+    }
+
+
+def validate_case(case, engines, native_delta):
     current = engines["current"]
     reference = engines.get("pre-cleanup")
     measurements = current.get("composite", {})
@@ -415,7 +429,20 @@ def validate_case(case, engines):
     }
     if reference:
         checks["unchanged_qualification"] = current["status"] == reference["status"]
-        checks["exact_pre_cleanup_output"] = current["output_pixels_sha256"] == reference["output_pixels_sha256"]
+        checks["unchanged_alignment"] = error == reference["alignment"]
+        if case.get("cast"):
+            # Excluding unsupported samples changes the robust color fit. Require
+            # sub-8-bit differences and retain the qualified boundary performance.
+            checks["near_identical_pre_cleanup_output"] = (
+                native_delta["maximum_channel_delta_lsb"] <= 16
+                and native_delta["mean_channel_delta_lsb"] <= 1
+            )
+            checks["retained_pre_cleanup_boundary_quality"] = all(
+                measurements[metric] <= reference["composite"][metric] * 1.01
+                for metric in ("boundary_oklab_mean", "boundary_luma_mae", "boundary_gradient_mae")
+            )
+        else:
+            checks["exact_pre_cleanup_output"] = current["output_pixels_sha256"] == reference["output_pixels_sha256"]
     if case.get("local"):
         found = {f["issue"] for f in current["batch_review_findings"]}
         checks["review_reports_alignment_and_seams"] = {"external_patch_misalignment", "external_patch_seam"} <= found
