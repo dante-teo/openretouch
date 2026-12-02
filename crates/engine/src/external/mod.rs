@@ -1,5 +1,8 @@
+mod alignment;
+mod composite;
 pub(crate) mod patch;
 pub(crate) mod store;
+mod transform;
 
 use std::path::PathBuf;
 
@@ -8,6 +11,10 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{Error, ErrorCode, ExportOptions, LocalMask, Mapping, PixelRegion, Selection};
+
+pub use alignment::*;
+pub use composite::{PatchColorMatch, PatchComposite, PatchSeam};
+pub use transform::PatchTransform;
 
 pub use patch::{
     ExternalPatch, ExternalView, PatchApplication, PatchBlend, PatchDependency, PatchRestoration,
@@ -151,6 +158,11 @@ impl ExternalPreparation {
 
 #[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
 pub struct ExternalComparison {
+    pub photo_id: Uuid,
+    pub revision_id: Uuid,
+    pub preparation_id: Uuid,
+    pub candidate_ids: Vec<Uuid>,
+    pub operation_id: Option<Uuid>,
     pub artifact: ExternalAsset,
     pub panels: Vec<String>,
     pub panel_mappings: Vec<Mapping>,

@@ -451,8 +451,8 @@ impl Adjustment {
                 version,
                 parameters,
             } => {
-                validate_operation_version(*version, "external patch")?;
-                parameters.validate()
+                validate_photographic_version(*version, "external patch")?;
+                parameters.validate(*version)
             }
             Self::Localized {
                 version,

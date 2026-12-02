@@ -4,7 +4,7 @@ use std::{
     path::Path,
 };
 
-use image::{ExtendedColorType, ImageEncoder};
+use image::{ExtendedColorType, ImageDecoder, ImageEncoder};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::{
@@ -168,6 +168,34 @@ pub(super) fn verify(project: &Project, id: Uuid, asset: &ExternalAsset) -> Resu
         ));
     }
     Ok(())
+}
+
+pub(super) fn mask_samples(project: &Project, id: Uuid, asset: &ExternalAsset) -> Result<Vec<f32>> {
+    pipeline::check_size(asset.width, asset.height)?;
+    let mut file = open_asset(project, id, asset)?;
+    if project::hash_file(&mut file)? != asset.blake3 {
+        return Err(Error::new(
+            ErrorCode::SourceModified,
+            "external mask checksum differs",
+        ));
+    }
+    use std::io::{Seek, SeekFrom};
+    file.seek(SeekFrom::Start(0))?;
+    let decoder = image::codecs::png::PngDecoder::new(std::io::BufReader::new(file))?;
+    if decoder.dimensions() != (asset.width, asset.height)
+        || decoder.color_type() != image::ColorType::L16
+    {
+        return Err(Error::new(
+            ErrorCode::InvalidProject,
+            "external mask grid or format is invalid",
+        ));
+    }
+    let mut samples = vec![0_u16; asset.width as usize * asset.height as usize];
+    decoder.read_image(bytemuck::cast_slice_mut(&mut samples))?;
+    Ok(samples
+        .into_iter()
+        .map(|v| f32::from(v) / 65535.0)
+        .collect())
 }
 
 fn raster_file(project: &Project, id: Uuid, name: &str, raster: &Raster) -> Result<ExternalAsset> {
@@ -638,6 +666,14 @@ impl Project {
             check_expected(&photo, Some(application.expected_revision))?;
             let mut revision = revision_in(tx, photo_id, photo.current_revision)?;
             let mut prepared = preparation_in(tx, application.preparation)?;
+            let version = application.version.unwrap_or_else(|| {
+                if application.blend.alignment.is_some() || application.blend.compositing.is_some()
+                {
+                    2
+                } else {
+                    1
+                }
+            });
             let parameters = ExternalPatch {
                 preparation: prepared.id,
                 candidate: application.candidate,
@@ -678,11 +714,11 @@ impl Project {
             if let Some(masks) = &parameters.masks {
                 selection::check_local(tx, &photo, masks, &prefix[..=input])?;
             }
-            if let Some(restoration) = &parameters.blend.restoration {
+            for restoration in parameters.restorations() {
                 selection::check_local(tx, &photo, &restoration.masks, &prefix[..=input])?;
             }
             let adjustment = Adjustment::ExternalPatch {
-                version: 1,
+                version,
                 parameters,
             };
             let edit = match application.replace {

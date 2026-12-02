@@ -22,7 +22,7 @@ use crate::{
     selection, *,
 };
 
-const VERSION: &str = "review-v3";
+const VERSION: &str = "review-v4";
 const CACHE_DIRECTORY: &str = "review-cache-v1";
 const MAX_ARTIFACTS: usize = 24;
 
@@ -181,6 +181,8 @@ pub struct ReviewFinding {
     pub source_mapping_limitation: Option<String>,
     pub operation_region: PixelRegion,
     pub operation_id: Uuid,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub external_patch: Option<ReviewExternalPatch>,
     pub input_stage: usize,
     pub input_stage_key: String,
     pub mask_ids: Vec<Uuid>,
@@ -188,6 +190,12 @@ pub struct ReviewFinding {
     pub reason: String,
     pub artifact: Option<ReviewArtifact>,
     pub evidence_error: Option<Error>,
+}
+
+#[derive(Clone, Debug, JsonSchema, Serialize)]
+pub struct ReviewExternalPatch {
+    pub preparation_id: Uuid,
+    pub candidate_id: Uuid,
 }
 
 #[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
@@ -279,6 +287,7 @@ pub(crate) struct ReviewPatch {
     pub output: Raster,
     pub weights: Vec<f32>,
     pub repair_issues: Vec<crate::RepairIssue>,
+    pub alignment: Vec<crate::AlignmentRegion>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -576,7 +585,13 @@ fn priority(candidate: &Candidate) -> (ReviewPriority, f64) {
     let floor = detection::evidence_floor(candidate.issue);
     let context = match candidate.issue {
         ReviewIssue::ExternalPatchMisalignment => {
-            1.0 + (m.details["mean_zero_offset_gradient_error"] / 0.07).min(3.0)
+            1.0 + (m
+                .details
+                .get("mean_zero_offset_gradient_error")
+                .copied()
+                .unwrap_or(0.0)
+                / 0.07)
+                .min(3.0)
         }
         ReviewIssue::MaskBoundaryLeakage => {
             1.0 + m
@@ -618,6 +633,8 @@ fn finding(
     let source_region = evidence::source_region(review.stage(), candidate.region)?;
     let reason = if candidate.measurement.magnitude_unit == detection::UNRESOLVED_REPAIR {
         "The renderer skipped some repair pixels because the donor or visible boundary was insufficient."
+    } else if candidate.measurement.magnitude_unit == "local_correspondence_residual_pixels" {
+        "Stable features near the effective support align better with a local offset after the saved transform."
     } else {
         candidate.issue.reason()
     };
@@ -639,6 +656,13 @@ fn finding(
         }),
         operation_region: candidate.region,
         operation_id: review.op.id,
+        external_patch: match &review.op.adjustment {
+            Adjustment::ExternalPatch { parameters, .. } => Some(ReviewExternalPatch {
+                preparation_id: parameters.preparation,
+                candidate_id: parameters.candidate,
+            }),
+            _ => None,
+        },
         input_stage: review.index,
         input_stage_key: review.stage().key.clone(),
         mask_ids: mask_ids.to_vec(),

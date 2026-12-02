@@ -236,6 +236,8 @@ enum SchemaName {
     ExternalManifest,
     ImportExternal,
     PatchApplication,
+    ExternalAlignmentRequest,
+    ExternalAlignment,
     PackageManifest,
     ExportPreset,
     ExportOptions,
@@ -1462,6 +1464,8 @@ enum ExternalCommand {
         #[arg(value_enum)]
         decision: ExternalDecisionArg,
     },
+    /// Propose or inspect registration against the pinned input.
+    Align { definition: PathBuf },
     /// Apply or replace an external patch using a JSON definition and expected revision.
     Apply { definition: PathBuf },
     /// Render an accepted patch's actual blend and restoration evidence.
@@ -1486,6 +1490,7 @@ enum ExternalViewArg {
     Context,
     Masks,
     Difference,
+    Diagnostics,
 }
 
 impl From<ExternalViewArg> for ExternalView {
@@ -1495,6 +1500,7 @@ impl From<ExternalViewArg> for ExternalView {
             ExternalViewArg::Context => Self::Context,
             ExternalViewArg::Masks => Self::Masks,
             ExternalViewArg::Difference => Self::Difference,
+            ExternalViewArg::Diagnostics => Self::Diagnostics,
         }
     }
 }
@@ -1829,6 +1835,7 @@ fn capabilities() -> Capabilities {
             "semantic_leg_reshape",
             "semantic_retouch_presets",
             "external_patch_integration",
+            "external_patch_registration",
         ],
         unsupported: vec!["generative_editing", "project_archive", "gui"],
     }
@@ -1899,6 +1906,7 @@ enum Response {
     ExternalPreparations(Vec<ExternalPreparation>),
     ExternalCandidate(ExternalCandidate),
     ExternalComparison(ExternalComparison),
+    ExternalAlignment(ExternalAlignment),
     PatchDependency(PatchDependency),
     ReviewReport(ReviewReport),
     ReviewFinding(ReviewFinding),
@@ -1968,6 +1976,8 @@ fn schema(name: SchemaName) -> Result<Response> {
         SchemaName::ExternalManifest => schema_for!(ExternalManifest),
         SchemaName::ImportExternal => schema_for!(ImportExternal),
         SchemaName::PatchApplication => schema_for!(PatchApplication),
+        SchemaName::ExternalAlignmentRequest => schema_for!(ExternalAlignmentRequest),
+        SchemaName::ExternalAlignment => schema_for!(ExternalAlignment),
         SchemaName::PackageManifest => schema_for!(PackageManifest),
         SchemaName::ExportPreset => schema_for!(ExportPreset),
         SchemaName::ExportOptions => schema_for!(ExportOptions),
@@ -2874,6 +2884,9 @@ fn run(cli: Cli) -> Result<Response> {
                 decision.into(),
                 request,
             )?)),
+            ExternalCommand::Align { definition } => Ok(Response::ExternalAlignment(
+                open()?.align_external(read_json(&definition)?)?,
+            )),
             ExternalCommand::Apply { definition } => Ok(Response::Revision(
                 open()?.apply_external(read_json(&definition)?, request)?,
             )),

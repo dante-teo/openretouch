@@ -467,6 +467,7 @@ fn adjusted_frame(
         output,
         weights,
         repair_issues: vec![],
+        alignment: vec![],
     })
 }
 
@@ -855,7 +856,41 @@ pub(super) fn scan(review: &OperationReview<'_>, intent: Option<IntentMasks<'_>>
 
     let tested_alignment = alignment.values().map(|tile| tile.samples).sum::<u64>();
     result.candidates.extend(merge_alignment(alignment, stride));
+    let measured_context = patch
+        .alignment
+        .iter()
+        .map(|tile| tile.matched)
+        .sum::<usize>();
+    for tile in &patch.alignment {
+        if tile.status != crate::AlignmentRegionStatus::Displaced {
+            continue;
+        }
+        let [x, y] = tile.median_offset_pixels.unwrap_or_default();
+        let r = tile.median_residual_pixels.unwrap_or_default();
+        result.candidates.push(Candidate {
+            issue: ExternalPatchMisalignment,
+            assessment: Suspected,
+            region: PixelRegion {
+                x: tile.region.x + patch.area.x,
+                y: tile.region.y + patch.area.y,
+                ..tile.region
+            },
+            measurement: ReviewMeasurement {
+                samples: tile.matched as u64,
+                sample_stride: 1,
+                mean_magnitude: r,
+                peak_magnitude: r as f32,
+                magnitude_unit: "local_correspondence_residual_pixels".into(),
+                details: BTreeMap::from([
+                    ("candidate_offset_x_pixels".into(), x),
+                    ("candidate_offset_y_pixels".into(), y),
+                    ("attempted_stable_features".into(), tile.attempted as f64),
+                ]),
+            },
+        });
+    }
     if tested_alignment < 12
+        && measured_context < 8
         && let Some(check) = result
             .checks
             .iter_mut()

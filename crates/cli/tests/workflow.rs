@@ -5803,3 +5803,155 @@ fn photographic_version_two_keeps_historical_pixels_and_reports_edge_overshoot()
         updated["id"]
     );
 }
+
+#[test]
+fn external_registration_is_inspectable_and_version_two_reopens_without_the_return_file() {
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let project = root.join("align.orp");
+    let source = root.join("source.png");
+    let returned = root.join("returned.png");
+    let definition = root.join("definition.json");
+    let write = |data: Value| json_file(&definition, data);
+    let args = |command: &str| ok(&project, &["external", command, as_path(&definition)]);
+    let (width, height) = (176, 144);
+    let original = ImageBuffer::from_fn(width, height, |x, y| {
+        let noise = (x * 31 + y * 103 + x * y * 113) % 71;
+        let block = (x / 11 * 13 + y / 9 * 17 + (x / 11) * (y / 9) * 7) % 98;
+        let value = (45 + noise + block) as u8;
+        Rgba([value, value.saturating_add(12), value - 8, 255])
+    });
+    original.save(&source).unwrap();
+    let modified = ImageBuffer::from_fn(width, height, |x, y| {
+        let u = (x + 4).min(width - 1);
+        let v = y.saturating_sub(3);
+        let mut pixel = *original.get_pixel(u, v);
+        if (70..104).contains(&u) && (57..86).contains(&v) {
+            pixel[0] = pixel[0].saturating_add(25);
+        }
+        pixel
+    });
+    modified.save(&returned).unwrap();
+    ok(&project, &["project", "create"]);
+    let imported = ok(&project, &["import", as_path(&source)]);
+    let photo = as_str(&imported[0]["short_id"]);
+    let previous = ok(&project, &["op", "exposure", photo, "--ev", "0.1"]);
+    let base = as_str(&previous["id"]);
+    let mask = |x, y, width, height| {
+        write(
+            json!({"definition":{"type":"rectangle","rect":{"x":x,"y":y,"width":width,"height":height}}}),
+        );
+        ok(&project, &["masks", "resolve", photo, as_path(&definition)])["mask"]["id"].clone()
+    };
+    let target = mask(58, 46, 58, 53);
+    let protection = mask(83, 60, 4, 18);
+    let detail = mask(60, 50, 8, 42);
+    write(json!({"photo":photo,"masks":{"target":target,
+        "protections":[{"mask":protection,"mode":"hard","strength":1}]},
+        "crop":{"x":0,"y":0,"width":width,"height":height}}));
+    let preparation = args("prepare")["id"].clone();
+    write(json!({"preparation":preparation,"path":returned}));
+    let candidate = args("import")["id"].clone();
+    write(
+        json!({"preparation":preparation,"candidate":candidate,"evidence":true,"overlay_opacity":0.35}),
+    );
+    let automatic = args("align");
+    assert_eq!(automatic["status"], "qualified", "{automatic}");
+    let proposed = &automatic["proposals"][0];
+    let offset = |row: usize| proposed["transform"]["matrix"][row][2].as_f64().unwrap();
+    assert!((offset(0) - 4.0).abs() < 0.35);
+    assert!((offset(1) + 3.0).abs() < 0.35);
+    assert!(proposed["inliers"].as_u64().unwrap() > 10);
+    assert!(proposed["correspondences"][0]["source"].is_object());
+    assert!(
+        project
+            .join(as_str(&proposed["evidence"]["artifact"]["path"]))
+            .is_file()
+    );
+    assert_eq!(
+        ok(&project, &["photos", "show", photo])["current_revision"],
+        base
+    );
+
+    write(
+        json!({"preparation":preparation,"candidate":candidate,"mode":{"type":"manual",
+        "model":"translation","points":[{"candidate":[32.5,44.5],"reference":[36.5,41.5]}]}}),
+    );
+    let manual = args("align");
+    let matrix = &manual["proposals"][0]["transform"];
+    assert_eq!(matrix, &json!({"matrix":[[1.0,0.0,4.0],[0.0,1.0,-3.0]]}));
+    assert_eq!(manual["status"], "user_specified");
+    assert!(manual["reliable_proposal"].is_null());
+
+    write(json!({"preparation":preparation,"candidate":candidate,
+        "mode":{"type":"original"},"placement":{"x":8,"y":10,"width":130,"height":100},
+        "stable_regions":[{"x":8,"y":10,"width":25,"height":25}]}));
+    let nominal = args("align");
+    assert_eq!(nominal["mapping"]["source"]["x"], 8.0);
+    assert_eq!(nominal["mapping"]["source"]["y"], 10.0);
+    assert_eq!(
+        nominal["proposals"][0]["transform"],
+        nominal["nominal_transform"]
+    );
+
+    let blend = json!({"alignment":matrix,"compositing":{"seam":"multiband",
+        "seam_strength":0.8,"seam_radius":5,"color":{"exposure":1,"white_balance":1},
+        "detail_restore":{"masks":{"target":detail},"strength":0.7}}});
+    write(
+        json!({"preparation":preparation,"candidate":candidate,"expected_revision":base,"blend":blend}),
+    );
+    let accepted = args("apply");
+    let operation = &accepted["graph"]["operations"][1];
+    let id = as_str(&operation["id"]);
+    assert_eq!(operation["adjustment"]["version"], 2);
+    let before = root.join("before.png");
+    let after = root.join("after.png");
+    ok(
+        &project,
+        &["export", photo, "--revision", base, "-o", as_path(&before)],
+    );
+    fs::remove_file(returned).unwrap();
+    ok(&project, &["export", photo, "-o", as_path(&after)]);
+    let a = image::open(&before).unwrap().to_rgba16();
+    let b = image::open(&after).unwrap().to_rgba16();
+    let mut changed = 0;
+    for (x, y, p) in a.enumerate_pixels() {
+        if p != b.get_pixel(x, y) {
+            assert!((58..116).contains(&x) && (46..99).contains(&y));
+            assert!(!((83..87).contains(&x) && (60..78).contains(&y)));
+            changed += 1;
+        }
+    }
+    assert!(changed > 100);
+    let evidence = ok(
+        &project,
+        &["external", "evidence", photo, id, "--view", "diagnostics"],
+    );
+    assert_eq!(evidence["operation_id"], id);
+    assert_eq!(evidence["revision_id"], accepted["id"]);
+    assert_eq!(evidence["candidate_ids"][0], candidate);
+    assert_eq!(evidence["measurements"][0]["hard_protection_violations"], 0);
+    assert_eq!(ok(&project, &["history", "undo", photo])["id"], base);
+    assert_eq!(
+        ok(&project, &["history", "redo", photo])["id"],
+        accepted["id"]
+    );
+    let repeated = root.join("repeated.png");
+    ok(&project, &["export", photo, "-o", as_path(&repeated)]);
+    assert_eq!(fs::read(repeated).unwrap(), fs::read(after).unwrap());
+
+    let mut revised_blend = blend;
+    revised_blend["compositing"]["seam_strength"] = json!(0.3);
+    write(
+        json!({"preparation":preparation,"candidate":candidate,"expected_revision":accepted["id"],
+        "replace":id,"blend":revised_blend}),
+    );
+    let revised = args("apply");
+    assert_eq!(revised["graph"]["operations"][1]["id"], id);
+    assert_eq!(
+        revised["graph"]["operations"][1]["adjustment"]["parameters"]["blend"]["alignment"],
+        *matrix
+    );
+}

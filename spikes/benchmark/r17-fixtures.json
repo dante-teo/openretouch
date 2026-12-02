@@ -1,0 +1,65 @@
+{
+  "marina-7891.jpg": {
+    "source": "https://commons.wikimedia.org/wiki/File:Kindai_Mahjong_Swimsuit_Festival_New_IMG_7891.jpg",
+    "original": "https://upload.wikimedia.org/wikipedia/commons/5/54/Kindai_Mahjong_Swimsuit_Festival_New_IMG_7891.jpg",
+    "author": "Bject",
+    "license": "CC BY-SA 4.0",
+    "license_url": "https://creativecommons.org/licenses/by-sa/4.0/",
+    "sha256": "a7a7d3991ebc4732377e866df00e801a1f0258006efc5f7eef494f3f4b591ffc",
+    "coverage": [
+      "24MP",
+      "makeup",
+      "skin texture",
+      "flyaways",
+      "uneven complexion",
+      "reclining"
+    ],
+    "subject": "Marina Nagasawa",
+    "photographed": "2022-06-25",
+    "age_at_capture": 26,
+    "age_source": "https://trustar.co.jp/talents/marina-nagasawa/"
+  },
+  "front-portrait.jpg": {
+    "source": "https://commons.wikimedia.org/wiki/File:Portrait_2024.jpg",
+    "original": "https://upload.wikimedia.org/wikipedia/commons/8/8a/Portrait_2024.jpg",
+    "author": "Louis Rivest-Henault",
+    "license": "CC0",
+    "license_url": "http://creativecommons.org/publicdomain/zero/1.0/deed.en",
+    "sha256": "50b3f431675b55d53fefa13451d734af13988c43585a5236c39b2644a47a4f07",
+    "coverage": [
+      "frontal portrait",
+      "portrait"
+    ],
+    "subject": "Marie-Claude Gendron",
+    "age_evidence": "The artist’s CV records a bachelor’s degree in 2013 and professional exhibitions before the 2024 photograph.",
+    "age_source": "https://www.marieclaudegendron.com/cv.html",
+    "commons_uploader": "MarieClaudeGendron2",
+    "photographed": "2024-05-07"
+  },
+  "liu-yifei-bjiff.jpg": {
+    "source": "https://commons.wikimedia.org/wiki/File:Liu_Yifei_of_the_7th_Beijing_International_Film_Festival._(4).jpg",
+    "original": "https://thumb.wikimedia.org/wikipedia/commons/thumb/4/4c/Liu_Yifei_of_the_7th_Beijing_International_Film_Festival._(4).jpg/1280px-Liu_Yifei_of_the_7th_Beijing_International_Film_Festival._(4).jpg",
+    "author": "刘亦菲吧官方",
+    "license": "CC BY-SA 2.5",
+    "license_url": "https://creativecommons.org/licenses/by-sa/2.5/",
+    "subject": "Liu Yifei",
+    "photographed": "2017-04-17",
+    "age_at_capture": 29,
+    "age_source": "https://www.sonymusic.co.jp/artist/yifei/profile/",
+    "variant": "Commons 1280 × 1921 derivative",
+    "sha256": "0f87f563ddcc94322d0d6fc3cc5bd0b0caff8aa6c4fa19bac602022f278c6364"
+  },
+  "yang-mi-elle.jpg": {
+    "source": "https://commons.wikimedia.org/wiki/File:杨幂_ELLE30周年风尚大典_（7）.jpg",
+    "original": "https://thumb.wikimedia.org/wikipedia/commons/thumb/3/35/%E6%9D%A8%E5%B9%82_ELLE30%E5%91%A8%E5%B9%B4%E9%A3%8E%E5%B0%9A%E5%A4%A7%E5%85%B8_%EF%BC%887%EF%BC%89.jpg/1920px-%E6%9D%A8%E5%B9%82_ELLE30%E5%91%A8%E5%B9%B4%E9%A3%8E%E5%B0%9A%E5%A4%A7%E5%85%B8_%EF%BC%887%EF%BC%89.jpg",
+    "author": "Mercury水星記·杨幂",
+    "license": "CC BY 2.5",
+    "license_url": "https://creativecommons.org/licenses/by/2.5/",
+    "subject": "Yang Mi",
+    "photographed": "2018-09-06",
+    "age_at_capture": 31,
+    "age_source": "https://www.iq.com/actor-info/yang-mi-200072305?lang=en_us",
+    "variant": "Commons 1920 × 2881 derivative",
+    "sha256": "9c6f814678b5bf92d0d8819a4cf2874a534d37aba9df6dd343044b66e1c534cd"
+  }
+}

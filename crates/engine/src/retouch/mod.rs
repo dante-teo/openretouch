@@ -1340,6 +1340,7 @@ pub(crate) fn review_patch(
             },
             weights: p.ink,
             repair_issues: p.repair_issues,
+            alignment: vec![],
         }
     });
     Ok((patch, donors, warp))

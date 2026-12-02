@@ -126,10 +126,10 @@ impl Reachable {
                 }
                 Adjustment::ExternalPatch { parameters, .. } => {
                     self.add(Kind::Preparation, parameters.preparation);
-                    if let Some(masks) = parameters.masks {
-                        self.masks(&masks);
+                    if let Some(masks) = &parameters.masks {
+                        self.masks(masks);
                     }
-                    if let Some(restoration) = parameters.blend.restoration {
+                    for restoration in parameters.restorations() {
                         self.masks(&restoration.masks);
                     }
                 }

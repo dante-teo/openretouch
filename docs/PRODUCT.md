@@ -691,10 +691,65 @@ Use a native edit when it solves the problem. For a difficult detail or a differ
 2. Run `external prepare REQUEST.json --request-id KEY`. Inspect `external show PREPARATION` and open the prepared image, grayscale masks and references from their checksummed paths relative to the project. Default output is tagged 16-bit sRGB PNG with metadata stripped. Use `format: "tiff"` and standard output options for TIFF, a different color profile, or a different bit depth. The exported mask PNGs are 16-bit grayscale with white as coverage. The effective mask combines target, exclusions and protection according to the stored R3 rules. The manifest also lists the individual masks by role. The prepared image includes context. Its effective mask shows where editing is permitted.
 3. Pass those files to the tool you choose. Keep their original coordinate relationship or record the conversion. The preparation manifest records the stage size, crop, source-oriented mapping, color information, source checksum and revision. The mapping uses the same projective and lens conventions as other OpenRetouch artifacts. Liquify has its own stage transform identity, so use its rendered grid for edits made after reshaping.
 4. Run `schema import-external` and `external import IMPORT.json --request-id KEY` for each candidate. The JSON requires `preparation` and `path`. JPEG, PNG, TIFF and supported HEIC images are accepted. OpenRetouch uses the embedded profile and orientation, preserves alpha and stores the normalized pixels in the project. By default the whole candidate maps to the prepared crop. Use `content` to select a rectangle of its oriented pixels and `placement` to select the destination rectangle in the prepared stage grid. The destination must fit the prepared crop. Prepare the whole image when the result can cover the full frame. An optional `label` helps identify results.
-5. Compare with `external compare PREPARATION` at 100% zoom. Use `--candidate UUID` for selected alternatives, `--view context` for the full photograph, `--view masks` for target and protection, and `--view difference` for changed pixels. The returned panel mappings locate each panel on the source. Changed bounds and placement are reported in native stage pixels. Outside-mask and hard-protection counts are deterministic. Boundary brightness and detail differences are visual-quality indicators. Check seams, texture and alignment in the native images.
+5. Compare with `external compare PREPARATION` at 100% zoom. Use `--candidate UUID` for selected alternatives, `--view context` for the full photograph, `--view masks` for target and protection, `--view difference` for luminance changes, and `--view diagnostics` for luminance, chromatic and texture differences. The returned panel mappings locate each panel on the source. Changed bounds and placement are reported in native stage pixels. Outside-mask and hard-protection counts are deterministic. Boundary brightness and detail differences are visual-quality indicators. Check seams, texture and alignment in the native images.
 6. Use `external decide PREPARATION CANDIDATE accepted|rejected|pending` to record review. The photo changes only after `external apply APPLICATION.json --request-id KEY`, which requires the current `expected_revision`. Use `schema patch-application` to see the fields. `index` selects where to insert the patch. `replace` switches the candidate or settings on an existing operation. Supply `placement` to reposition or rescale the stored candidate. Any new placement must fit the stage. A changed input stage requires explicit `allow_stale` when applying an older candidate.
 7. Use `op update` for strength and enable or disable, and use a revised `external_patch` adjustment or `external apply` with `replace` for masks and blend settings. Imported alpha and independent masks both control coverage. `blend` adds opacity, stage-pixel translation, inward feathering, luminance, color and contrast matching, detail retention and optional screened gradient blending. `blend.restoration` accepts a separate local mask, feather and strength to recover pixels from the prepared input. Keep its target within the prepared crop.
 8. Run `external inspect PHOTO OPERATION` to check dependencies. A changed color or content prefix is `stale`. Integer crops with compatible deformation are `safely_remappable` when the placed patch still fits. Other geometry changes need review and explicit realignment. Use `external evidence PHOTO OPERATION --view masks` to see the active target, protection and restoration in green, red and blue. Historical rendering, undo, redo and offline export all use the saved project assets.
+
+### Register a returned patch
+
+Use `schema external-alignment-request`, then run `external align ALIGNMENT.json` after import.
+
+```json
+{
+  "preparation": "PREPARATION_UUID",
+  "candidate": "CANDIDATE_UUID",
+  "evidence": true,
+  "overlay_opacity": 0.45
+}
+```
+
+The report gives the pinned revision and stage key, placement, content rectangle, coordinate mapping, overlap, inlier counts and spans, matched points, and residuals in native stage pixels. Evidence includes a native reference and aligned return, an opacity overlay, a red/cyan edge overlay, feature locations, and a map of displaced, unresolved and excluded cells. Use `stable_regions` to limit matching to crop-local rectangles with useful structures. Prepared target masks exclude intended modifications. Prepared exclusions and protections can supply stable features. The `source_mapping_limitation` field identifies stages where source coordinates cannot be verified.
+
+- `qualified` exposes a zero-based `reliable_proposal` index. Check the evidence before committing the matrix.
+- `local_inconsistency` exposes a global fit and regions that still disagree. Restrict the patch mask to usable content or obtain a better result. An unresolved region may also contain a repeated pattern, an occlusion or too little detail.
+- `ambiguous` and `insufficient_context` have no reliable proposal. Try a different stable region, provide manual points or keep the original placement.
+- `mode: {"type":"original"}` inspects the original placement. Its nominal matrix fits each candidate dimension independently to the placement. For proportional placement use a matrix with the same scaling on both axes and a translation of your choice.
+- `mode: {"type":"manual","model":"translation","points":[{"candidate":[82.5,61.5],"reference":[80.5,59.5]}]}` fits explicit matches. The minimum is one point for `translation`, two distinct points for `similarity`, and three well-spaced, noncollinear points for `axis_scale` or `affine`. Supply additional points to check residuals.
+- `mode: {"type":"inspect","transform":{"matrix":[[1,0,-2],[0,1,-2]]}}` evaluates a specified matrix. Original, manual and inspect modes report `user_specified`. Run more than one inspection to compare alternatives at the same opacity.
+
+Coordinates refer to pixel edges, with the center of the first pixel at `[0.5, 0.5]`. Subtract the candidate `content` origin from an oriented candidate coordinate and the requested `placement` origin from a stage coordinate. A matrix maps `[x,y]` in candidate content to `[a*x+b*y+c, d*x+e*y+f]` in placement pixels. The explicit `placement` must be the same when requesting and applying a matrix. The existing `blend.offset` adds integer stage translation after placement.
+
+Accept a transform by copying `proposals[N].transform` into `blend.alignment` in the `external apply` definition. Edit those matrix values for a different transform or omit the matrix to keep nominal placement. Discard a proposal to reject it. Registration and inspection leave the active revision unchanged and the candidate available for later work.
+
+### Composite an aligned patch
+
+New applications that specify `blend.alignment` or `blend.compositing` select external patch version 2 automatically. Set `version: 2` explicitly to use its single-pass resampling with nominal placement. Version 1 remains the default for existing application definitions. Historical revisions use their saved version.
+
+```json
+{
+  "preparation": "PREPARATION_UUID",
+  "candidate": "CANDIDATE_UUID",
+  "expected_revision": "REVISION_UUID",
+  "version": 2,
+  "blend": {
+    "alignment": {"matrix": [[0.8166, 0, 1.2], [0, 0.8166, -0.4]]},
+    "compositing": {
+      "color": {"exposure": 0.8, "white_balance": 0.7, "illumination": 0.4},
+      "seam": "multiband",
+      "seam_radius": 7,
+      "seam_strength": 0.85,
+      "sharpness_match": 0.3
+    }
+  }
+}
+```
+
+Version 2 renders from the original imported working pixels. Its sampler handles subpixel translation, aspect ratio, scale, rotation and affine placement in one pass. Candidate alpha, placement, target, exclusions and hard protection constrain every blending method. Optional color strengths from 0 to 1 control exposure, luminance, white balance, local color, contrast, hue, chroma and illumination. The fit uses compatible overlapping context outside the modification masks, with a perimeter fallback for unmasked inputs. Too few or spatially isolated samples leave the fit neutral. Imports already honor the decoder's ICC profile, sample precision, orientation and transfer function. Color matching operates in the project's linear working space.
+
+Use `alpha` for precise alpha compositing, `edge_aware` to soften a supported boundary with less attenuation on strong native edges, or `multiband` to also blend low-frequency residuals near the supported boundary. Use `detail_restore` inside `compositing` with a separate narrow `masks`, `strength` and optional `feather_pixels` to bring back pinned high frequencies in compatible areas. Keep successfully removed defects outside that mask. The existing `blend.restoration` control copies pinned pixels, including their underlying color and tone. The independent `sharpness_match` control estimates a fine-detail adjustment from the stable context.
+
+Use `external evidence PHOTO OPERATION --view diagnostics` and its native and masks views after apply. The result identifies the photo, revision, preparation, candidate and operation. R9 `review batch` reports seam and supported local structural findings with source bounds when the stage has a verified source mapping. Use `replace` with the same operation and candidate IDs to refine placement, masks, color, blending or detail without repeating external processing.
 
 A minimal region request and default import look like this:
 
