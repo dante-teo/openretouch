@@ -6169,8 +6169,8 @@ fn storage_cleanup_preserves_history_deliverables_and_unknown_paths() {
     use std::os::unix::fs::symlink;
 
     let folder = tempfile::tempdir().unwrap();
-    let root = folder.path();
-    let (project, imported) = texture_regression_project(root);
+    let root = folder.path().canonicalize().unwrap();
+    let (project, imported) = texture_regression_project(&root);
     let photo = as_str(&imported["short_id"]);
     let request = root.join("operation.json");
     let mask = texture_regression_mask(&project, photo, &request, 8);
