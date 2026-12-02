@@ -17,6 +17,7 @@ use crate::{
     collection::collection_in,
     preset::{FrozenPresetDependencies, role_snapshot},
     project::{check_expected, now, photo_in, receipt, revision_in, signature, validate_page},
+    render::BatchRaster,
 };
 
 #[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
@@ -904,6 +905,8 @@ impl Project {
         if needs_validation {
             self.validate_batch_revision(&photo, &revision)?;
         }
+        let mut upstream = BatchRaster::default();
+        let reuse = item.outputs.len() > 1;
         for index in 0..item.outputs.len() {
             if cancelled(&self.db, id)? {
                 item.status = BatchStatus::PartiallyCompleted;
@@ -931,7 +934,14 @@ impl Project {
                             "batch is missing its export preset",
                         )
                     })?;
-                self.run_batch_output(id, &photo, revision.id, index, output, preset)
+                self.run_batch_output(
+                    id,
+                    &photo,
+                    revision.id,
+                    index,
+                    (output, preset),
+                    reuse.then_some(&mut upstream),
+                )
             };
             match result {
                 Ok(job) => {
@@ -989,8 +999,8 @@ impl Project {
         photo: &Photo,
         revision: Uuid,
         index: usize,
-        output: &BatchOutput,
-        preset: &ExportPreset,
+        (output, preset): (&BatchOutput, &ExportPreset),
+        reuse: Option<&mut BatchRaster>,
     ) -> Result<Uuid> {
         if self.export_preset(preset.id)? != *preset {
             return Err(Error::new(
@@ -1032,11 +1042,12 @@ impl Project {
             if matches!(record.status, JobStatus::Succeeded) {
                 self.verified_artifact(job)?;
             } else {
-                self.retry_job(job, None)?;
+                self.retry_with_batch_raster(job, None, reuse)?;
             }
             Ok(job)
         } else {
-            self.render(request, Some(&request_id)).map(|job| job.id)
+            self.render_with_batch_raster(request, Some(&request_id), reuse)
+                .map(|job| job.id)
         }
     }
 }

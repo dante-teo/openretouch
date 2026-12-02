@@ -12,7 +12,7 @@ use crate::{CoordinateSystem, Error, ErrorCode, PixelRegion, Point, Rect, Result
 
 pub(crate) use storage::{
     boundary_signal, check_local, check_photo, load, mask_in, mask_mapping, recipe_in, sample,
-    sample_local, statistics, validate_local_refs, verify_asset,
+    sample_local, sample_local_at, statistics, validate_local_refs, verify_asset,
 };
 
 #[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]

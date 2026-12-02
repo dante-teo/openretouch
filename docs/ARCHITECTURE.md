@@ -28,7 +28,7 @@ The renderer multiplies the existing operation strength by the group's effective
 
 Decoders read JPEG, PNG, compatible RGB/grayscale TIFF and HEIC at their supported sample depth. Exif orientation is applied once. HEIC container rotation and mirroring take priority over its Exif orientation. Little CMS transforms supported ICC profiles with relative colorimetric intent. HEIC NCLX and PNG cICP can supply a supported SDR transfer and primaries. Without usable color signaling, import reports the sRGB assumption. HDR PQ/HLG, recognized gain maps, sequences, unsupported TIFF subimages and incompatible ICC profiles are rejected explicitly.
 
-The working raster is premultiplied float32 **linear Rec.2020**, D65. Source ICC and NCLX interpretation happen before premultiplication. This lets geometry interpolate transparent edges without hidden colors bleeding in. The working buffer can retain negative and above-white samples. sRGB uses equivalent matrix and transfer math for untagged input and the default output. Other output profiles use a floating-point Little CMS transform. The output encoding clips destination channels to [0,1] and quantizes once. PNG and TIFF write straight alpha. JPEG composites over linear black. This pipeline uses display-referred input, including developed RAW.
+The working raster is premultiplied float32 **linear Rec.2020**, D65. Source ICC and NCLX interpretation happen before premultiplication. This lets geometry interpolate transparent edges without hidden colors bleeding in. The working buffer can retain negative and above-white samples. sRGB uses equivalent matrix and transfer math for untagged input and the default output. Other output profiles use a floating-point Little CMS transform. Source and destination ICC transforms process independent pixel blocks on the shared CPU pool. The output encoding clips destination channels to [0,1] and quantizes once. PNG and TIFF write straight alpha. JPEG composites over linear black. This pipeline uses display-referred input, including developed RAW.
 
 | Operator | Evaluation |
 | --- | --- |
@@ -40,9 +40,9 @@ The working raster is premultiplied float32 **linear Rec.2020**, D65. Source ICC
 | Detail | Separable spatial and range weights protect edges. Chroma denoise preserves original luminance. Detail enhancement protects against local overshoot |
 | Reference match | Median luminance, robust contrast span and exposure-normalized OKLab color. Hue and tonal ranges can scope the chromatic correction |
 
-Operators evaluate in revision order. Neutral settings, disabled operations and zero strength produce no pixel change. Neighborhood operators read the immutable upstream raster and apply results through their masks. Detail uses one additional 16-byte-per-pixel scratch raster. Output sharpening reuses this filter after resize. Export gamut compression smoothly reduces chroma near a built-in profile's gamut boundary at fixed OKLab lightness and hue.
+Operators evaluate in revision order. Neutral settings, disabled operations and zero strength produce no pixel change. Neighborhood operators read the immutable upstream raster and apply results through their masks. Detail keeps a band of up to 128 output rows, the filter's vertical halo on each side, and a row guide per active worker. The horizontal filter reads each input row before that row is edited. Output sharpening reuses the same filter after resize. Export gamut compression smoothly reduces chroma near a built-in profile's gamut boundary at fixed OKLab lightness and hue.
 
-Inspect and export share the renderer. Native ROI uses the original pixel grid of the requested revision. A warm ROI streams and verifies the final checkpoint while retaining only its selected pixels. On a cold or invalid cache, the renderer evaluates the full graph before cutting out the region. Full-quality PNG ROI and the same full-render rectangle have identical encoded per-pixel values, including after neighborhood and projective operations. The comparison and contact canvases keep their panel mappings. Contact sheets carry stable short IDs and a thumbnail flag.
+Inspect and export share the renderer. Native ROI uses the original pixel grid of the requested revision. The renderer traces small requests backward through photographic passes and expands the input by the sum of their filter halos, clipped at the true image edge. Masks sample in the full stage's coordinate grid. A cold JPEG can extract that footprint after orientation and before expanding samples to working floats. For geometry, donor-dependent retouch or other operations with broader dependencies, the renderer evaluates the required prefix on its full grid before extracting the footprint. A checksummed regional checkpoint identifies the stage and exact rectangle. It shares the existing render cache budget and eviction policy. A compatible full checkpoint can also supply the region. Full-quality PNG ROI and the same full-render rectangle have identical encoded per-pixel values, including after neighborhood and projective operations. The comparison and contact canvases keep their panel mappings. Contact sheets carry stable short IDs and a thumbnail flag.
 
 ## Coordinates
 
@@ -60,7 +60,7 @@ The catalog persists tags, groups and review status alongside ratings and flags.
 
 Qualified reshape recipes declare anatomical slots and receive source-grid coordinates, subject UUIDs and masks per photo. The runner pins the subject analysis, laterality and mask identities, then reuses contour qualification against the candidate graph’s input prefix. Existing reshapes are requalified in graph order so each mapping sees the updated stages before it. After preparing the candidate, batch synchronization runs the renderer’s stage dependency checks and validates the saved assets before committing. A stale repair, mask or patch leaves the previous revision active for that photo. The commit keeps operation IDs stable when updating a slot.
 
-Export resizes the full revision in associated linear-light Rec.2020. Cropping and padding update the artifact’s coordinate panel. Sharpening runs on the resized image, then resvg renders each SVG at its final scale and orientation. Its associated sRGB samples are converted to associated linear-light Rec.2020 for compositing. The existing encoder then converts to the selected output profile, rounds to the requested depth and verifies the staged file before publication.
+Export resizes the full revision in associated linear-light Rec.2020. Cropping and padding update the artifact’s coordinate panel. Sharpening runs on the resized image, then resvg renders each SVG at its final scale and orientation. Its associated sRGB samples are converted to associated linear-light Rec.2020 for compositing. The encoder then converts to the selected output profile, rounds to the requested depth and verifies the staged file before publication. PNG and uncompressed TIFF quantize in bounded blocks. PNG chunk boundaries can differ from earlier releases while decoded pixels remain exact. Native batch exports that share a revision and require only profile or format changes reuse one working raster for the current photo. Delivery jobs retain independent staging, verification and recovery.
 
 ## Render jobs and recovery
 
@@ -175,6 +175,16 @@ python3 spikes/benchmark/validate_photographic.py --r7 path/to/r7/openretouch   
 ```
 
 The default comparison uses the immutable [R7 results](../spikes/benchmark/baseline-v0.3.0.json). Current results preserve the existing bounds and report unavailable inputs as unevaluated. Compare actual pixels and protection counts before interpreting timing from a different host. Native images preserve the source crop grid. Full-image evidence shows the edited region in context. The photographic runner checks exact native agreement with R17's qualified operators and records elapsed time and peak RSS alongside the comparison images. Separate repair, texture, harmonization, liquify, strand and review harnesses exercise their corresponding supported controls in `spikes/benchmark/`.
+
+## Rendering performance replay
+
+Build the immutable R7 revision, the pinned pre-R20 revision and the candidate with the same locked release settings. Run the [performance replay](../spikes/benchmark/validate_performance.py) on one host with the checksum-pinned originals. The replay records wall time, CPU time, peak RSS, filesystem blocks, cache size and artifact digests. It measures cold and repeated full output, native ROI, ICC export and sequential strength edits. Cold measurements refer to an empty project render cache. The OS can retain source and output pages.
+
+```sh
+python3 spikes/benchmark/validate_performance.py --r7 path/to/r7/openretouch \
+  --baseline path/to/r19/openretouch --cli target/release/openretouch \
+  --fixtures target/photographic-fixtures --output target/r20-performance
+```
 
 ## Diagnostic review and correction trials
 

@@ -8,7 +8,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use uuid::Uuid;
 
 use crate::{
-    color,
+    color::{self, Raster},
     pipeline::check_size,
     project::{
         hash_file, hash_path, now, path_text, receipt, revision_in, save_receipt, signature,
@@ -122,6 +122,23 @@ fn replay_job(job: Job) -> Result<Job> {
     }
     verify_artifact(&job)?;
     Ok(job)
+}
+
+#[derive(Default)]
+pub(crate) struct BatchRaster(Option<(Raster, Mapping)>);
+
+enum ExportRaster<'a> {
+    Owned(Raster),
+    Shared(&'a Raster),
+}
+
+impl ExportRaster<'_> {
+    fn as_ref(&self) -> &Raster {
+        match self {
+            Self::Owned(raster) => raster,
+            Self::Shared(raster) => raster,
+        }
+    }
 }
 
 impl Project {
@@ -562,7 +579,16 @@ impl Project {
         }))
     }
 
-    pub fn render(&mut self, mut request: RenderRequest, request_id: Option<&str>) -> Result<Job> {
+    pub fn render(&mut self, request: RenderRequest, request_id: Option<&str>) -> Result<Job> {
+        self.render_with_batch_raster(request, request_id, None)
+    }
+
+    pub(crate) fn render_with_batch_raster(
+        &mut self,
+        mut request: RenderRequest,
+        request_id: Option<&str>,
+        reuse: Option<&mut BatchRaster>,
+    ) -> Result<Job> {
         let absolute = std::path::absolute(&request.path)?;
         let name = absolute
             .file_name()
@@ -640,7 +666,7 @@ impl Project {
         )?;
         save_receipt(&tx, request_id, &key, &id)?;
         tx.commit()?;
-        self.run_job(job).map_err(|e| with_job(e, id))
+        self.run_job(job, reuse).map_err(|e| with_job(e, id))
     }
 
     pub fn verified_artifact(&self, id: Uuid) -> Result<Artifact> {
@@ -713,6 +739,15 @@ impl Project {
     }
 
     pub fn retry_job(&mut self, id: Uuid, request_id: Option<&str>) -> Result<Job> {
+        self.retry_with_batch_raster(id, request_id, None)
+    }
+
+    pub(crate) fn retry_with_batch_raster(
+        &mut self,
+        id: Uuid,
+        request_id: Option<&str>,
+        reuse: Option<&mut BatchRaster>,
+    ) -> Result<Job> {
         let _lock = self.lifecycle_lock(id)?;
         let tx = self
             .db
@@ -771,12 +806,12 @@ impl Project {
         match job.status {
             JobStatus::Succeeded => Ok(job),
             JobStatus::Prepared => self.publish(job).map_err(|e| with_job(e, id)),
-            _ => self.run_job(job).map_err(|e| with_job(e, id)),
+            _ => self.run_job(job, reuse).map_err(|e| with_job(e, id)),
         }
     }
 
-    fn run_job(&mut self, job: Job) -> Result<Job> {
-        let result = self.prepare_output(&job);
+    fn run_job(&mut self, job: Job, reuse: Option<&mut BatchRaster>) -> Result<Job> {
+        let result = self.prepare_output(&job, reuse);
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -806,34 +841,73 @@ impl Project {
         self.publish(current)
     }
 
-    fn prepare_output(&self, job: &Job) -> Result<Artifact> {
+    fn prepare_output(&self, job: &Job, reuse: Option<&mut BatchRaster>) -> Result<Artifact> {
         let dest = &job.plan.path;
         if dest.symlink_metadata().is_ok() {
             return Err(output_collision(dest));
         }
-        let (mut raster, mut mappings) = self.raster(&job.plan.kind)?;
         let options = &job.plan.options;
-        if let Some(settings) = &options.resize {
-            raster = crate::delivery::resize(raster, settings, &mut mappings[0])?;
-        }
-        if options.sharpening != 0.0 {
-            resource::check_pixels(raster.width, raster.height, 32)?;
-            crate::adjustment::detail::apply(
-                &mut raster,
-                crate::DetailKind::Sharpening,
-                options.sharpening,
-                0.65,
-                0.008,
-                None,
-            );
-        }
-        for watermark in &options.watermarks {
-            crate::watermark::apply(self, &mut raster, watermark)?;
-        }
+        let mut batch = reuse;
+        let shareable =
+            options.resize.is_none() && options.sharpening == 0.0 && options.watermarks.is_empty();
+        let (raster, mut mappings) = if shareable
+            && let RenderKind::Single {
+                target,
+                roi: None,
+                max_edge: None,
+            } = &job.plan.kind
+            && target.bypass_operation.is_none()
+            && let Some(shared) = batch.as_mut()
+        {
+            if let Some((_, mapping)) = &shared.0
+                && mapping.photo_id == target.photo_id
+                && mapping.revision_id == target.revision_id
+            {
+                let photo = self.photo(&target.photo_id.to_string())?;
+                let revision = revision_in(&self.db, photo.id, target.revision_id)?;
+                self.checked_stages(&photo, &revision)?;
+                self.open_verified_source(&photo)?;
+            } else {
+                shared.0 = None;
+                shared.0 = Some(self.render_target(target, None, None)?);
+            }
+            let (raster, mapping) = shared.0.as_ref().expect("rendered batch raster");
+            (ExportRaster::Shared(raster), vec![mapping.clone()])
+        } else {
+            if let Some(shared) = batch.as_mut() {
+                shared.0 = None;
+            }
+            let (mut raster, mut mappings) = self.raster(&job.plan.kind)?;
+            if let Some(settings) = &options.resize {
+                raster = crate::delivery::resize(raster, settings, &mut mappings[0])?;
+            }
+            if options.sharpening != 0.0 {
+                resource::check_bytes(
+                    raster.pixels.len() as u64 * 16
+                        + crate::adjustment::detail::scratch_bytes(
+                            raster.width,
+                            raster.height,
+                            0.65,
+                        ),
+                )?;
+                crate::adjustment::detail::apply(
+                    &mut raster,
+                    crate::DetailKind::Sharpening,
+                    options.sharpening,
+                    0.65,
+                    0.008,
+                    None,
+                );
+            }
+            for watermark in &options.watermarks {
+                crate::watermark::apply(self, &mut raster, watermark)?;
+            }
+            (ExportRaster::Owned(raster), mappings)
+        };
         mappings
             .iter_mut()
             .for_each(Mapping::set_artifact_transform_id);
-        let (width, height) = (raster.width, raster.height);
+        let (width, height) = (raster.as_ref().width, raster.as_ref().height);
         let path = staging(job);
         let mut file = OpenOptions::new()
             .create_new(true)
@@ -869,7 +943,7 @@ impl Project {
                 ));
             };
             export::encode(
-                &raster,
+                raster.as_ref(),
                 job.plan.format,
                 job.plan.quality,
                 options,
@@ -1054,7 +1128,7 @@ mod tests {
         let abandoned = store_running(&project, &photo, dir.path().join("run-again.png"));
         fs::write(staging(&abandoned), b"partial").unwrap();
         let mut pending = store_running(&project, &photo, dir.path().join("linked.png"));
-        pending.artifact = Some(project.prepare_output(&pending).unwrap());
+        pending.artifact = Some(project.prepare_output(&pending, None).unwrap());
         pending.status = JobStatus::Prepared;
         store_job(&project.db, &pending).unwrap();
         fs::hard_link(staging(&pending), &pending.plan.path).unwrap();
@@ -1103,7 +1177,7 @@ mod tests {
             JobStatus::Canceled
         ));
         assert_eq!(
-            project.run_job(job.clone()).unwrap_err().code,
+            project.run_job(job.clone(), None).unwrap_err().code,
             ErrorCode::Canceled
         );
         assert!(!job.plan.path.exists());
@@ -1197,7 +1271,87 @@ mod tests {
             cropped.pixels,
             [rendered.pixels[(roi.y * rendered.width + roi.x) as usize]]
         );
+        assert_eq!(
+            project
+                .render_target(&target(&photo, revised.id), None, None)
+                .unwrap()
+                .0
+                .pixels,
+            rendered.pixels
+        );
         assert!(cached(&cache, &new_stages[2]).is_some());
+    }
+
+    #[test]
+    fn cold_and_warm_crops_match_masked_detail_across_filter_bands() {
+        let (dir, mut project, _) = fixture();
+        let source = dir.path().join("detail.jpg");
+        image::RgbImage::from_fn(143, 271, |x, y| {
+            image::Rgb([
+                ((x * 13 + y * 5) % 256) as u8,
+                ((x * 11 + y * 17) % 256) as u8,
+                ((x * 3 + y * 7) % 256) as u8,
+            ])
+        })
+        .save(&source)
+        .unwrap();
+        let photo = project
+            .import(&[source], ImportMode::Copy, None)
+            .unwrap()
+            .remove(0);
+        for kind in [
+            DetailKind::Sharpening,
+            DetailKind::LuminanceNoiseReduction,
+            DetailKind::ChromaNoiseReduction,
+        ] {
+            project
+                .edit(
+                    &photo.short_id,
+                    Edit::Add {
+                        adjustment: Adjustment::Photographic {
+                            parameters: Photographic::Detail {
+                                kind,
+                                amount: 0.7,
+                                radius: 2.7,
+                                threshold: 0.07,
+                            },
+                            mask: Some(Mask::Rectangle {
+                                rect: Rect {
+                                    x: 17.0,
+                                    y: 20.0,
+                                    width: 120.0,
+                                    height: 248.0,
+                                },
+                            }),
+                        },
+                        strength: 1.0,
+                        index: None,
+                    },
+                    None,
+                    None,
+                )
+                .unwrap();
+        }
+        let current = project
+            .revision(&photo.short_id, &Selection::Current)
+            .unwrap();
+        let requested = target(&photo, current.id);
+        let full = project.render_target(&requested, None, None).unwrap().0;
+        fs::remove_dir_all(project.root.join(storage::RENDER_CACHE)).unwrap();
+        let roi = PixelRegion {
+            x: 0,
+            y: 110,
+            width: 41,
+            height: 161,
+        };
+        let expected = pipeline::region(&full, roi).pixels;
+        for _ in 0..2 {
+            let actual = project
+                .render_target(&requested, Some(roi), None)
+                .unwrap()
+                .0;
+            assert_eq!(actual.pixels, expected);
+        }
     }
 
     fn rotate(rotate_degrees: f64) -> Edit {

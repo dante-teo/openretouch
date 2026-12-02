@@ -6,17 +6,19 @@ use std::{
 
 use image::{ColorType, DynamicImage, ExtendedColorType, ImageDecoder, ImageFormat, ImageReader};
 use lcms2::{
-    CIExyY, CIExyYTRIPLE, ColorSpaceSignature, InfoType, Intent, Locale, PixelFormat, Profile,
-    ToneCurve, Transform,
+    CIExyY, CIExyYTRIPLE, ColorSpaceSignature, DisallowCache, Flags, GlobalContext, InfoType,
+    Intent, Locale, PixelFormat, Profile, ToneCurve, Transform,
 };
 use rayon::prelude::*;
 
 use crate::{
-    ColorDomain, ColorSignal, ColorSignalKind, Error, ErrorCode, MAX_DIMENSION, MAX_PIXELS, Result,
-    SourceInfo,
+    ColorDomain, ColorSignal, ColorSignalKind, Error, ErrorCode, MAX_DIMENSION, MAX_PIXELS,
+    PixelRegion, Result, SourceInfo,
 };
 
 pub(crate) type Pixel = [f32; 4];
+pub(crate) type CmsTransform<const N: usize> =
+    Transform<[f32; N], [f32; 3], GlobalContext, DisallowCache>;
 
 pub(crate) struct Raster {
     pub width: u32,
@@ -200,6 +202,19 @@ fn jpeg_signaling(file: &mut File) -> Result<()> {
 }
 
 pub(crate) fn decode(file: &mut File) -> Result<(SourceInfo, Raster)> {
+    decode_with_region(file, None)
+}
+
+pub(crate) fn decode_jpeg_region(file: &mut File, roi: PixelRegion) -> Result<Raster> {
+    let (source, raster) = decode_with_region(file, Some(roi))?;
+    if source.format == "jpeg" {
+        Ok(raster)
+    } else {
+        Ok(crate::pipeline::region(&raster, roi))
+    }
+}
+
+fn decode_with_region(file: &mut File, roi: Option<PixelRegion>) -> Result<(SourceInfo, Raster)> {
     if crate::heif::matches(file)? {
         return crate::heif::decode(file);
     }
@@ -245,7 +260,15 @@ pub(crate) fn decode(file: &mut File) -> Result<(SourceInfo, Raster)> {
             format!("image must contain between 1 and {MAX_PIXELS} pixels"),
         ));
     }
-    crate::resource::check_pixels(encoded_width, encoded_height, 40)?;
+    let roi = roi.filter(|_| format == ImageFormat::Jpeg);
+    if let Some(roi) = roi {
+        crate::resource::check_bytes(
+            8 * u64::from(encoded_width) * u64::from(encoded_height)
+                + 20 * u64::from(roi.width) * u64::from(roi.height),
+        )?;
+    } else {
+        crate::resource::check_pixels(encoded_width, encoded_height, 40)?;
+    }
     let orientation = decoder.orientation()?;
     let exif_bytes = decoder.exif_metadata()?;
     let icc = if format == ImageFormat::Tiff {
@@ -294,6 +317,12 @@ pub(crate) fn decode(file: &mut File) -> Result<(SourceInfo, Raster)> {
         (None, Some([p, t, _, _])) => nclx_profile(i32::from(p), i32::from(t))?,
         (None, None) => None,
     };
+    // JPEG still requires a complete decode, but only the requested samples
+    // need expansion to working floats and ICC conversion.
+    if let Some(roi) = roi {
+        image = image.crop_imm(roi.x, roi.y, roi.width, roi.height);
+    }
+    let (raster_width, raster_height) = (image.width(), image.height());
     let mut pixels: Vec<Pixel> = bytemuck::allocation::cast_vec(image.into_rgba32f().into_raw());
     interpret_pixels(
         &mut pixels,
@@ -348,8 +377,8 @@ pub(crate) fn decode(file: &mut File) -> Result<(SourceInfo, Raster)> {
             exif,
         },
         Raster {
-            width,
-            height,
+            width: raster_width,
+            height: raster_height,
             pixels,
         },
     ))
@@ -492,23 +521,27 @@ fn transform_input(profile: &Profile, grayscale: bool, pixels: &mut [Pixel]) -> 
     let output = linear_rec2020()?;
     match profile.color_space() {
         ColorSpaceSignature::RgbData => {
-            let transform: Transform<[f32; 3], [f32; 3]> = Transform::new(
+            let transform: CmsTransform<3> = Transform::new_flags_context(
+                GlobalContext::new(),
                 profile,
                 PixelFormat::RGB_FLT,
                 &output,
                 PixelFormat::RGB_FLT,
                 Intent::RelativeColorimetric,
+                Flags::NO_CACHE,
             )
             .map_err(cms_error)?;
             convert(pixels, |p| [p[0], p[1], p[2]], &transform);
         }
         ColorSpaceSignature::GrayData if grayscale => {
-            let transform: Transform<[f32; 1], [f32; 3]> = Transform::new(
+            let transform: CmsTransform<1> = Transform::new_flags_context(
+                GlobalContext::new(),
                 profile,
                 PixelFormat::GRAY_FLT,
                 &output,
                 PixelFormat::RGB_FLT,
                 Intent::RelativeColorimetric,
+                Flags::NO_CACHE,
             )
             .map_err(cms_error)?;
             convert(pixels, |p| [p[0]], &transform);
@@ -525,23 +558,25 @@ fn transform_input(profile: &Profile, grayscale: bool, pixels: &mut [Pixel]) -> 
 
 fn convert<const N: usize>(
     pixels: &mut [Pixel],
-    input: impl Fn(&Pixel) -> [f32; N],
-    transform: &Transform<[f32; N], [f32; 3]>,
+    input: impl Fn(&Pixel) -> [f32; N] + Sync,
+    transform: &CmsTransform<N>,
 ) where
     [f32; N]: bytemuck::Pod,
 {
-    let mut src = Vec::with_capacity(8192);
-    let mut dst = vec![[0.0; 3]; 8192];
-    for chunk in pixels.chunks_mut(8192) {
-        src.clear();
-        src.extend(chunk.iter().map(&input));
-        transform.transform_pixels(&src, &mut dst[..src.len()]);
-        for (p, rgb) in chunk.iter_mut().zip(&dst) {
-            for channel in 0..3 {
-                p[channel] = rgb[channel] * p[3];
+    const CHUNK: usize = 8192;
+    pixels.par_chunks_mut(CHUNK).for_each_init(
+        || (Vec::with_capacity(CHUNK), vec![[0.0; 3]; CHUNK]),
+        |(src, dst), chunk| {
+            src.clear();
+            src.extend(chunk.iter().map(&input));
+            transform.transform_pixels(src, &mut dst[..src.len()]);
+            for (p, rgb) in chunk.iter_mut().zip(dst) {
+                for channel in 0..3 {
+                    p[channel] = rgb[channel] * p[3];
+                }
             }
-        }
-    }
+        },
+    );
 }
 
 pub(crate) fn srgb_to_linear(value: f32) -> f32 {

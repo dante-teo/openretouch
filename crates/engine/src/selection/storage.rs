@@ -327,6 +327,16 @@ pub(crate) fn sample_local(
     geometry: Geometry,
     local: &LocalMask,
 ) -> Result<Vec<f32>> {
+    sample_local_at(project, raster, geometry, local, (0, 0))
+}
+
+pub(crate) fn sample_local_at(
+    project: &Project,
+    raster: &Raster,
+    geometry: Geometry,
+    local: &LocalMask,
+    (x, y): (u32, u32),
+) -> Result<Vec<f32>> {
     let target = mask_in(&project.db, local.target)?;
     resource::check_bytes(
         36 * raster.pixels.len() as u64 + 4 * u64::from(target.width) * u64::from(target.height),
@@ -335,8 +345,8 @@ pub(crate) fn sample_local(
     let point = |i| {
         transform
             .map(Point {
-                x: (i % raster.width as usize) as f64 + 0.5,
-                y: (i / raster.width as usize) as f64 + 0.5,
+                x: (i % raster.width as usize + x as usize) as f64 + 0.5,
+                y: (i / raster.width as usize + y as usize) as f64 + 0.5,
             })
             .and_then(|p| geometry.lens.map_or(Ok(p), |lens| lens.distort(p)))
     };

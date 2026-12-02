@@ -1,10 +1,14 @@
 use rayon::prelude::*;
 
 use super::{DetailKind, from_oklab, luminance, oklab, set_luminance, smooth};
-use crate::color::Raster;
+use crate::color::{Pixel, Raster};
+
+pub(crate) fn halo(radius: f32) -> u32 {
+    (3.0 * radius).ceil() as u32
+}
 
 fn kernel(radius: f32) -> Vec<(isize, f32)> {
-    let half = (3.0 * radius).ceil() as isize;
+    let half = halo(radius) as isize;
     (-half..=half)
         .map(|offset| (offset, (-0.5 * (offset as f32 / radius).powi(2)).exp()))
         .collect()
@@ -14,8 +18,47 @@ fn index(position: usize, offset: isize, length: usize) -> usize {
     position.saturating_add_signed(offset).min(length - 1)
 }
 
-fn unassociated_luminance([r, g, b, alpha]: [f32; 4]) -> Option<f32> {
-    (alpha > 0.0).then(|| luminance([r, g, b]) / alpha)
+const BAND_ROWS: usize = 128;
+
+pub(crate) fn scratch_bytes(width: u32, height: u32, radius: f32) -> u64 {
+    let rows = (BAND_ROWS + 2 * halo(radius) as usize).min(height as usize)
+        + rayon::current_num_threads().min(height as usize);
+    16 * u64::from(width) * rows as u64
+}
+
+// Each input row only contributes to its own horizontal pass. Keep the
+// horizontally filtered halo until both adjacent output bands have used it.
+fn filter_bands(
+    raster: &mut Raster,
+    kernel: &[(isize, f32)],
+    horizontal_row: impl Fn(&mut Vec<Pixel>, &mut [Pixel], &[Pixel]) + Sync,
+    vertical_row: impl Fn(usize, &mut [Pixel], &[Pixel], usize) + Sync,
+) {
+    let (width, height) = (raster.width as usize, raster.height as usize);
+    let halo = kernel.len() / 2;
+    let mut horizontal = vec![[0.0; 4]; width * height.min(BAND_ROWS + 2 * halo)];
+    let (mut previous_start, mut prepared_end) = (0, 0);
+    for y in (0..height).step_by(BAND_ROWS) {
+        let output_end = (y + BAND_ROWS).min(height);
+        let start = y.saturating_sub(halo);
+        let end = (output_end + halo).min(height);
+        horizontal.copy_within(
+            (start - previous_start) * width..(prepared_end - previous_start) * width,
+            0,
+        );
+        horizontal[(prepared_end - start) * width..(end - start) * width]
+            .par_chunks_mut(width)
+            .zip(raster.pixels[prepared_end * width..end * width].par_chunks(width))
+            .for_each_init(Vec::new, |guide, (out, row)| {
+                horizontal_row(guide, out, row)
+            });
+        raster.pixels[y * width..output_end * width]
+            .par_chunks_mut(width)
+            .enumerate()
+            .for_each(|(i, row)| vertical_row(y + i, row, &horizontal, start));
+        previous_start = start;
+        prepared_end = end;
+    }
 }
 
 fn range_weight(delta: f32, threshold: f32) -> f32 {
@@ -56,11 +99,10 @@ fn denoise(
     let chroma = kind == DetailKind::ChromaNoiseReduction;
     // The horizontal pass retains original working luminance as an edge guide for
     // the vertical pass. Filter the perceptual color components independently.
-    let mut horizontal = vec![[0.0; 4]; raster.pixels.len()];
-    horizontal
-        .par_chunks_mut(width)
-        .zip(raster.pixels.par_chunks(width))
-        .for_each_init(Vec::new, |guide, (out, row)| {
+    filter_bands(
+        raster,
+        kernel,
+        |guide, out, row| {
             guide.clear();
             guide.extend(row.iter().map(|&[r, g, b, alpha]| {
                 if alpha == 0.0 {
@@ -74,6 +116,7 @@ fn denoise(
             for (x, result) in out.iter_mut().enumerate() {
                 let [y, center_a, center_b, alpha] = guide[x];
                 if alpha == 0.0 {
+                    *result = [0.0; 4];
                     continue;
                 }
                 let scale = noise_scale(y, threshold);
@@ -96,12 +139,8 @@ fn denoise(
                 }
                 *result = [sum[0] / total, sum[1] / total, y, alpha];
             }
-        });
-    raster
-        .pixels
-        .par_chunks_mut(width)
-        .enumerate()
-        .for_each(|(row_index, row)| {
+        },
+        |row_index, row, horizontal, start| {
             for (x, pixel) in row.iter_mut().enumerate() {
                 let strength = amount * weights.map_or(1.0, |w| w[row_index * width + x]);
                 let [r, g, b, alpha] = *pixel;
@@ -116,7 +155,7 @@ fn denoise(
                 let mut total = 0.0;
                 for &(offset, spatial) in kernel {
                     let [c0, c1, guide, coverage] =
-                        horizontal[index(row_index, offset, height) * width + x];
+                        horizontal[(index(row_index, offset, height) - start) * width + x];
                     let mut weight = spatial * coverage * range_weight(guide - y, 3.0 * scale);
                     if chroma && offset != 0 {
                         weight *= range_weight(
@@ -141,7 +180,8 @@ fn denoise(
                     *channel = value * alpha;
                 }
             }
-        });
+        },
+    );
 }
 
 fn enhance(
@@ -153,16 +193,21 @@ fn enhance(
     kernel: &[(isize, f32)],
 ) {
     let (width, height) = (raster.width as usize, raster.height as usize);
-    let mut horizontal = vec![[0.0; 4]; raster.pixels.len()];
-    horizontal
-        .par_chunks_mut(width)
-        .zip(raster.pixels.par_chunks(width))
-        .for_each(|(out, row)| {
+    filter_bands(
+        raster,
+        kernel,
+        |guide, out, row| {
+            guide.clear();
+            guide.extend(row.iter().map(|&[r, g, b, alpha]| {
+                let y = luminance([r, g, b]);
+                [y, alpha, if alpha > 0.0 { y / alpha } else { 0.0 }, 0.0]
+            }));
             for (x, result) in out.iter_mut().enumerate() {
                 let mut lower = f32::INFINITY;
                 let mut upper = f32::NEG_INFINITY;
                 for offset in -1..=1 {
-                    if let Some(y) = unassociated_luminance(row[index(x, offset, width)]) {
+                    let [_, alpha, y, _] = guide[index(x, offset, width)];
+                    if alpha > 0.0 {
                         lower = lower.min(y);
                         upper = upper.max(y);
                     }
@@ -170,18 +215,14 @@ fn enhance(
                 let mut sum = 0.0;
                 let mut total = 0.0;
                 for &(offset, weight) in kernel {
-                    let [r, g, b, alpha] = row[index(x, offset, width)];
-                    sum += weight * luminance([r, g, b]);
+                    let [y, alpha, _, _] = guide[index(x, offset, width)];
+                    sum += weight * y;
                     total += weight * alpha;
                 }
                 *result = [sum, total, lower, upper];
             }
-        });
-    raster
-        .pixels
-        .par_chunks_mut(width)
-        .enumerate()
-        .for_each(|(row_index, row)| {
+        },
+        |row_index, row, horizontal, start| {
             for (x, pixel) in row.iter_mut().enumerate() {
                 let strength = amount * weights.map_or(1.0, |w| w[row_index * width + x]);
                 let [r, g, b, alpha] = *pixel;
@@ -194,7 +235,7 @@ fn enhance(
                 let mut total = 0.0;
                 for &(offset, weight) in kernel {
                     let [value, coverage, _, _] =
-                        horizontal[index(row_index, offset, height) * width + x];
+                        horizontal[(index(row_index, offset, height) - start) * width + x];
                     sum += value * weight;
                     total += coverage * weight;
                 }
@@ -217,7 +258,7 @@ fn enhance(
                 let mut upper = y;
                 for offset in -1..=1 {
                     let [_, _, local_min, local_max] =
-                        horizontal[index(row_index, offset, height) * width + x];
+                        horizontal[(index(row_index, offset, height) - start) * width + x];
                     lower = lower.min(local_min);
                     upper = upper.max(local_max);
                 }
@@ -233,7 +274,8 @@ fn enhance(
                     }
                 }
             }
-        });
+        },
+    );
 }
 
 #[cfg(test)]
@@ -313,7 +355,8 @@ mod tests {
             if chromatic {
                 for (a, b) in before.into_iter().zip(raster.pixels) {
                     assert!(
-                        (unassociated_luminance(a).unwrap() - unassociated_luminance(b).unwrap())
+                        (luminance([a[0], a[1], a[2]]) / a[3]
+                            - luminance([b[0], b[1], b[2]]) / b[3])
                             .abs()
                             < 1e-6
                     );

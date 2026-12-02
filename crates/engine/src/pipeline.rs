@@ -114,6 +114,45 @@ fn cache_stage(project: &Project, directory: &Path, stage: &Stage, raster: &Rast
     }
 }
 
+fn region_stage(stage: &Stage, roi: PixelRegion) -> Stage {
+    let mut region = stage.clone();
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"openretouch-render-region-v1");
+    hash.update(stage.key.as_bytes());
+    for value in [roi.x, roi.y, roi.width, roi.height] {
+        hash.update(&value.to_le_bytes());
+    }
+    region.key = hash.finalize().to_hex().to_string();
+    region.geometry.width = roi.width;
+    region.geometry.height = roi.height;
+    region
+}
+
+fn crop_to(raster: Raster, from: PixelRegion, to: PixelRegion) -> Raster {
+    if from == to {
+        return raster;
+    }
+    region(
+        &raster,
+        PixelRegion {
+            x: to.x - from.x,
+            y: to.y - from.y,
+            ..to
+        },
+    )
+}
+
+fn expand(roi: PixelRegion, halo: u32, geometry: Geometry) -> PixelRegion {
+    let x = roi.x.saturating_sub(halo);
+    let y = roi.y.saturating_sub(halo);
+    PixelRegion {
+        x,
+        y,
+        width: (roi.x + roi.width + halo).min(geometry.width) - x,
+        height: (roi.y + roi.height + halo).min(geometry.height) - y,
+    }
+}
+
 pub(crate) fn region(raster: &Raster, roi: PixelRegion) -> Raster {
     let mut pixels = Vec::with_capacity(roi.width as usize * roi.height as usize);
     for y in roi.y..roi.y + roi.height {
@@ -273,11 +312,11 @@ fn apply_photographic(
     strength: f64,
     weights: Option<&[f32]>,
 ) -> Result<()> {
-    if matches!(parameters, Photographic::Detail { .. }) {
-        resource::check_pixels(
-            raster.width,
-            raster.height,
-            if weights.is_some() { 36 } else { 32 },
+    if let Photographic::Detail { radius, .. } = parameters {
+        let bytes_per_pixel = if weights.is_some() { 20 } else { 16 };
+        resource::check_bytes(
+            raster.pixels.len() as u64 * bytes_per_pixel
+                + adjustment::detail::scratch_bytes(raster.width, raster.height, *radius),
         )?;
     }
     adjustment::apply(raster, parameters, strength as f32, weights);
@@ -289,12 +328,24 @@ pub(crate) fn photographic_mask_weights(
     raster: &Raster,
     geometry: Geometry,
 ) -> Result<Vec<f32>> {
+    photographic_mask_weights_at(mask, raster, geometry, (0, 0))
+}
+
+fn photographic_mask_weights_at(
+    mask: &Mask,
+    raster: &Raster,
+    geometry: Geometry,
+    (x, y): (u32, u32),
+) -> Result<Vec<f32>> {
     let transform = geometry.pixels_to_source()?;
     mask.weights(
         raster,
         Rect::image(geometry.source_size.0, geometry.source_size.1),
         |point| {
-            let point = transform.map(point)?;
+            let point = transform.map(Point {
+                x: point.x + f64::from(x),
+                y: point.y + f64::from(y),
+            })?;
             geometry.lens.map_or(Ok(point), |lens| lens.distort(point))
         },
     )
@@ -374,6 +425,56 @@ fn render_passes<'a>(operations: &'a [Operation], stages: &[Stage]) -> Vec<Rende
         start = end;
     }
     passes
+}
+
+// Keep stages that can coexist within the budget. Publishing an earlier
+// full-size stage only to evict it in the same render wastes an entire write.
+fn cache_start(stages: &[Stage], passes: &[RenderPass<'_>]) -> usize {
+    let budget = resource::cache_limit().ok().flatten().unwrap_or(0);
+    let mut remaining = budget;
+    let mut first = stages.len();
+    for end in passes.iter().map(|pass| pass.end).rev().chain([0]) {
+        let Geometry { width, height, .. } = stages[end].geometry;
+        let bytes = u64::from(width) * u64::from(height) * 16 + blake3::OUT_LEN as u64;
+        if bytes > budget {
+            continue;
+        }
+        let Some(next) = remaining.checked_sub(bytes) else {
+            break;
+        };
+        remaining = next;
+        first = end;
+    }
+    first
+}
+
+fn regional_windows(
+    stages: &[Stage],
+    passes: &[RenderPass<'_>],
+    roi: PixelRegion,
+) -> (usize, Vec<PixelRegion>) {
+    let mut needed = roi;
+    let mut windows = vec![roi];
+    let mut offset = passes.len();
+    for pass in passes.iter().rev() {
+        let halo = match &pass.operation.adjustment {
+            Adjustment::Photographic { parameters, .. }
+            | Adjustment::Localized { parameters, .. } => match parameters {
+                Photographic::Detail { radius, .. } => adjustment::detail::halo(*radius),
+                _ => 0,
+            },
+            Adjustment::Exposure { .. } => 0,
+            _ => break,
+        };
+        needed = expand(needed, halo, stages[pass.start].geometry);
+        if u64::from(needed.width) * u64::from(needed.height) * 16 > 8 * 1024 * 1024 {
+            break;
+        }
+        windows.push(needed);
+        offset -= 1;
+    }
+    windows.reverse();
+    (offset, windows)
 }
 
 impl Project {
@@ -498,16 +599,122 @@ impl Project {
         };
         let mut source = self.open_verified_source(photo)?;
         let cache = self.root.join(crate::storage::RENDER_CACHE);
+        let passes = render_passes(&revision.graph.operations, &stages);
         if let Some(roi) = roi {
             crate::resource::check_pixels(roi.width, roi.height, 20)?;
             crop_mapping(&mut mapping, final_stage.geometry, roi)?;
-            if let Some(raster) = cached_region(&cache, final_stage, roi) {
-                mapping.artifact = Rect::image(raster.width, raster.height);
-                return Ok((raster, mapping));
+            let raster =
+                self.render_region(photo, revision, &mut source, &cache, &stages, &passes, roi)?;
+            let raster = match max_edge {
+                Some(edge) => resize(raster, edge)?,
+                None => raster,
+            };
+            mapping.artifact = Rect::image(raster.width, raster.height);
+            return Ok((raster, mapping));
+        }
+        let mut raster =
+            self.render_full(photo, revision, &mut source, &cache, &stages, &passes)?;
+        if let Some(edge) = max_edge {
+            raster = resize(raster, edge)?;
+        }
+        mapping.artifact = Rect::image(raster.width, raster.height);
+        Ok((raster, mapping))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_region(
+        &self,
+        photo: &Photo,
+        revision: &Revision,
+        source: &mut File,
+        cache: &Path,
+        stages: &[Stage],
+        passes: &[RenderPass<'_>],
+        roi: PixelRegion,
+    ) -> Result<Raster> {
+        let final_stage = &stages[passes.last().map_or(0, |pass| pass.end)];
+        let final_region = region_stage(final_stage, roi);
+        let cache_region = |stage: &Stage, raster: &Raster| {
+            if raster.pixels.len() * 16 <= 8 * 1024 * 1024 {
+                cache_stage(self, cache, stage, raster);
+            }
+        };
+        if let Some(raster) = cached(cache, &final_region) {
+            return Ok(raster);
+        }
+        if let Some(raster) = cached_region(cache, final_stage, roi) {
+            cache_region(&final_region, &raster);
+            return Ok(raster);
+        }
+        let (first, windows) = regional_windows(stages, passes, roi);
+        let mut checkpoint = None;
+        for offset in (first..passes.len()).rev() {
+            let area = windows[offset - first];
+            let stage = &stages[passes[offset].start];
+            if let Some(raster) = cached(cache, &region_stage(stage, area)) {
+                checkpoint = Some((offset, raster));
+                break;
             }
         }
-        crate::resource::check_pixels(width, height, 16)?;
-        let passes = render_passes(&revision.graph.operations, &stages);
+        let (start, mut raster) = match checkpoint {
+            Some(checkpoint) => checkpoint,
+            None => {
+                // At a hard dependency boundary, render the prefix in its
+                // original grid before extracting the requested footprint.
+                let prefix = &passes[..first];
+                let stage = &stages[prefix.last().map_or(0, |pass| pass.end)];
+                let area = windows[0];
+                let raster = if first != passes.len()
+                    && let Some(raster) = cached_region(cache, stage, area)
+                {
+                    raster
+                } else if prefix.is_empty() && photo.source.format == "jpeg" {
+                    self.read_photo_source(photo, source, None, |file| {
+                        color::decode_jpeg_region(file, area)
+                    })?
+                } else {
+                    let full = self.render_full(photo, revision, source, cache, stages, prefix)?;
+                    resource::check_bytes(
+                        16 * (full.pixels.len() as u64
+                            + u64::from(area.width) * u64::from(area.height)),
+                    )?;
+                    let whole = PixelRegion {
+                        x: 0,
+                        y: 0,
+                        width: full.width,
+                        height: full.height,
+                    };
+                    crop_to(full, whole, area)
+                };
+                cache_region(&region_stage(stage, area), &raster);
+                (first, raster)
+            }
+        };
+        for (offset, pass) in passes.iter().enumerate().skip(start) {
+            let from = windows[offset - first];
+            let to = windows[offset - first + 1];
+            let previous = &stages[pass.start];
+            let origin = (from.x, from.y);
+            self.apply_regional_pass(&mut raster, pass, revision, previous, origin)?;
+            raster = crop_to(raster, from, to);
+            cache_region(&region_stage(&stages[pass.end], to), &raster);
+        }
+        Ok(raster)
+    }
+
+    fn render_full(
+        &self,
+        photo: &Photo,
+        revision: &Revision,
+        source: &mut File,
+        cache: &Path,
+        stages: &[Stage],
+        passes: &[RenderPass<'_>],
+    ) -> Result<Raster> {
+        let final_stage = &stages[passes.last().map_or(0, |pass| pass.end)];
+        let Geometry { width, height, .. } = final_stage.geometry;
+        resource::check_pixels(width, height, 16)?;
+        let first_cached = cache_start(stages, passes);
         let checkpoint = passes
             .iter()
             .map(|pass| pass.end)
@@ -518,24 +725,20 @@ impl Project {
             .find_map(|(offset, end)| {
                 let stage = &stages[end];
                 resource::check_pixels(stage.geometry.width, stage.geometry.height, 16).ok()?;
-                cached(&cache, stage).map(|raster| (offset, raster))
+                cached(cache, stage).map(|raster| (offset, raster))
             });
         let (offset, mut raster) = match checkpoint {
             Some(checkpoint) => checkpoint,
             None => {
-                let has_detail = revision.graph.operations.iter().any(|op| {
-                    op.enabled && revision.graph.operation_strength(op) > 0.0 && matches!(&op.adjustment,
-                        Adjustment::Photographic { parameters: Photographic::Detail { amount, .. }, .. } | Adjustment::Localized { parameters: Photographic::Detail { amount, .. }, .. }
-                            if *amount > 0.0)
-                });
-                // Include the decoder, working raster and allocator headroom on the cold path.
-                let bytes_per_pixel = if has_detail { 70 } else { 54 };
-                resource::check_pixels(photo.source.width, photo.source.height, bytes_per_pixel)?;
+                // Decoder and raster are live before the first adjustment runs.
+                resource::check_pixels(photo.source.width, photo.source.height, 54)?;
                 let development = photo.development(revision.graph.raw_develop.as_ref());
-                let raster = self.read_photo_source(photo, &mut source, development, |file| {
+                let raster = self.read_photo_source(photo, source, development, |file| {
                     Ok(color::decode(file)?.1)
                 })?;
-                cache_stage(self, &cache, &stages[0], &raster);
+                if first_cached == 0 {
+                    cache_stage(self, cache, &stages[0], &raster);
+                }
                 (0, raster)
             }
         };
@@ -567,26 +770,16 @@ impl Project {
                         parameters.resample,
                     )?;
                 }
-                Adjustment::Photographic { parameters, mask } => {
-                    let weights = mask
-                        .as_ref()
-                        .map(|mask| photographic_mask_weights(mask, &raster, previous.geometry))
-                        .transpose()?;
-                    apply_photographic(&mut raster, parameters, strength, weights.as_deref())?;
-                }
-                Adjustment::Localized { parameters, masks } => {
-                    let weights =
-                        crate::selection::sample_local(self, &raster, previous.geometry, masks)?;
-                    apply_photographic(&mut raster, parameters, strength, Some(&weights))?;
+                Adjustment::Photographic { .. }
+                | Adjustment::Localized { .. }
+                | Adjustment::Exposure { .. } => {
+                    self.apply_regional_pass(&mut raster, pass, revision, previous, (0, 0))?;
                 }
                 Adjustment::Retouch { .. } => {
                     crate::retouch::apply(self, photo, &mut raster, op, strength)?;
                 }
                 Adjustment::ExternalPatch { .. } => {
                     crate::external::patch::apply(self, &mut raster, previous, op)?;
-                }
-                Adjustment::Exposure { ev } => {
-                    adjustment::apply_exposure(&mut raster, *ev, strength, None);
                 }
                 Adjustment::Crop { .. } => {
                     let incoming = u64::from(raster.width) * u64::from(raster.height);
@@ -601,20 +794,42 @@ impl Project {
                     );
                 }
             }
-            cache_stage(self, &cache, next, &raster);
+            if pass.end >= first_cached {
+                cache_stage(self, cache, next, &raster);
+            }
         }
-        if let Some(roi) = roi {
-            crate::resource::check_bytes(
-                16 * (u64::from(width) * u64::from(height)
-                    + u64::from(roi.width) * u64::from(roi.height)),
-            )?;
-            raster = region(&raster, roi);
+        Ok(raster)
+    }
+
+    fn apply_regional_pass(
+        &self,
+        raster: &mut Raster,
+        pass: &RenderPass<'_>,
+        revision: &Revision,
+        input: &Stage,
+        origin: (u32, u32),
+    ) -> Result<()> {
+        let op = pass.operation;
+        let strength = revision.graph.operation_strength(op);
+        match &op.adjustment {
+            Adjustment::Photographic { parameters, mask } => {
+                let weights = mask
+                    .as_ref()
+                    .map(|mask| photographic_mask_weights_at(mask, raster, input.geometry, origin))
+                    .transpose()?;
+                apply_photographic(raster, parameters, strength, weights.as_deref())?;
+            }
+            Adjustment::Localized { parameters, masks } => {
+                let weights =
+                    selection::sample_local_at(self, raster, input.geometry, masks, origin)?;
+                apply_photographic(raster, parameters, strength, Some(&weights))?;
+            }
+            Adjustment::Exposure { ev } => {
+                adjustment::apply_exposure(raster, *ev, strength, None);
+            }
+            _ => unreachable!("regional pass requires a photographic adjustment"),
         }
-        if let Some(edge) = max_edge {
-            raster = resize(raster, edge)?;
-        }
-        mapping.artifact = Rect::image(raster.width, raster.height);
-        Ok((raster, mapping))
+        Ok(())
     }
 
     fn mask_evidence(

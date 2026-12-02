@@ -8,14 +8,11 @@ use std::{
 use exif::{Context, Field, In, Tag, Value};
 use image::{
     ExtendedColorType, ImageDecoder, ImageEncoder, ImageFormat, ImageReader,
-    codecs::{
-        jpeg::JpegEncoder,
-        png::{CompressionType, FilterType, PngEncoder},
-    },
+    codecs::jpeg::JpegEncoder,
 };
 use lcms2::{
-    ColorSpaceSignature, Intent, Locale, MLU, PixelFormat, Profile, TagSignature, ToneCurve,
-    Transform,
+    ColorSpaceSignature, Flags, GlobalContext, Intent, Locale, MLU, PixelFormat, Profile,
+    TagSignature, ToneCurve, Transform,
 };
 use rayon::prelude::*;
 use schemars::JsonSchema;
@@ -31,7 +28,7 @@ use tiff::{
 use crate::{
     Error, ErrorCode, ExportResize, OutputFormat, Result, Watermark,
     adjustment::{from_oklab, oklab},
-    color::{self, Raster},
+    color::{self, CmsTransform, Pixel, Raster},
 };
 
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema, PartialEq, Serialize)]
@@ -311,13 +308,15 @@ impl ExportProfile {
     }
 }
 
-fn output_transform(profile: &Profile) -> Result<Transform<[f32; 3], [f32; 3]>> {
-    Transform::new(
+fn output_transform(profile: &Profile) -> Result<CmsTransform<3>> {
+    Transform::new_flags_context(
+        GlobalContext::new(),
         &color::linear_rec2020()?,
         PixelFormat::RGB_FLT,
         profile,
         PixelFormat::RGB_FLT,
         Intent::RelativeColorimetric,
+        Flags::NO_CACHE,
     )
     .map_err(color::cms_error)
 }
@@ -379,61 +378,82 @@ impl Gamut {
     }
 }
 
-fn color_samples<T: Send>(
-    raster: &Raster,
-    options: &ExportOptions,
-    icc: &[u8],
+struct ColorSamples {
+    gamut: Option<Gamut>,
+    transform: Option<CmsTransform<3>>,
     composite: bool,
-    quantize: impl Fn([f32; 3], f32) -> T + Sync,
-) -> Result<Vec<T>> {
-    let gamut = (options.gamut_mapping == GamutMapping::Compress)
-        .then(|| Gamut::new(&options.profile))
-        .transpose()?;
-    let unassociate = |[r, g, b, a]: [f32; 4]| {
-        let rgb = if composite {
+}
+
+impl ColorSamples {
+    fn new(options: &ExportOptions, icc: &[u8], composite: bool) -> Result<Self> {
+        Ok(Self {
+            gamut: (options.gamut_mapping == GamutMapping::Compress)
+                .then(|| Gamut::new(&options.profile))
+                .transpose()?,
+            transform: (options.profile != ExportProfile::Srgb)
+                .then(|| output_transform(&color::parse_icc(icc)?))
+                .transpose()?,
+            composite,
+        })
+    }
+
+    fn straight_rgb(&self, [r, g, b, a]: Pixel) -> [f32; 3] {
+        let rgb = if self.composite {
             [r, g, b]
         } else if a > 0.0 {
             [r / a, g / a, b / a]
         } else {
             [0.0; 3]
         };
-        gamut.as_ref().map_or(rgb, |gamut| gamut.compress(rgb))
-    };
-    let checked = |rgb: [f32; 3], alpha| {
-        if rgb.iter().all(|value| value.is_finite()) {
-            Ok(quantize(rgb.map(|v| v.clamp(0.0, 1.0)), alpha))
-        } else {
-            Err(Error::new(
-                ErrorCode::InvalidImage,
-                "ICC conversion produced a non-finite sample",
-            ))
-        }
-    };
-    if options.profile == ExportProfile::Srgb {
-        return raster
-            .pixels
-            .par_iter()
-            .map(|&pixel| {
-                checked(
-                    color::rec2020_to_srgb_linear(unassociate(pixel)).map(color::linear_to_srgb),
-                    pixel[3],
-                )
-            })
-            .collect();
+        self.gamut.as_ref().map_or(rgb, |gamut| gamut.compress(rgb))
     }
-    let transform = output_transform(&color::parse_icc(icc)?)?;
-    let mut result = Vec::with_capacity(raster.pixels.len());
-    let mut input = Vec::with_capacity(8192);
-    let mut output = vec![[0.0; 3]; 8192];
-    for chunk in raster.pixels.chunks(8192) {
-        input.clear();
-        input.extend(chunk.iter().copied().map(unassociate));
-        transform.transform_pixels(&input, &mut output[..input.len()]);
-        for (&rgb, pixel) in output.iter().zip(chunk) {
-            result.push(checked(rgb, pixel[3])?);
-        }
+
+    fn convert<T: Send + Copy + Default>(
+        &self,
+        pixels: &[Pixel],
+        quantize: impl Fn([f32; 3], f32) -> T + Sync,
+    ) -> Result<Vec<T>> {
+        let checked = |rgb: [f32; 3], alpha| {
+            if rgb.iter().all(|value| value.is_finite()) {
+                Ok(quantize(rgb.map(|v| v.clamp(0.0, 1.0)), alpha))
+            } else {
+                Err(Error::new(
+                    ErrorCode::InvalidImage,
+                    "ICC conversion produced a non-finite sample",
+                ))
+            }
+        };
+        let Some(transform) = &self.transform else {
+            return pixels
+                .par_iter()
+                .map(|&pixel| {
+                    checked(
+                        color::rec2020_to_srgb_linear(self.straight_rgb(pixel))
+                            .map(color::linear_to_srgb),
+                        pixel[3],
+                    )
+                })
+                .collect();
+        };
+        const CHUNK: usize = 8192;
+        let mut result = vec![T::default(); pixels.len()];
+        pixels
+            .par_chunks(CHUNK)
+            .zip(result.par_chunks_mut(CHUNK))
+            .try_for_each_init(
+                || (Vec::with_capacity(CHUNK), vec![[0.0; 3]; CHUNK]),
+                |(input, output), (chunk, target)| {
+                    input.clear();
+                    input.extend(chunk.iter().map(|&pixel| self.straight_rgb(pixel)));
+                    transform.transform_pixels(input, &mut output[..chunk.len()]);
+                    for ((dest, rgb), pixel) in target.iter_mut().zip(output).zip(chunk) {
+                        *dest = checked(*rgb, pixel[3])?;
+                    }
+                    Ok::<(), Error>(())
+                },
+            )?;
+        Ok(result)
     }
-    Ok(result)
 }
 
 #[derive(Default)]
@@ -896,7 +916,7 @@ fn tiff<C: colortype::ColorType>(
     raster: &Raster,
     metadata: &Metadata,
     icc: &[u8],
-    samples: &[C::Inner],
+    samples: impl Fn(&[Pixel]) -> Result<Vec<[C::Inner; 4]>>,
     compression: Option<TiffCompression>,
 ) -> Result<()>
 where
@@ -943,7 +963,80 @@ where
         directory.write_tag(tag, offset).map_err(tiff_error)?;
     }
     metadata.tiff_fields(directory, Context::Tiff)?;
-    image.write_data(samples).map_err(tiff_error)
+    // The TIFF encoder configures compression inside write_data. Uncompressed
+    // output can use the same on-disk strip layout with bounded sample buffers.
+    if compression == Compression::Uncompressed {
+        let mut rest = raster.pixels.as_slice();
+        while image.next_strip_sample_count() != 0 {
+            let pixels = image.next_strip_sample_count() as usize / 4;
+            let (strip, tail) = rest.split_at(pixels);
+            image
+                .write_strip(samples(strip)?.as_flattened())
+                .map_err(tiff_error)?;
+            rest = tail;
+        }
+        image.finish().map_err(tiff_error)
+    } else {
+        image
+            .write_data(samples(&raster.pixels)?.as_flattened())
+            .map_err(tiff_error)
+    }
+}
+
+const PNG_BLOCK_PIXELS: usize = 128 * 1024;
+
+fn encode_png(
+    writer: &mut impl Write,
+    raster: &Raster,
+    options: &ExportOptions,
+    metadata: &Metadata,
+    icc: &[u8],
+    color: &ColorSamples,
+    bits: u8,
+) -> Result<()> {
+    let mut info = png::Info::with_size(raster.width, raster.height);
+    info.color_type = png::ColorType::Rgba;
+    info.bit_depth = if bits == 8 {
+        png::BitDepth::Eight
+    } else {
+        png::BitDepth::Sixteen
+    };
+    info.icc_profile = Some(Cow::Borrowed(icc));
+    info.exif_metadata = metadata.exif()?.map(Cow::Owned);
+    let png_error = |err: png::EncodingError| Error::from(io::Error::from(err));
+    let mut encoder = png::Encoder::with_info(writer, info).map_err(png_error)?;
+    encoder.set_compression(
+        match options.png_compression.unwrap_or(PngCompression::Fast) {
+            PngCompression::Uncompressed => png::Compression::NoCompression,
+            PngCompression::Fast => png::Compression::Fast,
+            PngCompression::Default => png::Compression::Balanced,
+            PngCompression::Best => png::Compression::High,
+        },
+    );
+    encoder.set_filter(png::Filter::Adaptive);
+    let mut png = encoder.write_header().map_err(png_error)?;
+    let mut stream = png.stream_writer_with_size(128 * 1024).map_err(png_error)?;
+    for pixels in raster.pixels.chunks(PNG_BLOCK_PIXELS) {
+        if bits == 8 {
+            let samples = color.convert(pixels, |[r, g, b], a| [r, g, b, a].map(sample8))?;
+            stream.write_all(samples.as_flattened())?;
+        } else {
+            let samples = color.convert(pixels, |[r, g, b], a| {
+                [r, g, b, a].map(|value| sample16(value).to_be())
+            })?;
+            stream.write_all(bytemuck::cast_slice(&samples))?;
+        }
+    }
+    stream.finish().map_err(png_error)?;
+    png.finish().map_err(png_error)
+}
+
+fn sample8(v: f32) -> u8 {
+    (v * 255.0).round() as u8
+}
+
+fn sample16(v: f32) -> u16 {
+    (v * 65535.0).round() as u16
 }
 
 pub(crate) fn encode(
@@ -956,11 +1049,18 @@ pub(crate) fn encode(
     file: &mut File,
 ) -> Result<()> {
     let bits = options.bits(format)?;
-    crate::resource::check_pixels(
-        raster.width,
-        raster.height,
-        if format == OutputFormat::Png { 48 } else { 32 },
-    )?;
+    let streaming = format == OutputFormat::Png
+        || format == OutputFormat::Tiff
+            && options
+                .tiff_compression
+                .unwrap_or(TiffCompression::Uncompressed)
+                == TiffCompression::Uncompressed;
+    let pixels = raster.pixels.len() as u64;
+    crate::resource::check_bytes(if streaming {
+        pixels * 16 + pixels.min(PNG_BLOCK_PIXELS as u64) * 32
+    } else {
+        pixels * 32
+    })?;
     if raster
         .pixels
         .par_iter()
@@ -977,18 +1077,10 @@ pub(crate) fn encode(
         position,
         limit: crate::resource::stage_limit()?.unwrap_or(u64::MAX),
     });
-    let png = matches!(format, OutputFormat::Png);
-    let png_compression = match options.png_compression.unwrap_or(PngCompression::Fast) {
-        PngCompression::Uncompressed => CompressionType::Uncompressed,
-        PngCompression::Fast => CompressionType::Fast,
-        PngCompression::Default => CompressionType::Default,
-        PngCompression::Best => CompressionType::Best,
-    };
     let size = (raster.width, raster.height);
-    let sample8 = |v: f32| (v * 255.0).round() as u8;
-    let sample16 = |v: f32| (v * 65535.0).round() as u16;
+    let color = ColorSamples::new(options, icc, format == OutputFormat::Jpeg)?;
     if format == OutputFormat::Jpeg {
-        let samples = color_samples(raster, options, icc, true, |rgb, _| rgb.map(sample8))?;
+        let samples = color.convert(&raster.pixels, |rgb, _| rgb.map(sample8))?;
         if let Some(sampling) = options.jpeg_subsampling {
             let jpeg_error = |message: jpeg_encoder::EncodingError| {
                 if let jpeg_encoder::EncodingError::IoError(err) = message {
@@ -1021,54 +1113,26 @@ pub(crate) fn encode(
                 ExtendedColorType::Rgb8,
             )?;
         }
+    } else if format == OutputFormat::Png {
+        encode_png(&mut writer, raster, options, metadata, icc, &color, bits)?;
     } else if bits == 8 {
-        let samples = color_samples(raster, options, icc, false, |[r, g, b], a| {
-            [r, g, b, a].map(sample8)
-        })?;
-        if png {
-            let mut encoder =
-                PngEncoder::new_with_quality(&mut writer, png_compression, FilterType::Adaptive);
-            set_metadata(&mut encoder, metadata, icc)?;
-            encoder.write_image(
-                bytemuck::cast_slice(&samples),
-                size.0,
-                size.1,
-                ExtendedColorType::Rgba8,
-            )?;
-        } else {
-            tiff::<colortype::RGBA8>(
-                &mut writer,
-                raster,
-                metadata,
-                icc,
-                bytemuck::cast_slice(&samples),
-                options.tiff_compression,
-            )?;
-        }
+        tiff::<colortype::RGBA8>(
+            &mut writer,
+            raster,
+            metadata,
+            icc,
+            |pixels| color.convert(pixels, |[r, g, b], a| [r, g, b, a].map(sample8)),
+            options.tiff_compression,
+        )?;
     } else {
-        let samples = color_samples(raster, options, icc, false, |[r, g, b], a| {
-            [r, g, b, a].map(sample16)
-        })?;
-        if png {
-            let mut encoder =
-                PngEncoder::new_with_quality(&mut writer, png_compression, FilterType::Adaptive);
-            set_metadata(&mut encoder, metadata, icc)?;
-            encoder.write_image(
-                bytemuck::cast_slice(&samples),
-                size.0,
-                size.1,
-                ExtendedColorType::Rgba16,
-            )?;
-        } else {
-            tiff::<colortype::RGBA16>(
-                &mut writer,
-                raster,
-                metadata,
-                icc,
-                bytemuck::cast_slice(&samples),
-                options.tiff_compression,
-            )?;
-        }
+        tiff::<colortype::RGBA16>(
+            &mut writer,
+            raster,
+            metadata,
+            icc,
+            |pixels| color.convert(pixels, |[r, g, b], a| [r, g, b, a].map(sample16)),
+            options.tiff_compression,
+        )?;
     }
     writer.flush()?;
     Ok(())
@@ -1194,16 +1258,16 @@ mod tests {
                 height: 1,
                 pixels: vec![[0.23, 0.34, 0.45, 1.0]],
             };
-            let encoding = color_samples(
-                &swatch,
+            let encoding = ColorSamples::new(
                 &ExportOptions {
                     profile: profile.clone(),
                     ..Default::default()
                 },
                 &icc_data,
                 false,
-                |rgb, _| rgb,
             )
+            .unwrap()
+            .convert(&swatch.pixels, |rgb, _| rgb)
             .unwrap();
             for (actual, expected) in encoding[0].into_iter().zip(reference) {
                 assert!(
@@ -1270,16 +1334,16 @@ mod tests {
             height: 1,
             pixels: pixels.to_vec(),
         };
-        let encoded = color_samples(
-            &raster,
+        let encoded = ColorSamples::new(
             &ExportOptions {
                 profile: ExportProfile::DisplayP3,
                 ..Default::default()
             },
             &p3,
             false,
-            |rgb, _| rgb,
         )
+        .unwrap()
+        .convert(&raster.pixels, |rgb, _| rgb)
         .unwrap();
         assert!(encoded[0][0] > 0.9999);
         assert!(encoded[0][1] < 0.0002);
