@@ -494,12 +494,6 @@ pub(super) fn apply(
         if active.is_empty() {
             continue;
         }
-        let issue = |kind| RepairIssue {
-            stroke_id: stroke.id,
-            kind,
-            bounds: area.into(),
-            skipped_pixels: active.len(),
-        };
         let render = |transform: Transform| {
             let colors = if transform.aligned {
                 aligned_colors(sources, transform, area, &ink, &active, radius, heal)
@@ -565,7 +559,30 @@ pub(super) fn apply(
         let (transform, colors) = match result {
             Ok(result) => result,
             Err(failure) => {
-                patch.repair_issues.push(issue(failure));
+                let pixels = patch
+                    .unresolved_repair
+                    .get_or_insert_with(|| vec![false; patch.area.len()]);
+                let bounds = active
+                    .iter()
+                    .copied()
+                    .map(|i| {
+                        let (x, y) = area.xy(i);
+                        pixels[patch.area.index(x, y).expect("repair area is in patch")] = true;
+                        Area {
+                            x,
+                            y,
+                            width: 1,
+                            height: 1,
+                        }
+                    })
+                    .reduce(Area::union)
+                    .expect("active repair support");
+                patch.repair_issues.push(RepairIssue {
+                    stroke_id: stroke.id,
+                    kind: failure,
+                    bounds: bounds.into(),
+                    skipped_pixels: active.len(),
+                });
                 continue;
             }
         };

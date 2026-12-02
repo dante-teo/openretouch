@@ -248,6 +248,9 @@ enum SchemaName {
     ReviewIntent,
     ReviewReport,
     ReviewFinding,
+    ReviewVerification,
+    CorrectionTrialRequest,
+    CorrectionTrial,
     QualityInspection,
 }
 
@@ -745,7 +748,40 @@ enum ReviewCommand {
         /// Also write a labeled contact sheet of those findings.
         #[arg(long, requires = "artifacts_dir")]
         contact_sheet: bool,
+        /// Add issue-specific diagnostic panels to generated finding artifacts.
+        #[arg(long, requires = "artifacts_dir")]
+        diagnostics: bool,
     },
+    /// Compare prior findings against the current or a pinned replacement revision.
+    Verify {
+        #[command(flatten)]
+        target: Target,
+        #[arg(long)]
+        before: Uuid,
+        #[arg(long = "finding", value_delimiter = ',')]
+        findings: Vec<String>,
+        #[command(flatten)]
+        filters: ReviewFilters,
+        #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u32).range(0..=10000))]
+        limit: u32,
+    },
+    /// Render and diagnose one proposed operation update without changing the current revision.
+    Trial {
+        definition: PathBuf,
+        #[arg(long)]
+        artifacts_dir: Option<PathBuf>,
+        /// Region on the final revision grid for a native comparison alongside the full preview.
+        #[arg(long, value_parser = parse_roi)]
+        compare_roi: Option<PixelRegion>,
+        #[arg(long = "finding", value_delimiter = ',')]
+        findings: Vec<String>,
+        #[command(flatten)]
+        filters: ReviewFilters,
+    },
+    /// Commit a selected trial through the revision-guarded operation update.
+    Accept { definition: PathBuf },
+    /// Discard a trial definition without changing the project.
+    Discard { definition: PathBuf },
     /// Regenerate evidence for one finding from its pinned photo and revision.
     Inspect {
         #[command(flatten)]
@@ -761,6 +797,12 @@ enum ReviewCommand {
         /// Fit the evidence panels inside 360 pixels instead of retaining native scale.
         #[arg(long)]
         preview: bool,
+        /// Include texture, color, displacement or registration evidence as applicable.
+        #[arg(long)]
+        diagnostics: bool,
+        /// Include the operation's saved editable definition in the response.
+        #[arg(long)]
+        include_operation: bool,
     },
 }
 
@@ -1808,6 +1850,8 @@ fn capabilities() -> Capabilities {
             "comparison",
             "contact_sheet",
             "batch_visual_review",
+            "correction_trials",
+            "incremental_review_verification",
             "history",
             "jobs",
             "export_verification",
@@ -1917,6 +1961,8 @@ enum Response {
     PatchDependency(PatchDependency),
     ReviewReport(ReviewReport),
     ReviewFinding(ReviewFinding),
+    ReviewVerification(ReviewVerification),
+    CorrectionTrial(CorrectionTrial),
     QualityInspection(QualityInspection),
 }
 
@@ -1995,6 +2041,9 @@ fn schema(name: SchemaName) -> Result<Response> {
         SchemaName::ReviewIntent => schema_for!(Vec<ReviewIntent>),
         SchemaName::ReviewReport => schema_for!(ReviewReport),
         SchemaName::ReviewFinding => schema_for!(ReviewFinding),
+        SchemaName::ReviewVerification => schema_for!(ReviewVerification),
+        SchemaName::CorrectionTrialRequest => schema_for!(CorrectionTrialRequest),
+        SchemaName::CorrectionTrial => schema_for!(CorrectionTrial),
         SchemaName::QualityInspection => schema_for!(QualityInspection),
     })?))
 }
@@ -2396,6 +2445,11 @@ fn run(cli: Cli) -> Result<Response> {
             )?)),
         },
         Command::Review { command } => {
+            if let ReviewCommand::Accept { definition } = command {
+                return Ok(Response::Revision(
+                    open()?.accept_correction(&read_json(&definition)?, request)?,
+                ));
+            }
             let project = Project::open_for_review(path()?)?;
             match command {
                 ReviewCommand::Batch {
@@ -2411,6 +2465,7 @@ fn run(cli: Cli) -> Result<Response> {
                     context,
                     native,
                     contact_sheet,
+                    diagnostics,
                 } => {
                     targets.extend(photos.into_iter().map(|photo| ReviewTarget {
                         photo,
@@ -2423,6 +2478,7 @@ fn run(cli: Cli) -> Result<Response> {
                         context,
                         native,
                         contact_sheet,
+                        diagnostics,
                     });
                     Ok(Response::ReviewReport(project.review_batch(
                         &ReviewOptions {
@@ -2435,6 +2491,43 @@ fn run(cli: Cli) -> Result<Response> {
                         },
                     )?))
                 }
+                ReviewCommand::Verify {
+                    target,
+                    before,
+                    findings,
+                    filters,
+                    limit,
+                } => Ok(Response::ReviewVerification(project.verify_correction(
+                    &target.photo,
+                    before,
+                    &target.revision,
+                    &filters.scope(vec![])?,
+                    &findings,
+                    limit as usize,
+                )?)),
+                ReviewCommand::Trial {
+                    definition,
+                    artifacts_dir,
+                    compare_roi,
+                    findings,
+                    filters,
+                } => {
+                    let definition = read_json(&definition)?;
+                    let directory =
+                        artifacts_dir.unwrap_or_else(|| project.review_artifact_directory());
+                    Ok(Response::CorrectionTrial(project.trial_correction(
+                        &definition,
+                        &filters.scope(vec![])?,
+                        &findings,
+                        &directory,
+                        compare_roi,
+                    )?))
+                }
+                ReviewCommand::Discard { definition } => {
+                    let definition: CorrectionTrialRequest = read_json(&definition)?;
+                    Ok(Response::Photo(project.photo(&definition.photo)?))
+                }
+                ReviewCommand::Accept { .. } => unreachable!("accept opens an editable project"),
                 ReviewCommand::Inspect {
                     target,
                     finding,
@@ -2442,6 +2535,8 @@ fn run(cli: Cli) -> Result<Response> {
                     artifacts_dir,
                     context,
                     preview,
+                    diagnostics,
+                    include_operation,
                 } => {
                     let scope = filters.scope(vec![ReviewTarget {
                         photo: target.photo,
@@ -2454,10 +2549,14 @@ fn run(cli: Cli) -> Result<Response> {
                         context,
                         native: !preview,
                         contact_sheet: false,
+                        diagnostics,
                     };
-                    Ok(Response::ReviewFinding(
-                        project.review_finding(&scope, &finding, &output)?,
-                    ))
+                    Ok(Response::ReviewFinding(project.review_finding(
+                        &scope,
+                        &finding,
+                        &output,
+                        include_operation,
+                    )?))
                 }
             }
         }

@@ -1,3 +1,5 @@
+use image::{ImageEncoder, codecs::png::PngEncoder};
+
 use crate::{
     color::{self, Raster},
     export::{self, Metadata},
@@ -217,7 +219,19 @@ fn cached_artifact(path: &Path, revision: Option<Uuid>) -> Option<ReviewArtifact
     if hash_path(&artifact.path).ok()? != artifact.blake3 {
         return None;
     }
+    if let Some(mask) = &artifact.region_mask
+        && hash_path(&mask.path).ok()? != mask.blake3
+    {
+        return None;
+    }
     if let Some(id) = revision {
+        if let Some(mapping) = artifact
+            .region_mask
+            .as_mut()
+            .and_then(|mask| mask.mapping.as_mut())
+        {
+            mapping.revision_id = id;
+        }
         for mapping in artifact
             .panels
             .iter_mut()
@@ -243,6 +257,14 @@ fn publish(directory: &Path, name: &str, raster: &Raster) -> Result<(PathBuf, St
         &profile,
         staged.as_file_mut(),
     )?;
+    persist_png(directory, name, staged)
+}
+
+fn persist_png(
+    directory: &Path,
+    name: &str,
+    mut staged: tempfile::NamedTempFile,
+) -> Result<(PathBuf, String)> {
     let hash = crate::project::hash_file(staged.as_file_mut())?;
     let mut path = directory.join(format!("{name}.png"));
     match staged.persist_noclobber(&path) {
@@ -281,6 +303,7 @@ pub(super) fn comparison(
         &original_stage.key,
         output.native,
         output.context,
+        output.diagnostics,
     ))?;
     let digest = blake3::hash(&key).to_hex();
     let filename = format!("review-{}-{}", item.id, &digest[..12]);
@@ -328,10 +351,17 @@ pub(super) fn comparison(
     let width = (f64::from(area.width) * scale).round().max(1.0) as u32;
     let height = (f64::from(area.height) * scale).round().max(1.0) as u32;
     let cell = width.max(200);
-    pipeline::check_size(3 * cell, 2 * (height + LABEL))?;
+    let rows = if output.diagnostics && diagnostic_panels(item.issue) {
+        3
+    } else {
+        2
+    };
+    pipeline::check_size(3 * cell, rows * (height + LABEL))?;
     crate::resource::check_bytes(
-        16 * 6 * u64::from(cell) * u64::from(height + LABEL)
-            + 32 * u64::from(area.width) * u64::from(area.height)
+        16 * 3 * u64::from(rows) * u64::from(cell) * u64::from(height + LABEL)
+            + 16 * (6 + if rows == 3 { 3 } else { 0 })
+                * u64::from(area.width)
+                * u64::from(area.height)
             + detection::frame_bytes_per_pixel(review.op)
                 * u64::from(g.width)
                 * u64::from(g.height),
@@ -472,7 +502,7 @@ pub(super) fn comparison(
     } else {
         final_panel
     };
-    let panels = [
+    let mut panels = vec![
         ("original", original_panel, true),
         ("operation input", Some(input), true),
         ("weight / red protected", Some(mask), true),
@@ -480,7 +510,10 @@ pub(super) fn comparison(
         ("difference (6x)", Some(difference), same_map),
         ("final revision", final_panel, same_map),
     ];
-    let mut sheet = pipeline::canvas(3 * cell, 2 * (height + LABEL))?;
+    if rows == 3 {
+        panels.extend(diagnostic_evidence(item, frame, area, same_map));
+    }
+    let mut sheet = pipeline::canvas(3 * cell, rows * (height + LABEL))?;
     let mut metadata = Vec::new();
     for (index, (name, raster, mappable)) in panels.into_iter().enumerate() {
         let x = (index as u32 % 3) * cell;
@@ -515,6 +548,11 @@ pub(super) fn comparison(
             mapping: panel_mapping,
         });
     }
+    let region_mask = if item.repair_issue.is_some() {
+        repair_mask(&review, frame, item.operation_region, &directory, &filename)?
+    } else {
+        None
+    };
     let (path, blake3) = publish(&directory, &filename, &sheet)?;
     let artifact = ReviewArtifact {
         path,
@@ -524,12 +562,144 @@ pub(super) fn comparison(
         native: edge >= area.width.max(area.height),
         panels: metadata,
         limitations,
+        region_mask,
         reused: false,
     };
     if cacheable {
         let _ = write_cache(&record, &artifact);
     }
     Ok(artifact)
+}
+
+fn diagnostic_panels(issue: ReviewIssue) -> bool {
+    use ReviewIssue::*;
+    matches!(
+        issue,
+        TextureLoss
+            | SkinToneDiscontinuity
+            | ExternalPatchMismatch
+            | ExternalPatchMisalignment
+            | GeometricDeformation
+            | ExternalPatchSeam
+            | Clipping
+    )
+}
+
+fn diagnostic_evidence(
+    item: &ReviewFinding,
+    frame: &detection::Frame,
+    area: PixelRegion,
+    aligned: bool,
+) -> Vec<(&'static str, Option<Raster>, bool)> {
+    use ReviewIssue::*;
+    let panel = |name, raster| (name, Some(raster), aligned);
+    let rgb = |p: color::Pixel| [p[0], p[1], p[2]];
+    let luma = |p| crate::adjustment::luminance(rgb(p));
+    let intensity = |v: f32| [v.clamp(0.0, 1.0), 0.0, 0.0, 1.0];
+    let texture = || {
+        panel_raster(area, |x, y| {
+            if x < 3 || y < 3 || x + 3 >= frame.input.width || y + 3 >= frame.input.height {
+                return intensity(0.0);
+            }
+            let before = detection::texture_amplitude(x, y, |u, v| luma(frame.input_at(u, v)));
+            let after = detection::texture_amplitude(x, y, |u, v| luma(frame.output_at(u, v)));
+            intensity((before - after) * 24.0)
+        })
+    };
+    match item.issue {
+        TextureLoss => vec![panel("texture loss (24x)", texture())],
+        SkinToneDiscontinuity | ExternalPatchMismatch | ExternalPatchSeam => {
+            let luminance = panel_raster(area, |x, y| {
+                let delta = 6.0 * (luma(frame.output_at(x, y)) - luma(frame.input_at(x, y)));
+                [delta.clamp(0.0, 1.0), 0.0, (-delta).clamp(0.0, 1.0), 1.0]
+            });
+            let chroma = panel_raster(area, |x, y| {
+                let [_, a, b] = crate::adjustment::oklab(rgb(frame.input_at(x, y)));
+                let [_, c, d] = crate::adjustment::oklab(rgb(frame.output_at(x, y)));
+                intensity((a - c).hypot(b - d) * 8.0)
+            });
+            let mut panels = vec![
+                panel("luminance: red + / blue - (6x)", luminance),
+                panel("OKLab ab difference (8x)", chroma),
+            ];
+            if item.issue != SkinToneDiscontinuity {
+                panels.push(panel("texture loss (24x)", texture()));
+            }
+            panels
+        }
+        GeometricDeformation => vec![panel(
+            "displacement (white = 8 px)",
+            panel_raster(area, |x, y| {
+                let value = frame
+                    .patch_at(x, y)
+                    .and_then(|(patch, index)| {
+                        patch.displacement.as_ref().map(|field| {
+                            let [dx, dy] = field[index];
+                            (dx.hypot(dy) / 8.0).min(1.0)
+                        })
+                    })
+                    .unwrap_or_default();
+                [value, value, value, 1.0]
+            }),
+        )],
+        ExternalPatchMisalignment => vec![panel(
+            "registration residual",
+            panel_raster(area, |x, y| {
+                intensity(detection::alignment_evidence(frame, item, x, y))
+            }),
+        )],
+        Clipping => vec![panel(
+            "new clipping: red high / blue black",
+            panel_raster(area, |x, y| {
+                let (black, high) =
+                    detection::new_clipping(frame.input_at(x, y), frame.output_at(x, y));
+                [f32::from(high), 0.0, f32::from(black), 1.0]
+            }),
+        )],
+        _ => vec![],
+    }
+}
+
+fn repair_mask(
+    review: &OperationReview<'_>,
+    frame: &detection::Frame,
+    area: PixelRegion,
+    directory: &Path,
+    name: &str,
+) -> Result<Option<ReviewRegionMask>> {
+    if frame
+        .patch
+        .as_ref()
+        .and_then(|patch| patch.unresolved_repair.as_ref())
+        .is_none()
+    {
+        return Ok(None);
+    }
+    let mut pixels = Vec::with_capacity((u64::from(area.width) * u64::from(area.height)) as usize);
+    for y in area.y..area.y + area.height {
+        for x in area.x..area.x + area.width {
+            let failed = frame.patch_at(x, y).is_some_and(|(patch, i)| {
+                patch
+                    .unresolved_repair
+                    .as_ref()
+                    .is_some_and(|support| support[i])
+            });
+            pixels.push(if failed { u16::MAX } else { 0 });
+        }
+    }
+    let mut staged = tempfile::NamedTempFile::new_in(directory)?;
+    PngEncoder::new(staged.as_file_mut()).write_image(
+        bytemuck::cast_slice(&pixels),
+        area.width,
+        area.height,
+        image::ExtendedColorType::L16,
+    )?;
+    let (path, blake3) = persist_png(directory, &format!("{name}-unresolved"), staged)?;
+    let mapping = stage_mapping(review, area)?;
+    Ok(Some(ReviewRegionMask {
+        path, blake3, mapping, operation_region: area,
+        description: "Native 16-bit linear mask of pixels skipped by any repair stroke in this operation, clipped to the finding region.".into(),
+    }))
 }
 
 pub(super) fn contact_sheet(
@@ -605,8 +775,123 @@ pub(super) fn contact_sheet(
         native: false,
         panels: vec![],
         limitations: vec![],
+        region_mask: None,
         reused: false,
     };
     let _ = write_cache(&record, &artifact);
     Ok(Some(artifact))
+}
+
+pub(super) fn trial_comparison(
+    project: &Project,
+    photo: &Photo,
+    accepted: &Revision,
+    proposed: &Revision,
+    directory: &Path,
+    roi: Option<PixelRegion>,
+) -> Result<(ReviewArtifact, Option<ReviewArtifact>)> {
+    let before = project.checked_stages(photo, accepted)?;
+    let after = project.checked_stages(photo, proposed)?;
+    let before_final = before.last().expect("source stage");
+    let after_final = after.last().expect("source stage");
+    if roi.is_some() && before_final.geometry != after_final.geometry {
+        return Err(invalid(
+            "native trial ROI requires matching final canvas geometry; compare full previews instead",
+        ));
+    }
+    project.open_verified_source(photo)?;
+    if let Some(raw) = photo.development(accepted.graph.raw_develop.as_ref()) {
+        project.open_development(photo, raw)?;
+    }
+    let scope = ReviewScope::default();
+    let mut verified = HashSet::new();
+    for (revision, stages) in [(accepted, &before), (proposed, &after)] {
+        let count = revision.graph.operations.len();
+        if count > 0 {
+            OperationReview::new(project, photo, revision, stages, count - 1, &scope)
+                .verify_dependencies(0..count, &[], &mut verified)?;
+        }
+    }
+    fs::create_dir_all(directory)?;
+    let directory = directory.canonicalize()?;
+    let render = |roi: Option<PixelRegion>| -> Result<ReviewArtifact> {
+        let key = serde_json::to_vec(&(VERSION, accepted.id, proposed.id, roi))?;
+        let key = blake3::hash(&key).to_hex();
+        let name = format!("correction-{}", &key[..24]);
+        let record = cache_record(project, &directory, &name)?;
+        if let Some(artifact) = cached_artifact(&record, None) {
+            return Ok(artifact);
+        }
+        let edge = roi.is_none().then_some(960);
+        if let Some(roi) = roi {
+            let width = roi.width.max(160).saturating_mul(2).saturating_add(4);
+            pipeline::check_size(width, roi.height.saturating_add(LABEL))?;
+            crate::resource::check_pixels(width, roi.height.saturating_add(LABEL), 40)?;
+        }
+        let (left, mut left_map) = project.render_revision(photo, accepted, None, roi, edge)?;
+        let (right, mut right_map) = project.render_revision(photo, proposed, None, roi, edge)?;
+        let left_cell = left.width.max(160);
+        let right_cell = right.width.max(160);
+        let right_x = left_cell + 4 + (right_cell - right.width) / 2;
+        let left_x = (left_cell - left.width) / 2;
+        let mut sheet = pipeline::canvas(
+            left_cell + 4 + right_cell,
+            LABEL + left.height.max(right.height),
+        )?;
+        pipeline::blit(&mut sheet, &left, left_x, LABEL);
+        pipeline::blit(&mut sheet, &right, right_x, LABEL);
+        pipeline::label(&mut sheet, "Accepted", 6, 4);
+        pipeline::label(&mut sheet, "Proposed correction", left_cell + 10, 4);
+        let panel = |name: &str, raster: &Raster, x, mut mapping: Mapping, warped| {
+            let artifact_region = PixelRegion {
+                x,
+                y: LABEL,
+                width: raster.width,
+                height: raster.height,
+            };
+            mapping.artifact = Rect::from(artifact_region);
+            mapping.set_artifact_transform_id();
+            ReviewPanel {
+                name: name.into(),
+                artifact_region: Some(artifact_region),
+                mapping: if warped { None } else { Some(mapping) },
+            }
+        };
+        // Full previews and native crops use the same source-oriented mapping metadata.
+        left_map.revision_id = accepted.id;
+        right_map.revision_id = proposed.id;
+        let left_warped = before_final.deformation_key.is_some();
+        let right_warped = after_final.deformation_key.is_some();
+        let panels = vec![
+            panel("accepted", &left, left_x, left_map, left_warped),
+            panel(
+                "proposed correction",
+                &right,
+                right_x,
+                right_map,
+                right_warped,
+            ),
+        ];
+        let mut limitations = vec![];
+        if left_warped || right_warped {
+            limitations.push("Nonlinear retouch panels show pixel positions with no verified inverse source mapping.".into());
+        }
+        let (path, blake3) = publish(&directory, &name, &sheet)?;
+        let artifact = ReviewArtifact {
+            path,
+            blake3,
+            width: sheet.width,
+            height: sheet.height,
+            native: roi.is_some(),
+            panels,
+            limitations,
+            region_mask: None,
+            reused: false,
+        };
+        let _ = write_cache(&record, &artifact);
+        Ok(artifact)
+    };
+    let comparison = render(roi)?;
+    let context = roi.map(|_| render(None)).transpose()?;
+    Ok((comparison, context))
 }

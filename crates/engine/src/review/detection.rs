@@ -4,7 +4,6 @@ use crate::{
     adjustment,
     color::{Pixel, Raster},
     model::Geometry,
-    retouch::DonorCandidate,
 };
 
 use super::{
@@ -41,6 +40,8 @@ fn issues(op: &Operation) -> &'static [ReviewIssue] {
         OutsideMaskChange,
         MaskBoundaryLeakage,
         IncompleteCoverage,
+        ProtectionConflict,
+        Clipping,
     ];
     match &op.adjustment {
         Adjustment::Localized { parameters, .. }
@@ -54,27 +55,34 @@ fn issues(op: &Operation) -> &'static [ReviewIssue] {
                 OutsideMaskChange,
                 MaskBoundaryLeakage,
                 IncompleteCoverage,
+                ProtectionConflict,
                 SharpeningHalo,
+                Clipping,
             ],
             Some(TextureLoss) => &[
                 ProtectionViolation,
                 OutsideMaskChange,
                 MaskBoundaryLeakage,
                 IncompleteCoverage,
+                ProtectionConflict,
                 TextureLoss,
+                Clipping,
             ],
             _ => LOCAL,
         },
         Adjustment::Photographic { parameters, .. } => match detail_issue(parameters) {
-            Some(SharpeningHalo) => &[SharpeningHalo],
-            Some(TextureLoss) => &[TextureLoss],
-            _ => &[],
+            Some(SharpeningHalo) => &[SharpeningHalo, Clipping],
+            Some(TextureLoss) => &[TextureLoss, Clipping],
+            _ => &[Clipping],
         },
+        Adjustment::Exposure { .. } => &[Clipping],
         Adjustment::ExternalPatch { .. } => &[
             ProtectionViolation,
             OutsideMaskChange,
             ExternalPatchSeam,
             ExternalPatchMisalignment,
+            ExternalPatchMismatch,
+            Clipping,
         ],
         Adjustment::Retouch { parameters, .. } if parameters.is_strand_repair() => &[
             ProtectionViolation,
@@ -85,15 +93,26 @@ fn issues(op: &Operation) -> &'static [ReviewIssue] {
         ],
         Adjustment::Retouch { parameters, .. } => match parameters {
             Retouch::Liquify { .. } => &[ProtectionViolation, GeometricDeformation],
-            Retouch::Skin { .. } | Retouch::FixedFrequency { .. } | Retouch::Frequency { .. } => &[
+            Retouch::Skin { .. } => &[
                 ProtectionViolation,
                 OutsideMaskChange,
                 MaskBoundaryLeakage,
                 IncompleteCoverage,
+                ProtectionConflict,
+                SkinToneDiscontinuity,
+                LimitedCorrection,
+                Clipping,
+            ],
+            Retouch::FixedFrequency { .. } | Retouch::Frequency { .. } => &[
+                ProtectionViolation,
+                OutsideMaskChange,
+                MaskBoundaryLeakage,
+                IncompleteCoverage,
+                ProtectionConflict,
                 TextureLoss,
             ],
             Retouch::Clone { .. } | Retouch::Heal { .. } | Retouch::Inpaint { .. } => {
-                &[ProtectionViolation, HealingArtifact]
+                &[ProtectionViolation, OutsideMaskChange, HealingArtifact]
             }
             _ => &[ProtectionViolation],
         },
@@ -155,6 +174,11 @@ pub(super) fn unsupported_checks() -> Vec<ReviewCheck> {
         HairResidual,
         HairDirectionDiscontinuity,
         GeometricDeformation,
+        SkinToneDiscontinuity,
+        Clipping,
+        ExternalPatchMismatch,
+        ProtectionConflict,
+        LimitedCorrection,
     ]
     .into_iter()
     .map(|issue| ReviewCheck {
@@ -176,6 +200,11 @@ pub(super) fn evidence_floor(issue: ReviewIssue) -> f64 {
         GeometricDeformation => 0.5,
         HairResidual => 0.025,
         HairDirectionDiscontinuity => 0.075,
+        SkinToneDiscontinuity => 0.025,
+        Clipping => 1.0,
+        ExternalPatchMismatch => 0.028,
+        ProtectionConflict => 0.4,
+        LimitedCorrection => 1.0,
     }
 }
 
@@ -293,7 +322,6 @@ pub(super) struct Frame {
     pub input: Raster,
     pub patch: Option<ReviewPatch>,
     pub protections: Protections,
-    donors: Vec<DonorCandidate>,
     warp: Option<WarpDiagnostics>,
 }
 
@@ -312,7 +340,7 @@ impl Frame {
             .map_or(0.0, |(patch, i)| patch.weights[i])
     }
 
-    fn patch_at(&self, x: u32, y: u32) -> Option<(&ReviewPatch, usize)> {
+    pub(super) fn patch_at(&self, x: u32, y: u32) -> Option<(&ReviewPatch, usize)> {
         let patch = self.patch.as_ref()?;
         let area = patch.area;
         if x < area.x || y < area.y || x >= area.x + area.width || y >= area.y + area.height {
@@ -338,38 +366,27 @@ pub(super) fn frame(
         review.index,
         None,
     )?;
-    let mut donors = vec![];
     let mut warp = None;
-    let strength = review.revision.graph.operation_strength(review.op) as f32;
+    let strength = review.revision.graph.operation_strength(review.op);
     let patch = match &review.op.adjustment {
-        Adjustment::Localized { masks, parameters } => {
+        Adjustment::Localized { masks, .. } => {
             let weights = selection::sample_local(review.project, &input, stage.geometry, masks)?;
-            Some(adjusted_frame(
-                &input, review.op, parameters, strength, weights,
-            )?)
+            Some(adjusted_frame(&input, review.op, strength, weights)?)
         }
         Adjustment::Photographic {
-            parameters,
-            mask: Some(mask),
+            mask: Some(mask), ..
         } => {
             let weights = crate::pipeline::photographic_mask_weights(mask, &input, stage.geometry)?;
-            Some(adjusted_frame(
-                &input, review.op, parameters, strength, weights,
-            )?)
+            Some(adjusted_frame(&input, review.op, strength, weights)?)
         }
-        Adjustment::Photographic {
-            parameters,
-            mask: None,
-        } => {
+        Adjustment::Exposure { .. } | Adjustment::Photographic { mask: None, .. } => {
             crate::resource::check_pixels(
                 input.width,
                 input.height,
                 frame_bytes_per_pixel(review.op),
             )?;
             let weights = vec![1.0; input.pixels.len()];
-            Some(adjusted_frame(
-                &input, review.op, parameters, strength, weights,
-            )?)
+            Some(adjusted_frame(&input, review.op, strength, weights)?)
         }
         Adjustment::ExternalPatch { parameters, .. } => Some(crate::external::patch::review_patch(
             review.project,
@@ -379,14 +396,13 @@ pub(super) fn frame(
             parameters,
         )?),
         Adjustment::Retouch { .. } => {
-            let (patch, measured_donors, measured_warp) = crate::retouch::review_patch(
+            let (patch, measured_warp) = crate::retouch::review_patch(
                 review.project,
                 review.photo,
                 &input,
                 review.op,
-                f64::from(strength),
+                strength,
             )?;
-            donors = measured_donors;
             warp = measured_warp;
             patch
         }
@@ -417,7 +433,6 @@ pub(super) fn frame(
         input,
         patch,
         protections,
-        donors,
         warp,
     })
 }
@@ -439,8 +454,7 @@ pub(super) fn frame_bytes_per_pixel(op: &Operation) -> u64 {
 fn adjusted_frame(
     input: &Raster,
     op: &Operation,
-    settings: &Photographic,
-    strength: f32,
+    strength: f64,
     mut weights: Vec<f32>,
 ) -> Result<ReviewPatch> {
     crate::resource::check_pixels(input.width, input.height, frame_bytes_per_pixel(op))?;
@@ -449,14 +463,25 @@ fn adjusted_frame(
         width: input.width,
         height: input.height,
     };
-    adjustment::apply(&mut output, settings, strength, Some(&weights));
-    weights.iter_mut().for_each(|weight| *weight *= strength);
+    match &op.adjustment {
+        Adjustment::Exposure { ev } => adjustment::apply_exposure(&mut output, *ev, strength, None),
+        Adjustment::Photographic { parameters, .. } | Adjustment::Localized { parameters, .. } => {
+            adjustment::apply(&mut output, parameters, strength as f32, Some(&weights));
+        }
+        _ => unreachable!("reviewed photographic operation"),
+    }
+    weights
+        .iter_mut()
+        .for_each(|weight| *weight *= strength as f32);
     Ok(ReviewPatch {
         area: bounds(input),
         output,
         weights,
         repair_issues: vec![],
         alignment: vec![],
+        limited_regions: vec![],
+        unresolved_repair: None,
+        displacement: None,
     })
 }
 
@@ -564,6 +589,7 @@ impl Cell {
             issue,
             assessment,
             region: self.region?,
+            repair_issue: None,
             measurement: ReviewMeasurement {
                 samples: self.samples,
                 sample_stride: stride,
@@ -634,6 +660,7 @@ impl Observations {
                 }
             }
             let minimum = match (issue, assessment) {
+                (Clipping, _) => 8,
                 (_, Confirmed) => 1,
                 (IncompleteCoverage, _) => 12,
                 (TextureLoss, _) => 16,
@@ -645,6 +672,11 @@ impl Observations {
                     IncompleteCoverage => "coverage_weight_gap",
                     TextureLoss => "relative_high_frequency_energy_loss",
                     SharpeningHalo => "linear_rec2020_luminance_overshoot_increase",
+                    Clipping => "new_clipping_sample",
+                    ProtectionConflict => "expected_coverage_at_blocked_sample",
+                    SkinToneDiscontinuity | ExternalPatchMismatch => {
+                        "oklab_boundary_or_laplacian_delta"
+                    }
                     HairResidual => "oklab_lightness_ridge_contrast",
                     HairDirectionDiscontinuity => "oklab_directional_gradient_delta",
                     _ => "linear_rec2020_channel_delta",
@@ -667,6 +699,16 @@ pub(super) fn scan(review: &OperationReview<'_>, intent: Option<IntentMasks<'_>>
     let intent = intent.map(|masks| load_intent(review, masks)).transpose()?;
     for &issue in issues(review.op) {
         let (status, detail) = match issue {
+            ProtectionConflict
+                if intent
+                    .as_ref()
+                    .is_none_or(|i| !i.explicit || i.expected.is_none()) =>
+            {
+                (
+                    Unevaluated,
+                    Some("A protection conflict requires independently declared treatment intent."),
+                )
+            }
             IncompleteCoverage if intent.as_ref().is_none_or(|i| i.expected.is_none()) => (
                 Unevaluated,
                 Some("Coverage requires a usable expected mask or a resolved semantic parent."),
@@ -700,6 +742,20 @@ pub(super) fn scan(review: &OperationReview<'_>, intent: Option<IntentMasks<'_>>
         result.check(issue, status, detail);
     }
     let Some(patch) = &frame.patch else {
+        let effect = ReviewSampledEffect {
+            sample_stride: 1,
+            changed_samples: 0,
+            unchanged_weighted_samples: 0,
+        };
+        result.sampled_effect = Some(effect);
+        if let Some(check) = result
+            .checks
+            .iter_mut()
+            .find(|c| c.issue == IncompleteCoverage)
+        {
+            check.status = Unevaluated;
+            check.detail = Some("The operation produced no supported region.".into());
+        }
         return Ok(result);
     };
     let expected_bounds = intent
@@ -721,6 +777,11 @@ pub(super) fn scan(review: &OperationReview<'_>, intent: Option<IntentMasks<'_>>
         tile,
     };
     let mut covered = 0_u64;
+    let mut effect = ReviewSampledEffect {
+        sample_stride: stride,
+        changed_samples: 0,
+        unchanged_weighted_samples: 0,
+    };
     let geom = review.stage().geometry;
     let transform = geom.pixels_to_source()?;
     let checks = issues(review.op);
@@ -728,11 +789,13 @@ pub(super) fn scan(review: &OperationReview<'_>, intent: Option<IntentMasks<'_>>
     let check_texture = checks.contains(&TextureLoss);
     let check_halo = checks.contains(&SharpeningHalo);
     let check_hair = checks.contains(&HairResidual);
+    let check_clipping = checks.contains(&Clipping);
+    let check_skin = checks.contains(&SkinToneDiscontinuity);
     let boundary_issue = checks
         .iter()
         .copied()
         .find(|issue| matches!(issue, ExternalPatchSeam | HealingArtifact));
-    let strength = review.revision.graph.operation_strength(review.op) as f32;
+    let strength = diagnosis::effect(review).effective_strength as f32;
     let broad_boundary = match &review.op.adjustment {
         Adjustment::ExternalPatch { parameters, .. } if parameters.blend.feather_pixels >= 12.0 => {
             Some(
@@ -755,13 +818,24 @@ pub(super) fn scan(review: &OperationReview<'_>, intent: Option<IntentMasks<'_>>
             let after = frame.output_at(x, y);
             let change = magnitude(before, after);
             let weight = frame.weight_at(x, y);
-            let source = map_point(geom, transform, point(x, y)).ok();
+            let source = (check_locality || review.masks.is_some() || intent.is_some())
+                .then(|| map_point(geom, transform, point(x, y)).ok())
+                .flatten();
             if before != after {
+                effect.changed_samples += 1;
+                if check_clipping {
+                    clipping_check(&mut samples, (x, y), before, after);
+                }
                 if source.is_some_and(|p| frame.protections.hard(p)) {
                     samples.record(ProtectionViolation, Confirmed, x, y, change, &[]);
                 } else if check_locality && weight <= 0.0 {
                     samples.record(OutsideMaskChange, Confirmed, x, y, change, &[]);
                 }
+            } else if weight > MASK_EPSILON {
+                effect.unchanged_weighted_samples += 1;
+            }
+            if check_skin && weight > MASK_EPSILON {
+                skin_boundary(&mut samples, &frame, x, y, strength);
             }
             if let Some(intent) = &intent {
                 covered += u64::from(local_checks(
@@ -820,6 +894,7 @@ pub(super) fn scan(review: &OperationReview<'_>, intent: Option<IntentMasks<'_>>
         }
     }
 
+    result.sampled_effect = Some(effect);
     result.candidates = samples.regions();
     if covered < 10 {
         result.candidates.retain(|f| f.issue != IncompleteCoverage);
@@ -857,6 +932,7 @@ pub(super) fn scan(review: &OperationReview<'_>, intent: Option<IntentMasks<'_>>
         let [x, y] = tile.median_offset_pixels.unwrap_or_default();
         let r = tile.median_residual_pixels.unwrap_or_default();
         result.candidates.push(Candidate {
+            repair_issue: None,
             issue: ExternalPatchMisalignment,
             assessment: Suspected,
             region: PixelRegion {
@@ -892,39 +968,23 @@ pub(super) fn scan(review: &OperationReview<'_>, intent: Option<IntentMasks<'_>>
         );
     }
 
-    let donors = frame
-        .donors
-        .iter()
-        .filter(|d| d.score.is_finite() && d.selected != Some(false))
-        .collect::<Vec<_>>();
-    for repair in result
-        .candidates
-        .iter_mut()
-        .filter(|f| f.issue == HealingArtifact)
-    {
-        if let Some(donor) = donors.iter().min_by(|a, b| a.score.total_cmp(&b.score)) {
-            repair
-                .measurement
-                .details
-                .insert("best_automatic_donor_score".into(), f64::from(donor.score));
-        }
+    for &region in &patch.limited_regions {
+        result.candidates.push(Candidate {
+            issue: LimitedCorrection,
+            assessment: Confirmed,
+            region,
+            repair_issue: None,
+            measurement: event_measurement("renderer_unresolved_region", 1),
+        });
     }
-    if let Some(patch) = &frame.patch {
-        for issue in &patch.repair_issues {
-            result.candidates.push(Candidate {
-                issue: HealingArtifact,
-                assessment: Uncertain,
-                region: issue.bounds,
-                measurement: ReviewMeasurement {
-                    samples: issue.skipped_pixels as u64,
-                    sample_stride: 1,
-                    mean_magnitude: 1.0,
-                    peak_magnitude: 1.0,
-                    magnitude_unit: UNRESOLVED_REPAIR.into(),
-                    details: BTreeMap::new(),
-                },
-            });
-        }
+    for issue in &patch.repair_issues {
+        result.candidates.push(Candidate {
+            issue: HealingArtifact,
+            assessment: Confirmed,
+            region: issue.bounds,
+            repair_issue: Some(issue.clone()),
+            measurement: event_measurement(UNRESOLVED_REPAIR, issue.skipped_pixels as u64),
+        });
     }
     if let Some(warp) = frame.warp {
         if let Some(refinement) = &warp.refinement {
@@ -965,6 +1025,7 @@ pub(super) fn scan(review: &OperationReview<'_>, intent: Option<IntentMasks<'_>>
                         .max(refinement.maximum_principal_stretch - 1.0),
                 );
                 result.candidates.push(Candidate {
+                    repair_issue: None,
                     issue: GeometricDeformation,
                     assessment: Uncertain,
                     region: refinement
@@ -1034,6 +1095,7 @@ pub(super) fn scan(review: &OperationReview<'_>, intent: Option<IntentMasks<'_>>
         let severity = compression.max(expansion);
         if warp.displaced_pixels > 0 && (warp.min_jacobian < 0.45 || warp.max_jacobian > 1.65) {
             result.candidates.push(Candidate {
+                repair_issue: None,
                 issue: GeometricDeformation,
                 assessment: Uncertain,
                 region: area,
@@ -1131,6 +1193,21 @@ fn local_checks(
             }
         }
     }
+    if protected
+        && !forbidden
+        && weight < 0.18
+        && reference.is_some_and(|v| v >= 0.80)
+        && intent.explicit
+    {
+        observations.record(
+            ProtectionConflict,
+            Confirmed,
+            x,
+            y,
+            reference.unwrap_or_default(),
+            &[("mean_relative_effective_weight", f64::from(weight))],
+        );
+    }
     if !protected && !forbidden && reference.is_some_and(|v| v >= 0.80) {
         if weight < 0.18 && change < COLOR_DELTA / 2.0 {
             observations.record(
@@ -1175,6 +1252,7 @@ fn boundary_checks(
     let mut input_edge = 0.0_f32;
     let mut measured_span = 0;
     let mut luma_jump = 0.0;
+    let mut matched_edge = None;
     let mut edge = false;
     let native_span = stride.max(3) as i32;
     for span in std::iter::once(native_span)
@@ -1205,6 +1283,7 @@ fn boundary_checks(
                 strongest = jump;
                 input_edge = magnitude(base, original);
                 measured_span = span;
+                matched_edge = Some((u, v));
                 let luma = |p| adjustment::luminance(rgb(p));
                 luma_jump = ((luma(outcome) - luma(edited)) - (luma(original) - luma(base))).abs();
             }
@@ -1225,7 +1304,155 @@ fn boundary_checks(
             ],
         );
     }
+    if issue == ExternalPatchSeam && edge {
+        let (chroma, lightness) =
+            matched_edge.map_or((0.0, 0.0), |other| lab_boundary(frame, (x, y), other));
+        let texture = patch_texture_mismatch(frame, x, y);
+        if chroma >= 0.028 || lightness >= 0.065 || texture >= 0.010 {
+            observations.record(
+                ExternalPatchMismatch,
+                Suspected,
+                x,
+                y,
+                chroma.max(lightness).max(texture),
+                &[
+                    ("oklab_chroma_step_delta", f64::from(chroma)),
+                    ("oklab_lightness_step_delta", f64::from(lightness)),
+                    ("absolute_texture_amplitude_change", f64::from(texture)),
+                ],
+            );
+        }
+    }
     edge
+}
+
+fn patch_texture_mismatch(frame: &Frame, x: u32, y: u32) -> f32 {
+    if x < 3 || y < 3 || x + 3 >= frame.input.width || y + 3 >= frame.input.height {
+        return 0.0;
+    }
+    let luma = |p| adjustment::luminance(rgb(p));
+    let before = texture_amplitude(x, y, |u, v| luma(frame.input_at(u, v)));
+    let after = texture_amplitude(x, y, |u, v| luma(frame.output_at(u, v)));
+    let difference = (before - after).abs();
+    if difference >= 0.55 * before.max(after) {
+        difference
+    } else {
+        0.0
+    }
+}
+
+pub(super) fn new_clipping(before: Pixel, after: Pixel) -> (bool, bool) {
+    if before[3] < 0.99 || after[3] < 0.99 || before == after {
+        return (false, false);
+    }
+    let clipping = |p: Pixel| crate::sampling::clipping(rgb(p).map(|v| v / p[3]));
+    let (old_black, old_white) = clipping(before);
+    let (new_black, new_white) = clipping(after);
+    (new_black && !old_black, new_white && !old_white)
+}
+
+fn clipping_check(samples: &mut Observations, (x, y): (u32, u32), before: Pixel, after: Pixel) {
+    let (black, white) = new_clipping(before, after);
+    if black || white {
+        samples.record(
+            Clipping,
+            Confirmed,
+            x,
+            y,
+            1.0,
+            &[
+                ("fraction_new_black_clipping", f64::from(black)),
+                ("fraction_new_highlight_clipping", f64::from(white)),
+            ],
+        );
+    }
+}
+
+fn lab_boundary(frame: &Frame, (x, y): (u32, u32), (u, v): (u32, u32)) -> (f32, f32) {
+    let lab = |p| adjustment::oklab(rgb(p));
+    let a = lab(frame.input_at(x, y));
+    let b = lab(frame.input_at(u, v));
+    let c = lab(frame.output_at(x, y));
+    let d = lab(frame.output_at(u, v));
+    let old = (a[1] - b[1]).hypot(a[2] - b[2]);
+    let new = (c[1] - d[1]).hypot(c[2] - d[2]);
+    (new - old, (c[0] - d[0]).abs() - (a[0] - b[0]).abs())
+}
+
+fn skin_boundary(samples: &mut Observations, frame: &Frame, x: u32, y: u32, strength: f32) {
+    let weight = frame.weight_at(x, y);
+    if weight < 0.20 * strength {
+        return;
+    }
+    let native_span = samples.stride.max(3) as i32;
+    let skin = |x, y| {
+        let p = frame.input_at(x, y);
+        let rgb = rgb(p);
+        p[3] >= 0.99
+            && crate::retouch::harmonize::skin_color(rgb, adjustment::luminance(rgb), || {
+                adjustment::oklab(rgb)
+            })
+            .is_some()
+    };
+    let crosses_mask = |u, v| weight - frame.weight_at(u, v) >= 0.18 * strength;
+    let mut checked_center = false;
+    let mut strongest = (0.0_f32, 0.0_f32, 0.0_f32);
+    for (dx, dy) in [
+        (-native_span, 0),
+        (native_span, 0),
+        (0, -native_span),
+        (0, native_span),
+    ] {
+        let (u, v) = (x as i32 + dx, y as i32 + dy);
+        if !(0..frame.input.width as i32).contains(&u)
+            || !(0..frame.input.height as i32).contains(&v)
+        {
+            continue;
+        }
+        let (u, v) = (u as u32, v as u32);
+        if !crosses_mask(u, v) {
+            continue;
+        }
+        if !checked_center {
+            if !skin(x, y) {
+                return;
+            }
+            checked_center = true;
+        }
+        if !skin(u, v) {
+            continue;
+        }
+        let (chroma, lightness) = lab_boundary(frame, (x, y), (u, v));
+        let magnitude = chroma.max(lightness);
+        if (chroma >= 0.025 || lightness >= 0.040) && magnitude > strongest.0 {
+            strongest = (magnitude, chroma, lightness);
+        }
+    }
+    let (magnitude, chroma, lightness) = strongest;
+    if magnitude > 0.0 {
+        samples.record(
+            SkinToneDiscontinuity,
+            Suspected,
+            x,
+            y,
+            magnitude,
+            &[
+                ("oklab_chroma_step_delta", f64::from(chroma)),
+                ("oklab_lightness_step_delta", f64::from(lightness)),
+            ],
+        );
+    }
+}
+
+pub(super) fn event_measurement(unit: &str, samples: u64) -> ReviewMeasurement {
+    ReviewMeasurement {
+        samples,
+        sample_stride: 1,
+        mean_magnitude: 1.0,
+        peak_magnitude: 1.0,
+        magnitude_unit: unit.into(),
+        details: BTreeMap::new(),
+    }
 }
 
 pub(crate) fn texture_amplitude(x: u32, y: u32, get: impl Fn(u32, u32) -> f32) -> f32 {
@@ -1431,6 +1658,7 @@ impl Alignment {
         }
         let diameter = (2 * SHIFT_RADIUS + 1) as usize;
         Some(Candidate {
+            repair_issue: None,
             issue: ExternalPatchMisalignment,
             assessment: Suspected,
             region: self.region?,
@@ -1461,4 +1689,35 @@ impl Alignment {
             },
         })
     }
+}
+
+pub(super) fn alignment_evidence(frame: &Frame, finding: &ReviewFinding, x: u32, y: u32) -> f32 {
+    if finding.evidence.magnitude_unit == "local_correspondence_residual_pixels" {
+        let Some((patch, _)) = frame.patch_at(x, y) else {
+            return 0.0;
+        };
+        let point = PixelRegion {
+            x: x - patch.area.x,
+            y: y - patch.area.y,
+            width: 1,
+            height: 1,
+        };
+        return patch
+            .alignment
+            .iter()
+            .find(|tile| intersects(point, tile.region))
+            .and_then(|tile| tile.median_residual_pixels)
+            .map_or(0.0, |r| (r / 4.0) as f32);
+    }
+    if x == 0
+        || y == 0
+        || x + 1 >= frame.input.width
+        || y + 1 >= frame.input.height
+        || frame.weight_at(x, y) <= MASK_EPSILON
+    {
+        return 0.0;
+    }
+    let a = gradient(frame, x, y, false);
+    let b = gradient(frame, x, y, true);
+    (a[0] - b[0]).hypot(a[1] - b[1]) * 4.0
 }

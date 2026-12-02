@@ -787,7 +787,7 @@ pub struct Diagnostics {
     pub rawtherapee_path: Option<PathBuf>,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Geometry {
     pub(crate) window: Rect,
     pub(crate) width: u32,

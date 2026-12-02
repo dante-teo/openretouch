@@ -1,6 +1,10 @@
 mod detection;
+mod diagnosis;
 pub(crate) use detection::texture_amplitude;
+pub use diagnosis::*;
+mod correction;
 mod evidence;
+pub use correction::*;
 
 use std::{
     collections::{BTreeMap, HashSet},
@@ -22,7 +26,7 @@ use crate::{
     selection, *,
 };
 
-const VERSION: &str = "review-v4";
+const VERSION: &str = "review-v5";
 const CACHE_DIRECTORY: &str = "review-cache-v1";
 const MAX_ARTIFACTS: usize = 24;
 
@@ -43,6 +47,11 @@ pub enum ReviewIssue {
     HairResidual,
     HairDirectionDiscontinuity,
     GeometricDeformation,
+    SkinToneDiscontinuity,
+    Clipping,
+    ExternalPatchMismatch,
+    ProtectionConflict,
+    LimitedCorrection,
 }
 
 impl ReviewIssue {
@@ -78,6 +87,21 @@ impl ReviewIssue {
             Self::HairResidual => "A thin ridge is still visible within the strand repair.",
             Self::HairDirectionDiscontinuity => {
                 "Gradients across the strand repair changed substantially. Inspect nearby natural texture and visible lines."
+            }
+            Self::SkinToneDiscontinuity => {
+                "The skin adjustment increased an OKLab discontinuity across its treatment boundary."
+            }
+            Self::Clipping => {
+                "This operation introduced sampled black or highlight/channel clipping on the linear sRGB display grid."
+            }
+            Self::ExternalPatchMismatch => {
+                "Color or high-frequency detail changes persist across nearby intact patch-boundary samples."
+            }
+            Self::ProtectionConflict => {
+                "Declared treatment overlaps excluded or effectively blocked support."
+            }
+            Self::LimitedCorrection => {
+                "The renderer recorded unresolved or limited treatment in this region."
             }
             Self::GeometricDeformation => {
                 "The retouch warp substantially stretches or compresses the local pixel grid."
@@ -154,6 +178,7 @@ pub struct ReviewOutput {
     pub context: u32,
     pub native: bool,
     pub contact_sheet: bool,
+    pub diagnostics: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -183,9 +208,19 @@ pub struct ReviewFinding {
     pub operation_id: Uuid,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub external_patch: Option<ReviewExternalPatch>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub operation: Option<Operation>,
     pub input_stage: usize,
     pub input_stage_key: String,
+    pub input_transform_id: String,
     pub mask_ids: Vec<Uuid>,
+    pub masks: ReviewMasks,
+    pub attribution: Vec<ReviewAttribution>,
+    pub effect: ReviewEffect,
+    pub repair_issue: Option<RepairIssue>,
+    pub limitations: Vec<String>,
+    pub corrections: Vec<ReviewCorrection>,
+    pub recovery: Option<ReviewRecovery>,
     pub evidence: ReviewMeasurement,
     pub reason: String,
     pub artifact: Option<ReviewArtifact>,
@@ -225,14 +260,27 @@ pub struct ReviewArtifact {
     pub native: bool,
     pub panels: Vec<ReviewPanel>,
     pub limitations: Vec<String>,
+    pub region_mask: Option<ReviewRegionMask>,
     pub reused: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
+pub struct ReviewRegionMask {
+    pub path: PathBuf,
+    pub blake3: String,
+    pub mapping: Option<Mapping>,
+    pub operation_region: PixelRegion,
+    pub description: String,
 }
 
 #[derive(Debug, JsonSchema, Serialize)]
 pub struct ReviewOperation {
     pub operation_id: Uuid,
     pub input_stage: usize,
+    pub input_transform_id: String,
     pub reused: bool,
+    pub effect: ReviewEffect,
+    pub selection_problems: Vec<ReviewSelectionProblem>,
     pub checks: Vec<ReviewCheck>,
     pub error: Option<Error>,
 }
@@ -264,12 +312,14 @@ struct Candidate {
     assessment: ReviewAssessment,
     region: PixelRegion,
     measurement: ReviewMeasurement,
+    repair_issue: Option<RepairIssue>,
 }
 
 #[derive(Debug, Default, Deserialize, Serialize)]
 struct Scan {
     checks: Vec<ReviewCheck>,
     candidates: Vec<Candidate>,
+    sampled_effect: Option<ReviewSampledEffect>,
 }
 
 impl Scan {
@@ -288,6 +338,9 @@ pub(crate) struct ReviewPatch {
     pub weights: Vec<f32>,
     pub repair_issues: Vec<crate::RepairIssue>,
     pub alignment: Vec<crate::AlignmentRegion>,
+    pub limited_regions: Vec<PixelRegion>,
+    pub unresolved_repair: Option<Vec<bool>>,
+    pub displacement: Option<Vec<[f32; 2]>>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -620,6 +673,7 @@ fn finding(
     review: &OperationReview<'_>,
     candidate: Candidate,
     mask_ids: &[Uuid],
+    intent: Option<IntentMasks<'_>>,
 ) -> Result<(ReviewFinding, f64)> {
     let (priority, rank) = priority(&candidate);
     let id_data = serde_json::to_vec(&(
@@ -628,6 +682,8 @@ fn finding(
         review.op.id,
         candidate.issue,
         candidate.region,
+        &candidate.measurement.magnitude_unit,
+        candidate.repair_issue.as_ref().map(|issue| issue.stroke_id),
     ))?;
     let id = blake3::hash(&id_data).to_hex()[..24].to_owned();
     let source_region = evidence::source_region(review.stage(), candidate.region)?;
@@ -638,6 +694,24 @@ fn finding(
     } else {
         candidate.issue.reason()
     };
+    let masks = diagnosis::masks(review, intent);
+    let corrections = diagnosis::corrections(&candidate, review.op, &masks);
+    let attribution = vec![diagnosis::attribution(&candidate, review.op)];
+    let mut effect = diagnosis::effect(review);
+    effect.status = diagnosis::finding_status(&candidate);
+    let mut limitations = Vec::new();
+    if candidate.assessment != ReviewAssessment::Confirmed {
+        limitations.push(
+            "This check measures a local proxy. Inspect the photograph against the requested edit."
+                .into(),
+        );
+    }
+    if candidate.measurement.sample_stride > 1 {
+        limitations.push("Bounds enclose sampled observations on the operation grid.".into());
+    }
+    if source_region.is_none() {
+        limitations.push("Source ROI and export require verified spatial correspondence.".into());
+    }
     let finding = ReviewFinding {
         id,
         photo_id: review.photo.id,
@@ -656,6 +730,7 @@ fn finding(
         }),
         operation_region: candidate.region,
         operation_id: review.op.id,
+        operation: None,
         external_patch: match &review.op.adjustment {
             Adjustment::ExternalPatch { parameters, .. } => Some(ReviewExternalPatch {
                 preparation_id: parameters.preparation,
@@ -665,13 +740,31 @@ fn finding(
         },
         input_stage: review.index,
         input_stage_key: review.stage().key.clone(),
+        input_transform_id: review.stage().transform_id.clone(),
         mask_ids: mask_ids.to_vec(),
+        masks,
+        attribution,
+        effect,
+        repair_issue: candidate.repair_issue,
+        limitations,
+        corrections,
+        recovery: diagnosis::recovery(review, source_region),
         evidence: candidate.measurement,
         reason: reason.into(),
         artifact: None,
         evidence_error: None,
     };
     Ok((finding, rank))
+}
+
+fn rank_findings(findings: &mut [(ReviewFinding, f64)]) {
+    findings.sort_by(|(a, left), (b, right)| {
+        b.priority
+            .cmp(&a.priority)
+            .then(b.assessment.cmp(&a.assessment))
+            .then_with(|| right.total_cmp(left))
+            .then(a.id.cmp(&b.id))
+    });
 }
 
 struct ReviewScan {
@@ -714,12 +807,11 @@ impl Project {
     fn scan_photo(
         &self,
         photo: &Photo,
-        id: Uuid,
+        revision: &Revision,
         scope: &ReviewScope,
         report: &mut ReviewedPhoto,
         found: &mut Vec<(ReviewFinding, f64)>,
     ) -> Result<()> {
-        let revision = visible_revision_in(&self.db, photo.id, id)?;
         let prefix = stages(photo, &revision.graph)?;
         if scope.roi.is_some_and(|roi| {
             !Rect::from(roi).fits(Rect::image(photo.source.width, photo.source.height))
@@ -735,11 +827,14 @@ impl Project {
             if !matches_operation(op, scope) {
                 continue;
             }
-            let review = OperationReview::new(self, photo, &revision, &prefix, index, scope);
+            let review = OperationReview::new(self, photo, revision, &prefix, index, scope);
             let mut item = ReviewOperation {
                 operation_id: op.id,
                 input_stage: index,
+                input_transform_id: review.stage().transform_id.clone(),
                 reused: false,
+                effect: diagnosis::effect(&review),
+                selection_problems: vec![],
                 checks: vec![],
                 error: None,
             };
@@ -749,11 +844,13 @@ impl Project {
                     return Ok(());
                 }
                 if !detection::supported(op) {
+                    item.effect.status = ReviewEffectStatus::Unsupported;
                     item.checks = detection::unsupported_checks();
                     return Ok(());
                 }
                 let intent = review.intent_masks()?;
                 let masks = review.mask_ids(intent);
+                item.selection_problems = diagnosis::selection_problems(&review, &masks)?;
                 let cache = self
                     .root
                     .join(CACHE_DIRECTORY)
@@ -770,9 +867,12 @@ impl Project {
                     let _ = write_cache(&cache, &scan);
                     scan
                 };
+                item.effect.sampled_effect = scan.sampled_effect;
+                item.effect.status =
+                    diagnosis::scan_status(&scan.candidates, item.effect.sampled_effect.as_ref());
                 item.checks = scan.checks;
                 for candidate in scan.candidates {
-                    let entry = finding(&review, candidate, &masks)?;
+                    let entry = finding(&review, candidate, &masks, intent)?;
                     if scope.roi.is_none_or(|roi| {
                         entry
                             .0
@@ -787,6 +887,9 @@ impl Project {
             if let Err(error) = result {
                 item.checks = detection::failed_checks(op);
                 item.error = Some(error);
+            }
+            if !item.selection_problems.is_empty() {
+                item.effect.status = ReviewEffectStatus::UnreliableSelection;
             }
             report.operations.push(item);
         }
@@ -805,18 +908,14 @@ impl Project {
                 operations: vec![],
                 error: None,
             };
-            if let Err(error) = self.scan_photo(&photo, id, scope, &mut report, &mut findings) {
+            if let Err(error) = visible_revision_in(&self.db, photo.id, id).and_then(|revision| {
+                self.scan_photo(&photo, &revision, scope, &mut report, &mut findings)
+            }) {
                 report.error = Some(error);
             }
             photos.push(report);
         }
-        findings.sort_by(|(a, left), (b, right)| {
-            b.priority
-                .cmp(&a.priority)
-                .then(b.assessment.cmp(&a.assessment))
-                .then_with(|| right.total_cmp(left))
-                .then(a.id.cmp(&b.id))
-        });
+        rank_findings(&mut findings);
         Ok(ReviewScan {
             photos,
             ranked: findings,
@@ -881,6 +980,7 @@ impl Project {
         scope: &ReviewScope,
         id: &str,
         output: &ReviewOutput,
+        include_operation: bool,
     ) -> Result<ReviewFinding> {
         validate_output(output)?;
         if scope.targets.len() != 1 {
@@ -900,6 +1000,10 @@ impl Project {
                     format!("finding {id} is absent from the selected revision and review scope"),
                 )
             })?;
+        if include_operation {
+            let revision = visible_revision_in(&self.db, item.photo_id, item.revision_id)?;
+            item.operation = Some(revision.graph.operations[item.input_stage].clone());
+        }
         match evidence::comparison(self, scope, &item, output, &mut None) {
             Ok(artifact) => item.artifact = Some(artifact),
             Err(error) => item.evidence_error = Some(error),

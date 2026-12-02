@@ -173,3 +173,21 @@ python3 spikes/benchmark/validate_photographic.py --r7 path/to/r7/openretouch   
 ```
 
 The default comparison uses the immutable [R7 results](../spikes/benchmark/baseline-v0.3.0.json). Current results preserve the existing bounds and report unavailable inputs as unevaluated. Compare actual pixels and protection counts before interpreting timing from a different host. Native images preserve the source crop grid. Full-image evidence shows the edited region in context. The photographic runner checks exact native agreement with R17's qualified operators and records elapsed time and peak RSS alongside the comparison images. Separate repair, texture, harmonization, liquify, strand and review harnesses exercise their corresponding supported controls in `spikes/benchmark/`.
+
+## Diagnostic review and correction trials
+
+The review scan evaluates each supported operation against its immediate input. It reads the same render dependencies, effective coverage, protection masks and tool-specific measurements as the renderer. The result distinguishes the operation responsible for a measured change from the assessment of its photographic effect. The bounds enclose samples in the operation grid and carry a source mapping where available. Repair rendering records failed stroke support, which review can export as native 16-bit coverage.
+
+A correction trial derives an in-memory graph using the operation update validator. It pins the accepted revision, renders the candidate on the same processing path, and labels the proposed graph with a deterministic artifact identifier. Acceptance validates dependencies and renderability before using the normal guarded revision update and request receipt. The trial itself creates evidence and reusable caches. History and the current revision pointer change only through the mutation.
+
+Review cache keys include the diagnostic version, input and output stage identities, and saved mask digests. A recheck compares stage pairs across revisions and evaluates changed operations, their dependent stages, and operations needed to revisit prior findings. Assets are verified before reuse. A later edit can change the final panel while the immediate stage-pair evidence remains valid. Native comparisons reject differing canvas geometry and omit source mappings for nonlinear retouch panels.
+
+The R18 runner compares the current review with the R9 interface from pinned R17.1. It records known issue labels and source rectangles, correctly edited controls, overlapping finding counts, trial and acceptance results, Linux or macOS process measurements, and full and native evidence. Its supplemental portraits use a separate checksum manifest. The classical recovery test independently processes a pinned crop and verifies that the reintegrated patch changed only the exported unresolved support.
+
+```sh
+python3 spikes/benchmark/validate_correction.py --cli target/release/openretouch \
+  --baseline-cli path/to/r17-1/openretouch --fixtures target/photographic-fixtures \
+  --fetch --output target/r18-qualification
+```
+
+[Diagnostic benchmark runner](../spikes/benchmark/validate_correction.py) · [Supplemental fixture sources and licenses](../spikes/benchmark/r18-fixtures.json)

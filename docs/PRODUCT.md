@@ -58,7 +58,7 @@ Run `openretouch --help`, then `openretouch <command> --help` or `openretouch <c
 | `profile` | Inspect a built-in output profile or custom ICC file |
 | `history list`, `history show`, `history undo`, `history redo` | Read immutable snapshots or move the current revision pointer |
 | `inspect image/roi/compare/operation/quality/clipping/contact` | Review previews, native regions, revision and operation comparisons, clipping and contact sheets |
-| `review batch`, `review inspect` | Rank suspicious local edits and inspect aligned evidence for a pinned finding |
+| `review batch/inspect/trial/accept/discard/verify` | Diagnose edits, compare corrective trials, and recheck a committed revision |
 | `coords map` | Convert a subpixel point using a render job’s saved mapping |
 | `render`, `export` | Render a full editing revision, with optional delivery settings on export |
 | `export-presets validate/import/list/show/save`, `watermarks import` | Manage reusable export settings and SVG watermark assets |
@@ -624,19 +624,21 @@ Crop edges use floating-point source-oriented coordinates after EXIF orientation
 
 ## Review a batch of edited photographs
 
-Use `review batch` to focus inspection on mask spill, missing coverage, patch seams and suspected patch shifts. Run it before deciding which edits need a correction.
+Use `review batch` to focus inspection on mask spill, missing coverage, abrupt skin transitions, detail loss, clipping, repair artifacts, local deformation and patch mismatches.
 
 ```sh
 openretouch --project session.orp review batch --json
 openretouch --project session.orp review batch --photo PHOTO_A,PHOTO_B --limit 20 \
   --artifacts-dir review-evidence --artifact-limit 6 --contact-sheet --json
 openretouch --project session.orp review inspect PHOTO FINDING --revision REV \
-  --operation OP --context 48 --artifacts-dir review-evidence --json
+  --operation OP --context 48 --diagnostics --artifacts-dir review-evidence --json
 ```
 
 Batch defaults to the entire project at each photo's current revision. Use `--photo` to narrow the batch and `--revision original` or `--revision REV` to pin it. Use repeatable `--target PHOTO=REV` for different saved revisions, including two revisions of the same photo. Use `--operation UUID[,UUID]` for specific edits or `--group UUID[,UUID]` for a retouch group or preset. When used together both filters apply. Use `--issue` with the JSON issue names, `--min-priority medium` or `high`, and `--limit` to reduce the returned list. The counts and per-operation check status remain available even when the finding limit is zero.
 
-The result records the photo and exact revision, operation UUID and input stage, relevant mask UUIDs, a stable finding ID, source-oriented bounds, priority and measured evidence. `confirmed` describes an observed correctness violation such as a change under hard protection. `suspected` and `uncertain` ask for visual judgment. Check `photos[].operations[].checks` for `unevaluated` and `unsupported` checks, and check photo, operation and artifact errors. An empty list gives no guarantee about visual quality. The detector samples native pixels with the stated stride and can miss small, subtle or low-texture defects.
+Each finding includes the photo and revision IDs, operation UUID, input and output stage keys, mask roles, source-oriented bounds and measured evidence. Read `attribution[].assessment` alongside the finding assessment. A warp can be the confirmed source of measured displacement while its photographic effect still requires visual review. Mask leakage, patch residuals and texture loss can be evidence of a defect when interpreted against the requested edit. Each correction option names a CLI command and the supported fields to consider.
+
+Use `photos[].operations[].effect` for requested and effective graph strength and sampled changed or unchanged weight-bearing pixels. Per-operation checks, selection problems and errors identify unsupported stages, unavailable evidence and stale, empty or provisional masks. Findings identify affected bounds for protection conflicts, missing coverage and renderer-reported partial or failed reconstruction. Sampling can miss small or low-contrast defects. A quiet report leaves photographic acceptance to the caller.
 
 A masked tone, skin or frequency operation can inherit coverage intent from a ready subject or scene selection through its refinement chain. For a manual shoulder or neck correction, pass `--intent intent.json` with reference mask IDs from the applicable photo and input stage. Choose the intended area and any independent keep-out regions such as a wall or clothing. An explicit `excluded` reference takes precedence where it overlaps `expected`. Leave other deliberate differences outside `expected` or use the operation's exclusions and protections. Coverage without usable intent is reported as unevaluated. Inspect stale or provisional references before reusing them.
 
@@ -652,11 +654,33 @@ A masked tone, skin or frequency operation can inherit coverage intent from a re
 
 Evidence PNGs show the original, operation input, effective weight with hard protection marked in red, immediate operation output, amplified difference and final revision. Each panel covers the same area. Batch evidence fits panels within 360 pixels by default. Use `--native` for batch evidence or `review inspect` for a native crop of one finding. `--context` adds surrounding native pixels. Use the panel mappings to relate an annotated pixel to the orientation-corrected source. A final crop with integer translation preserves exact pixels. Rotated or perspective-corrected views can be resampled onto the operation grid. A nonlinear retouch warp can make original or final correspondence unavailable. A missing dependency in a later edit, such as a patch asset, can make the final panel unavailable while the operation panels are still usable. See the artifact's `limitations` before comparing panels.
 
-Review reads the saved edits and can write disposable measurements and requested PNG evidence. Open an older project with the current `project info` first if its schema requires an upgrade. It leaves revision pointers, job records and catalog acceptance unchanged. Use the same intent file when inspecting a finding from an explicit-intent batch. After an edit, re-run review at the new revision with `--photo PHOTO --operation OP --roi X,Y,W,H` to focus the result on that source region. The ROI returns findings with a verified source region that intersects the crop. Omit it to see findings that lack a reliable source mapping, such as those after Liquify. The detector can recheck a broader operation when dependency changes affect the whole input.
+Use `review inspect --include-operation` to retrieve the saved editable definition alongside the crop. Add `--diagnostics` for applicable clipping, OKLab and luminance changes, texture loss, displacement or registration panels. A skipped repair can also publish `artifact.region_mask`, a 16-bit grayscale PNG at native scale with the matching operation ROI and mapping. The PNG contains the union of reported skipped pixels inside that finding's bounds. Review verifies evidence and mask checksums before reusing the artifacts.
 
-Review checks pinned texture source masks when it first scans the operation and when it reuses measurements. A missing or corrupt mask can appear as `invalid_project` in `photos[].operations[].error.code`. Restore the original mask asset from a verified project backup. To use a replacement in a pinned source, save a new source revision with the replacement and update `recovery_source` to point to that revision and operation. For a mask used directly by the reviewed operation or intent, update that operation or intent. A prior finding can still be inspected from the saved revision that produced it. Use the existing mask, operation and external patch commands to make corrections.
+### Evaluate and verify a correction
 
-`schema review-intent`, `schema review-report` and `schema review-finding` describe the JSON. The [benchmark guide](ARCHITECTURE.md#r7-photographic-quality-benchmark) describes the controlled validation cases.
+1. Save a `correction-trial-request` with the photo, accepted revision and stable operation ID. Set `adjustment` to a complete replacement from `schema adjustment`, `strength` to the absolute operation strength, or `enabled` to the desired state. The existing adjustment schema carries revised masks, paths, donors, warp constraints and external patch blend or alignment fields.
+2. Run `review trial trial.json`. Pass the earlier `--intent FILE`, `--operation OP` and optionally a prior `--finding ID`. Add `--compare-roi X,Y,W,H` on the **final revision grid** for a native comparison alongside the full-photo preview. With no ROI, the comparison is the full preview. Both panels identify the revision and the source mapping where available. The proposed revision ID labels trial evidence and has no saved history entry. A changed dependency that needs re-anchoring can prevent the trial from rendering.
+3. Review the comparison and verification. Run `review accept trial.json --request-id ID` to commit the evaluated definition through the same guarded operation update used by `op update`. Acceptance checks that the proposed graph can render before committing. A stale accepted revision fails with `revision_conflict`. Run `review discard trial.json` to abandon the proposal. The definition and generated evidence are ordinary files and can be retained. The accepted revision and redo history stay in place until an explicit mutation.
+4. Run `review verify PHOTO --before OLD_REV --finding ID --operation OP --intent FILE` on the committed result. It rechecks changed stage pairs and their dependents, returns current findings, and relates earlier findings to the new evidence. Omit `--operation` and `--finding` to check prior findings across the photo. `still_present` and `reduced` describe overlapping evidence. `no_longer_detected` reflects the detector threshold. `superseded` identifies an absent or inactive operation. `not_reliably_evaluable` identifies an unavailable check, dependency or spatial correspondence. Unchanged measurements can be reused and new problems can appear in affected operations.
+
+```json
+{
+  "photo": "PHOTO",
+  "expected_revision": "REVISION_UUID",
+  "operation": "OPERATION_UUID",
+  "strength": 0.5
+}
+```
+
+### Recover an unresolved region
+
+Use `artifact.region_mask` or the finding's source bounds and mask IDs to constrain the remaining work. If you remove or disable a failed stroke, retain the successful strokes in the same operation. For an aligned native final grid, `recovery.prepare` is a definition for `external prepare`, with the finding region, contextual padding and applicable saved masks. Refresh its revision if an intervening edit was approved. Use `masks export MASK --roi X,Y,W,H` when you need individual source masks. A repair mask can be imported with a `patch` mask definition, matching the saved source rectangle and `channel:"gray"`.
+
+Process the pinned pixels independently, then use `external import`, `external compare`, `external align` as needed, and `external apply` with the narrow target mask and the accepted revision guard. If the current final grid has a nonlinear warp, use the operation-grid evidence and an explicitly pinned, aligned input stage when preparing the patch. Recheck the accepted result with `review verify` and inspect the composite at native scale.
+
+Review reads saved edits and can write disposable measurements and requested evidence. Use the same intent when revisiting a finding. Batch `--roi` filters by source-region intersection and can omit findings that have no verified source mapping. Warm review still checks source and mask integrity. Restore missing assets from a verified backup, or explicitly prepare new dependencies and update the operation.
+
+Use `schema review-intent`, `schema review-report`, `schema review-finding`, `schema correction-trial-request`, `schema correction-trial`, and `schema review-verification` for the JSON contracts. [Photographic benchmark](ARCHITECTURE.md#r7-photographic-quality-benchmark)
 
 ## Agent protocol
 

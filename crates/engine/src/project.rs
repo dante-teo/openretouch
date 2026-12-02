@@ -215,6 +215,32 @@ pub(crate) fn commit_revision(db: &Connection, mut revision: Revision) -> Result
     Ok(revision)
 }
 
+pub(crate) fn prepare_edit(
+    db: &Connection,
+    photo: &Photo,
+    revision: &mut Revision,
+    edit: Edit,
+) -> Result<()> {
+    let edited = match &edit {
+        Edit::Move { id, .. } | Edit::Update { id, .. } => Some(*id),
+        _ => None,
+    };
+    let inserted_patch = match &edit {
+        Edit::Add {
+            adjustment: Adjustment::ExternalPatch { .. },
+            index,
+            ..
+        } => Some(index.unwrap_or(revision.graph.operations.len())),
+        _ => None,
+    };
+    revision.graph.edit(photo, revision.id, edit)?;
+    crate::selection::validate_local_refs(db, photo, revision)?;
+    if let Some(id) = edited.or_else(|| inserted_patch.map(|i| revision.graph.operations[i].id)) {
+        crate::external::patch::validate_placement(db, photo, revision, id)?;
+    }
+    Ok(())
+}
+
 fn connect(path: &Path, create: bool) -> Result<Connection> {
     let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE;
     if create {
@@ -1134,33 +1160,11 @@ impl Project {
         key: &str,
     ) -> Result<Revision> {
         edit.validate_numbers()?;
-        let edited_id = match &edit {
-            Edit::Move { id, .. } | Edit::Update { id, .. } => Some(*id),
-            _ => None,
-        };
-        let added_patch = matches!(
-            &edit,
-            Edit::Add {
-                adjustment: Adjustment::ExternalPatch { .. },
-                ..
-            }
-        );
         self.mutation(request, key, |tx| {
             let photo = photo_in(tx, id)?;
             check_expected(&photo, expected)?;
             let mut revision = revision_in(tx, photo.id, photo.current_revision)?;
-            let previous_count = revision.graph.operations.len();
-            let insertion = match &edit {
-                Edit::Add { index, .. } => index.unwrap_or(previous_count),
-                _ => 0,
-            };
-            revision.graph.edit(&photo, revision.id, edit)?;
-            crate::selection::validate_local_refs(tx, &photo, &revision)?;
-            if let Some(id) =
-                edited_id.or_else(|| added_patch.then(|| revision.graph.operations[insertion].id))
-            {
-                crate::external::patch::validate_placement(tx, &photo, &revision, id)?;
-            }
+            prepare_edit(tx, &photo, &mut revision, edit)?;
             commit_revision(tx, revision)
         })
     }

@@ -3630,6 +3630,24 @@ fn batch_recipe_preserves_a_renderable_revision_when_an_update_would_stale_a_clo
         ok(&project, &["op", "list", photo_b])["graph"]["operations"][0]["adjustment"]["ev"],
         0.5
     );
+    let correction = root.join("correction.json");
+    json_file(
+        &correction,
+        json!({
+            "photo":photo_a,
+            "expected_revision":original["id"],
+            "operation":original["graph"]["operations"][0]["id"],
+            "strength":0.8
+        }),
+    );
+    assert_eq!(
+        invoke(&project, &["review", "accept", as_path(&correction)], 4)["error"]["code"],
+        "stale_retouch",
+    );
+    assert_eq!(
+        ok(&project, &["photos", "show", photo_a])["current_revision"],
+        original["id"]
+    );
     let preserved = root.join("preserved.png");
     let rerendered = ok(&project, &["export", photo_a, "-o", as_path(&preserved)]);
     assert_eq!(
@@ -5337,6 +5355,36 @@ fn review_locates_skipped_patch_repairs() {
         report["repair_issues"][0]["bounds"]
     );
     assert!(as_str(&finding["reason"]).contains("skipped"));
+    assert_eq!(finding["effect"]["status"], "failed_reconstruction");
+    assert_eq!(finding["attribution"][0]["assessment"], "confirmed");
+    assert_eq!(finding["repair_issue"]["stroke_id"], skipped);
+    let inspected = ok(
+        &project,
+        &[
+            "review",
+            "inspect",
+            photo,
+            as_str(&finding["id"]),
+            "--operation",
+            op,
+            "--context",
+            "0",
+            "--include-operation",
+        ],
+    );
+    assert_eq!(inspected["operation"]["id"], op);
+    assert_eq!(
+        inspected["operation"]["adjustment"],
+        edited["graph"]["operations"][0]["adjustment"]
+    );
+    let mask = &inspected["artifact"]["region_mask"];
+    let pixels = image::open(as_str(&mask["path"])).unwrap().into_luma16();
+    assert_eq!(
+        pixels.pixels().filter(|p| p[0] == u16::MAX).count() as u64,
+        finding["repair_issue"]["skipped_pixels"].as_u64().unwrap()
+    );
+    assert!(pixels.pixels().any(|p| p[0] == 0));
+    assert_eq!(mask["mapping"]["revision_id"], edited["id"]);
 }
 
 #[test]
@@ -5946,4 +5994,170 @@ fn external_registration_is_inspectable_and_reopens_without_the_return_file() {
         revised["graph"]["operations"][1]["adjustment"]["parameters"]["blend"]["alignment"],
         *matrix
     );
+}
+
+#[test]
+fn correction_trial_preserves_history_and_rechecks_changed_operations() {
+    use serde_json::json;
+
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path();
+    let project = root.join("correction.orp");
+    let source = root.join("portrait.png");
+    image::RgbImage::from_fn(96, 64, |x, _| {
+        if x < 48 {
+            image::Rgb([150, 90, 70])
+        } else {
+            image::Rgb([233, 232, 230])
+        }
+    })
+    .save(&source)
+    .unwrap();
+    ok(&project, &["project", "create"]);
+    let imported = ok(&project, &["import", as_path(&source)]);
+    let photo = as_str(&imported[0]["short_id"]);
+    let base = ok(&project, &["op", "exposure", photo, "--ev", "-0.05"]);
+    let bad = ok(&project, &["op", "exposure", photo, "--ev", "0.65"]);
+    let accepted_graph = ok(&project, &["op", "exposure", photo, "--ev", "0.32"]);
+    let revision = as_str(&accepted_graph["id"]);
+    let operation = as_str(&bad["graph"]["operations"][1]["id"]);
+    let dependent = &accepted_graph["graph"]["operations"][2]["id"];
+    let report = ok(&project, &["review", "batch", "--issue", "clipping"]);
+    let finding = &report["findings"][0];
+    assert_eq!(finding["assessment"], "confirmed");
+    assert_eq!(finding["attribution"][0]["assessment"], "confirmed");
+    assert_eq!(finding["attribution"][0]["operation_id"], operation);
+    assert_eq!(finding["source_region"]["x"], 48);
+    assert_eq!(finding["effect"]["effective_strength"], 1.0);
+    assert_eq!(finding["recovery"]["prepare"]["revision"]["id"], revision);
+    let id = as_str(&finding["id"]);
+    let definition = root.join("trial.json");
+    let request = json!({
+        "photo":photo, "operation":operation, "expected_revision":revision, "strength":0.1
+    });
+    json_file(&definition, request.clone());
+    let compare = [
+        "review",
+        "trial",
+        as_path(&definition),
+        "--finding",
+        id,
+        "--operation",
+        operation,
+        "--compare-roi",
+        "42,12,40,32",
+    ];
+    let database = project.join("project.sqlite3");
+    let accepted = fs::read(&database).unwrap();
+    let trial = ok(&project, &compare);
+    assert_eq!(trial["accepted_revision_id"], revision);
+    assert_ne!(trial["proposed_revision_id"], revision);
+    assert_eq!(
+        trial["verification"]["verification"][0]["status"],
+        "no_longer_detected"
+    );
+    assert_eq!(trial["comparison"]["native"], true);
+    assert_eq!(trial["context"]["native"], false);
+    for key in ["comparison", "context"] {
+        let artifact = &trial[key];
+        assert!(Path::new(as_str(&artifact["path"])).is_file());
+        assert_eq!(artifact["panels"][0]["mapping"]["revision_id"], revision);
+        assert_eq!(
+            artifact["panels"][1]["mapping"]["revision_id"],
+            trial["proposed_revision_id"]
+        );
+    }
+    assert!(
+        trial["verification"]["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["operation_id"] == *dependent && f["issue"] == "clipping"),
+        "new downstream clipping should remain visible"
+    );
+    let repeated = ok(&project, &compare);
+    assert_eq!(repeated["comparison"]["reused"], true);
+    assert_eq!(
+        repeated["verification"]["current"]["operations"][0]["reused"],
+        true
+    );
+    let mut bypass = request.clone();
+    bypass["strength"] = Value::Null;
+    bypass["enabled"] = json!(false);
+    json_file(&definition, bypass);
+    let disabled = ok(&project, &compare);
+    assert_eq!(
+        disabled["verification"]["verification"][0]["status"],
+        "superseded"
+    );
+    ok(&project, &["review", "discard", as_path(&definition)]);
+    assert_eq!(fs::read(&database).unwrap(), accepted);
+
+    let mut failed = request.clone();
+    failed["strength"] = json!(3.0);
+    json_file(&definition, failed);
+    let failure = invoke(&project, &compare, 2);
+    assert!(failure["error"].is_object());
+    assert_eq!(fs::read(&database).unwrap(), accepted);
+
+    json_file(&definition, request);
+    let corrected = ok(
+        &project,
+        &[
+            "review",
+            "accept",
+            as_path(&definition),
+            "--request-id",
+            "choose",
+        ],
+    );
+    assert_eq!(corrected["parent_id"], revision);
+    assert_eq!(
+        corrected["graph"]["operations"][0],
+        base["graph"]["operations"][0]
+    );
+    assert_eq!(
+        ok(
+            &project,
+            &[
+                "review",
+                "accept",
+                as_path(&definition),
+                "--request-id",
+                "choose"
+            ]
+        )["id"],
+        corrected["id"]
+    );
+    let verified = ok(
+        &project,
+        &[
+            "review",
+            "verify",
+            photo,
+            "--before",
+            revision,
+            "--finding",
+            id,
+            "--operation",
+            operation,
+        ],
+    );
+    assert_eq!(verified["verification"][0]["status"], "no_longer_detected");
+    assert_eq!(verified["current"]["operations"][0]["reused"], true);
+    assert_eq!(
+        verified["unchanged_operations"][0],
+        base["graph"]["operations"][0]["id"]
+    );
+    let stale = command(&project)
+        .args(["review", "accept", as_path(&definition)])
+        .output()
+        .unwrap();
+    let envelope: Value = serde_json::from_slice(&stale.stdout).unwrap();
+    assert_eq!(envelope["error"]["code"], "revision_conflict");
+    assert_eq!(
+        ok(&project, &["photos", "show", photo])["current_revision"],
+        corrected["id"]
+    );
+    ok(&project, &["project", "validate"]);
 }

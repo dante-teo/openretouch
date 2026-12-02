@@ -975,6 +975,9 @@ pub(crate) fn review_patch(
     )?;
     Ok(crate::review::ReviewPatch {
         repair_issues: vec![],
+        limited_regions: vec![],
+        unresolved_repair: None,
+        displacement: None,
         area: rendered.area,
         output: rendered.image,
         weights: rendered.weights,

@@ -125,7 +125,7 @@ impl Retouch {
         self.harmonization().is_some() || self.texture().is_some()
     }
 
-    fn render_strength(&self, op: &crate::Operation, effective_strength: f64) -> f64 {
+    pub(crate) fn render_strength(&self, op: &crate::Operation, effective_strength: f64) -> f64 {
         if !op.enabled {
             0.0
         } else if self.uses_style_strength() {
@@ -1321,12 +1321,8 @@ pub(crate) fn review_patch(
     input: &Raster,
     op: &crate::Operation,
     effective_strength: f64,
-) -> Result<(
-    Option<crate::review::ReviewPatch>,
-    Vec<DonorCandidate>,
-    Option<WarpDiagnostics>,
-)> {
-    let (patch, donors, warp) = make_patch(project, photo, input, op, effective_strength)?;
+) -> Result<(Option<crate::review::ReviewPatch>, Option<WarpDiagnostics>)> {
+    let (patch, _, warp) = make_patch(project, photo, input, op, effective_strength)?;
     let patch = patch.map(|p| {
         let area = p.area.into();
         crate::review::ReviewPatch {
@@ -1338,10 +1334,13 @@ pub(crate) fn review_patch(
             },
             weights: p.ink,
             repair_issues: p.repair_issues,
+            limited_regions: p.harmonization.map_or_else(Vec::new, |h| h.unresolved),
+            unresolved_repair: p.unresolved_repair,
+            displacement: p.field,
             alignment: vec![],
         }
     });
-    Ok((patch, donors, warp))
+    Ok((patch, warp))
 }
 
 impl Project {
