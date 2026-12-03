@@ -1,0 +1,37 @@
+name: Attach verified OpenRetouch v0.20.0 archives
+on:
+  push:
+    branches: [rollout/v0.20.0-upload]
+permissions:
+  actions: read
+  contents: write
+jobs:
+  upload:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: dante-teo/openretouch
+    steps:
+      - name: Verify the build and attach the archives to the draft
+        shell: bash
+        run: |
+          set -euo pipefail
+          run=47009037530
+          gh run view "$run" --json headSha,conclusion,jobs | jq -e '
+            .headSha == "c1f5655d57166d14e322922e8914202276199bd8"
+            and .conclusion == "success"
+            and ([.jobs[] | select(.conclusion == "success") | .databaseId] | sort)
+                   == [143921783354,143921783780]'
+          gh release view v0.20.0 --json isDraft,targetCommitish,assets | jq -e '
+            .isDraft and .targetCommitish == "6ca841a5b19c9f78fe9759f9eceef890468124a3"
+            and (.assets | length == 0)'
+          gh run download "$run" --name release-linux-x86_64 --dir dist
+          gh run download "$run" --name release-macos-arm64 --dir dist
+          cd dist
+          sha256sum -c <<'SUMS'
+          4470e5244aa587fd6610c7f54d95b3cadb6e215533b2b02ea1fab88c9c9525f6  openretouch-0.20.0-linux-x86_64.tar.gz
+          0a7832d717113718fc9ff76c3f05797bd5b037a863b872fd05099459707cfe8b  openretouch-0.20.0-macos-arm64.tar.gz
+          3ce34be1a55ec1f61e5c0ccd088935fcc2a3cf1e40f9d3fd8dbfeabe52231b1c  openretouch-0.20.0-macos-arm64-homebrew.tar.gz
+          SUMS
+          gh release upload v0.20.0 ./openretouch-0.20.0-linux-x86_64.tar.gz ./openretouch-0.20.0-macos-arm64.tar.gz ./openretouch-0.20.0-macos-arm64-homebrew.tar.gz
