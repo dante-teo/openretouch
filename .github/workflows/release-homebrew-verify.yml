@@ -36,3 +36,36 @@ jobs:
           openretouch --project "$RUNNER_TEMP/upgrade.orp" project validate
           openretouch --json schema photographic --variant tone | jq -e '.result.data.oneOf | length == 1'
           openretouch --json schema compound-request | jq -e '.result.data.properties.targets'
+      - name: Download and verify the standalone Apple Silicon archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          archive=openretouch-0.20.0-macos-arm64.tar.gz
+          curl --fail --silent --show-error --location --retry 3 \
+            "https://github.com/dante-teo/openretouch/releases/download/v0.20.0/$archive" --output "$archive"
+          echo "0a7832d717113718fc9ff76c3f05797bd5b037a863b872fd05099459707cfe8b  $archive" | shasum -a 256 -c
+          mkdir macos-standalone
+          tar -xzf "$archive" -C macos-standalone
+          codesign --verify --strict macos-standalone/openretouch
+          test "$(macos-standalone/openretouch --version)" = "openretouch 0.20.0"
+  linux:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - name: Download and verify the published Linux archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          archive=openretouch-0.20.0-linux-x86_64.tar.gz
+          curl --fail --silent --show-error --location --retry 3 \
+            "https://github.com/dante-teo/openretouch/releases/download/v0.20.0/$archive" --output "$archive"
+          echo "4470e5244aa587fd6610c7f54d95b3cadb6e215533b2b02ea1fab88c9c9525f6  $archive" | sha256sum -c
+          mkdir linux-standalone
+          tar -xzf "$archive" -C linux-standalone
+          cd linux-standalone
+          test "$(./openretouch --version)" = "openretouch 0.20.0"
+          ./openretouch --project release.orp project create
+          ./openretouch --project release.orp project validate
+          ./openretouch --json schema compound-request | jq -e '.result.data.properties.targets'
