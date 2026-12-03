@@ -499,7 +499,14 @@ pub(crate) fn check_expected(photo: &Photo, expected: Option<Uuid>) -> Result<()
                 "expected revision {expected}, current revision is {}",
                 photo.current_revision
             ),
-        ));
+        )
+        .with_context(|context| {
+            context.photo = Some(photo.short_id.clone());
+            context.expected_revision = Some(expected);
+            context.current_revision = Some(photo.current_revision);
+            context.recovery =
+                Some("Inspect the current revision before retrying with a new guard.".into());
+        }));
     }
     Ok(())
 }

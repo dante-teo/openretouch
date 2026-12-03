@@ -256,7 +256,10 @@ pub(super) fn evaluate(
             roi,
         } => {
             grid.checked_roi(*roi)?;
-            let mut out = input(*id)?;
+            let mut out = id
+                .map(&mut input)
+                .transpose()?
+                .unwrap_or_else(|| vec![0.0; grid.len()]);
             let patch = import(path, &Grid::new(roi.width, roi.height), *channel)?;
             for (dst, src) in out
                 .chunks_exact_mut(grid.width)

@@ -1101,6 +1101,7 @@ impl Project {
                 }
             };
             let input = ResolveSelection {
+                name: None,
                 definition,
                 revision: Selection::Revision(analysis.input.revision_id),
                 stage: None,

@@ -259,7 +259,6 @@ def choose(cli, name, case, finding, intent_file, artifacts):
               "trial_status": trial["verification"]["verification"][0]["status"]}
     if name == "native-limit":
         assert result["trial_status"] == "still_present"
-        cli.run(f"{name}-discard", "review", "discard", file)
         result |= recover(cli, case, inspected, artifacts)
     else:
         accepted = cli.run(f"{name}-accept", "review", "accept", file)

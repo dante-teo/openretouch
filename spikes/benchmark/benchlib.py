@@ -6,6 +6,7 @@ import math
 from pathlib import Path
 import platform
 import re
+import shutil
 import subprocess
 import tempfile
 from time import perf_counter
@@ -95,18 +96,21 @@ class CLI:
         self.directory = project.parent
         self.events = []
 
-    def run(self, phase, *args, expect_error=None, env=None):
+    def run(self, phase, *args, expect_error=None, env=None, timeout=600):
         command = [str(self.executable), "--json", "--project", str(self.project), *map(str, args)]
         if platform.system() == "Darwin":
             wrapper, rss_pattern, scale = ["time", "-l"], r"^\s*(\d+)\s+maximum resident set size", 1
         else:
             wrapper, rss_pattern, scale = ["time", "-f", "peak_rss_kib %M"], r"^peak_rss_kib (\d+)", 1024
+        if not shutil.which("time"):
+            wrapper = []
         start = perf_counter()
         proc = subprocess.run([*wrapper, *command], text=True, capture_output=True,
-                              env=self.env | (env or {}), timeout=600)
+                              env=self.env | (env or {}), timeout=timeout)
         rss = re.search(rss_pattern, proc.stderr, re.MULTILINE)
         entry = {"phase": phase, "seconds": round(perf_counter() - start, 6),
-                 "peak_rss_bytes": int(rss[1]) * scale if rss else None}
+                 "peak_rss_bytes": int(rss[1]) * scale if rss else None,
+                 "stdout_bytes": len(proc.stdout.encode("utf-8"))}
         self.events.append(entry)
         try:
             envelope = json.loads(proc.stdout)

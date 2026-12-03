@@ -12,6 +12,8 @@ use serde::Serialize;
 use serde_json::Value;
 use uuid::Uuid;
 
+mod discovery;
+mod receipts;
 mod skill;
 
 const PROTOCOL: u32 = 1;
@@ -41,11 +43,22 @@ enum Command {
     /// Show the platform and linked runtime versions.
     Doctor,
     /// Discover supported features, or check a single named capability.
-    Capabilities { feature: Option<String> },
+    Capabilities {
+        feature: Option<String>,
+        /// Show one group of photographic workflows and their public inputs.
+        #[arg(long, value_enum, conflicts_with = "feature")]
+        category: Option<discovery::Category>,
+        /// Include the complete feature index and model details.
+        #[arg(long, conflicts_with_all = ["category", "feature"])]
+        details: bool,
+    },
     /// Print the JSON Schema for CLI responses or an engine data contract.
     Schema {
         #[arg(value_enum, default_value_t = SchemaName::Response)]
         name: SchemaName,
+        /// Include one tagged variant and only the definitions it uses.
+        #[arg(long)]
+        variant: Option<String>,
     },
     /// Install the bundled Photo Retoucher skill for a project.
     Skill {
@@ -199,6 +212,10 @@ enum SchemaName {
     Response,
     Operation,
     Adjustment,
+    Photographic,
+    SkinCorrection,
+    Region,
+    CompoundRequest,
     RawSettings,
     SampleInput,
     SampleRegion,
@@ -796,6 +813,9 @@ enum ReviewCommand {
         /// Add issue-specific diagnostic panels to generated finding artifacts.
         #[arg(long, requires = "review_output")]
         diagnostics: bool,
+        /// Include editable operation definitions for findings with generated artifacts.
+        #[arg(long, requires = "review_output")]
+        include_operation: bool,
     },
     /// Compare prior findings against the current or a pinned replacement revision.
     Verify {
@@ -823,10 +843,16 @@ enum ReviewCommand {
         #[command(flatten)]
         filters: ReviewFilters,
     },
-    /// Commit a selected trial through the revision-guarded operation update.
-    Accept { definition: PathBuf },
-    /// Discard a trial definition without changing the project.
-    Discard { definition: PathBuf },
+    /// Commit a selected trial and optionally recheck it in the same call.
+    Accept {
+        definition: PathBuf,
+        #[arg(long)]
+        verify: bool,
+        #[arg(long = "finding", value_delimiter = ',', requires = "verify")]
+        findings: Vec<String>,
+        #[command(flatten)]
+        filters: ReviewFilters,
+    },
     /// Regenerate evidence for one finding from its pinned photo and revision.
     Inspect {
         #[command(flatten)]
@@ -980,9 +1006,13 @@ enum Direction {
 
 #[derive(Subcommand)]
 enum CoordsCommand {
-    /// Map one subpixel point using a succeeded job's stored artifact metadata.
+    /// Map one subpixel point using a job panel or a saved mapping from any evidence.
     Map {
-        job: Uuid,
+        #[arg(required_unless_present = "mapping")]
+        job: Option<Uuid>,
+        /// JSON mapping object from review, mask, external or render evidence, or - for stdin.
+        #[arg(long, conflicts_with_all = ["job", "panel"])]
+        mapping: Option<PathBuf>,
         /// Zero-based index in the artifact's panel order.
         #[arg(long, default_value_t = 0)]
         panel: usize,
@@ -1615,10 +1645,20 @@ impl From<ExternalDecisionArg> for CandidateDecision {
 
 #[derive(Subcommand)]
 enum OpCommand {
-    /// Show stable operation IDs and absolute parameters in a revision.
+    /// List operations, or retrieve one editable definition with --operation.
     List {
         #[command(flatten)]
         target: Target,
+        #[arg(long, conflicts_with = "details")]
+        operation: Option<Uuid>,
+        /// Include the full editing graph and absolute parameters.
+        #[arg(long)]
+        details: bool,
+    },
+    /// Apply ordered edits with explicit revision guards and one compact receipt.
+    Apply {
+        /// JSON file using the compound-request schema, or - for stdin.
+        definition: PathBuf,
     },
     /// Add an adjustment from JSON. Use schema adjustment to see the accepted parameters.
     Add {
@@ -1763,16 +1803,26 @@ enum BatchCommand {
     Plan {
         input: PathBuf,
         /// Inspect the plan without storing it or altering edits or outputs.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "run")]
         dry_run: bool,
+        /// Run the persisted plan immediately. Inspect with --dry-run beforehand when needed.
+        #[arg(long)]
+        run: bool,
+        /// Include full per-photo dependencies, issues, and deliverables.
+        #[arg(long)]
+        details: bool,
     },
     /// List batches with their overall status and photo counts.
     List {
         #[command(flatten)]
         paging: Paging,
     },
-    /// Show a complete saved batch, including issues and deliverables.
-    Show { batch: Uuid },
+    /// Show saved batch status and incomplete photos.
+    Show {
+        batch: Uuid,
+        #[arg(long)]
+        details: bool,
+    },
     /// Page through the photo results of a batch.
     Photos {
         batch: Uuid,
@@ -1780,12 +1830,19 @@ enum BatchCommand {
         paging: Paging,
     },
     /// Run a saved plan.
-    Run { batch: Uuid },
+    Run {
+        batch: Uuid,
+        #[arg(long)]
+        details: bool,
+    },
     /// Resume a batch or retry one photo using the saved inputs.
     Resume {
         batch: Uuid,
+        /// Full photo UUID or short ID.
         #[arg(long)]
-        photo: Option<Uuid>,
+        photo: Option<String>,
+        #[arg(long)]
+        details: bool,
     },
     /// Ask a worker to stop between photos or deliverables.
     Cancel { batch: Uuid },
@@ -1946,6 +2003,8 @@ enum Response {
     Version(String),
     Diagnostics(Diagnostics),
     Capabilities(Capabilities),
+    CapabilityIndex(discovery::CapabilityIndex),
+    CapabilityCategory(discovery::CapabilityCategory),
     Supported(String),
     Schema(Value),
     Project(ProjectInfo),
@@ -1959,6 +2018,7 @@ enum Response {
     ExportPresets(Vec<ExportPreset>),
     WatermarkAsset(String),
     Batch(Batch),
+    BatchReceipt(receipts::BatchReceipt),
     Batches(Page<BatchSummary>),
     BatchPhotos(Page<BatchPhoto>),
     Imported(Vec<Photo>),
@@ -1968,6 +2028,9 @@ enum Response {
     CollectionPhoto(CollectionPhoto),
     ProjectedPhotos(Page<BTreeMap<String, Value>>),
     Revision(Revision),
+    Compound(CompoundResult),
+    Operations(discovery::Operations),
+    Operation(discovery::OperationDefinition),
     History(Page<Revision>),
     Job(Job),
     Artifact(Artifact),
@@ -2013,6 +2076,7 @@ enum Response {
     ReviewFinding(ReviewFinding),
     ReviewVerification(ReviewVerification),
     CorrectionTrial(CorrectionTrial),
+    CorrectionAcceptance(receipts::CorrectionAcceptance),
     QualityInspection(QualityInspection),
 }
 
@@ -2030,8 +2094,8 @@ enum Envelope {
     },
 }
 
-fn schema(name: SchemaName) -> Result<Response> {
-    Ok(Response::Schema(serde_json::to_value(match name {
+fn schema(name: SchemaName, variant: Option<&str>) -> Result<Response> {
+    let schema = serde_json::to_value(match name {
         SchemaName::Response => schema_for!(Envelope),
         SchemaName::Preset => schema_for!(Preset),
         SchemaName::PresetSync => schema_for!(PresetSync),
@@ -2046,6 +2110,10 @@ fn schema(name: SchemaName) -> Result<Response> {
         SchemaName::SampleRegion => schema_for!(SampleRegion),
         SchemaName::MatchSettings => schema_for!(MatchSettings),
         SchemaName::Adjustment => schema_for!(Adjustment),
+        SchemaName::Photographic => schema_for!(Photographic),
+        SchemaName::SkinCorrection => schema_for!(SkinCorrection),
+        SchemaName::Region => schema_for!(Region),
+        SchemaName::CompoundRequest => schema_for!(CompoundRequest),
         SchemaName::Operation => schema_for!(Operation),
         SchemaName::Graph => schema_for!(Graph),
         SchemaName::Coordinates => schema_for!(Mapping),
@@ -2098,14 +2166,23 @@ fn schema(name: SchemaName) -> Result<Response> {
         SchemaName::CorrectionTrialRequest => schema_for!(CorrectionTrialRequest),
         SchemaName::CorrectionTrial => schema_for!(CorrectionTrial),
         SchemaName::QualityInspection => schema_for!(QualityInspection),
-    })?))
+    })?;
+    Ok(Response::Schema(match variant {
+        Some(variant) => discovery::scope_schema(schema, variant)?,
+        None => schema,
+    }))
 }
 
 fn read_json<T: serde::de::DeserializeOwned>(path: &std::path::Path) -> Result<T> {
-    serde_json::from_reader(io::BufReader::new(std::fs::File::open(path)?)).map_err(|e| {
+    let result = if path == std::path::Path::new("-") {
+        serde_json::from_reader(io::stdin().lock())
+    } else {
+        serde_json::from_reader(io::BufReader::new(std::fs::File::open(path)?))
+    };
+    result.map_err(|error| {
         Error::new(
             ErrorCode::InvalidArgument,
-            format!("{}: {e}", path.display()),
+            format!("{}: {error}", path.display()),
         )
     })
 }
@@ -2149,9 +2226,22 @@ fn run(cli: Cli) -> Result<Response> {
     };
     match cli.command {
         Command::Doctor => Ok(Response::Diagnostics(doctor())),
-        Command::Capabilities { feature: None } => Ok(Response::Capabilities(capabilities())),
+        Command::Capabilities {
+            feature: None,
+            category: Some(category),
+            ..
+        } => Ok(Response::CapabilityCategory(category.describe())),
+        Command::Capabilities {
+            feature: None,
+            details: true,
+            ..
+        } => Ok(Response::Capabilities(capabilities())),
+        Command::Capabilities { feature: None, .. } => {
+            Ok(Response::CapabilityIndex(discovery::CapabilityIndex::new()))
+        }
         Command::Capabilities {
             feature: Some(feature),
+            ..
         } => {
             let capabilities = capabilities();
             if capabilities.supported.contains(&feature.as_str()) {
@@ -2167,7 +2257,7 @@ fn run(cli: Cli) -> Result<Response> {
                 ))
             }
         }
-        Command::Schema { name } => schema(name),
+        Command::Schema { name, variant } => schema(name, variant.as_deref()),
         Command::Skill {
             command: skill::SkillCommand::Install { agent, force },
         } => Ok(Response::SavedPath(skill::install(agent, force)?)),
@@ -2530,10 +2620,52 @@ fn run(cli: Cli) -> Result<Response> {
             )?)),
         },
         Command::Review { command } => {
-            if let ReviewCommand::Accept { definition } = command {
-                return Ok(Response::Revision(
-                    open()?.accept_correction(&read_json(&definition)?, request)?,
-                ));
+            if let ReviewCommand::Accept {
+                definition,
+                verify,
+                findings,
+                filters,
+            } = command
+            {
+                let definition: CorrectionTrialRequest = read_json(&definition)?;
+                let scope = if verify {
+                    Some(filters.scope(vec![])?)
+                } else {
+                    if !filters.operations.is_empty()
+                        || !filters.groups.is_empty()
+                        || filters.intent.is_some()
+                        || filters.roi.is_some()
+                    {
+                        return Err(Error::new(
+                            ErrorCode::InvalidArgument,
+                            "accept uses review filters with --verify",
+                        ));
+                    }
+                    None
+                };
+                let mut project = open()?;
+                let revision = project.accept_correction(&definition, request)?;
+                if let Some(mut scope) = scope {
+                    if scope.operations.is_empty() {
+                        scope.operations.push(definition.operation);
+                    }
+                    let verification = project.verify_correction(
+                        &definition.photo,
+                        definition.expected_revision,
+                        &Selection::Revision(revision.id),
+                        &scope,
+                        &findings,
+                        20,
+                    );
+                    return Ok(Response::CorrectionAcceptance(
+                        receipts::CorrectionAcceptance::new(
+                            revision,
+                            definition.operation,
+                            verification,
+                        ),
+                    ));
+                }
+                return Ok(Response::Revision(revision));
             }
             let project = Project::open_for_review(path()?)?;
             match command {
@@ -2552,6 +2684,7 @@ fn run(cli: Cli) -> Result<Response> {
                     native,
                     contact_sheet,
                     diagnostics,
+                    include_operation,
                 } => {
                     targets.extend(photos.into_iter().map(|photo| ReviewTarget {
                         photo,
@@ -2571,16 +2704,32 @@ fn run(cli: Cli) -> Result<Response> {
                         contact_sheet,
                         diagnostics,
                     });
-                    Ok(Response::ReviewReport(project.review_batch(
-                        &ReviewOptions {
-                            scope,
-                            revision,
-                            issues,
-                            min_priority,
-                            limit: limit as usize,
-                            output,
-                        },
-                    )?))
+                    let mut report = project.review_batch(&ReviewOptions {
+                        scope,
+                        revision,
+                        issues,
+                        min_priority,
+                        limit: limit as usize,
+                        output,
+                    })?;
+                    if include_operation {
+                        for finding in report
+                            .findings
+                            .iter_mut()
+                            .filter(|finding| finding.artifact.is_some())
+                        {
+                            let revision = project.revision(
+                                &finding.photo_short_id,
+                                &Selection::Revision(finding.revision_id),
+                            )?;
+                            finding.operation = revision
+                                .graph
+                                .operations
+                                .into_iter()
+                                .find(|operation| operation.id == finding.operation_id);
+                        }
+                    }
+                    Ok(Response::ReviewReport(report))
                 }
                 ReviewCommand::Verify {
                     target,
@@ -2615,10 +2764,6 @@ fn run(cli: Cli) -> Result<Response> {
                         &directory,
                         compare_roi,
                     )?))
-                }
-                ReviewCommand::Discard { definition } => {
-                    let definition: CorrectionTrialRequest = read_json(&definition)?;
-                    Ok(Response::Photo(project.photo(&definition.photo)?))
                 }
                 ReviewCommand::Accept { .. } => unreachable!("accept opens an editable project"),
                 ReviewCommand::Inspect {
@@ -2764,19 +2909,28 @@ fn run(cli: Cli) -> Result<Response> {
             command:
                 CoordsCommand::Map {
                     job,
+                    mapping,
                     panel,
                     direction,
                     x,
                     y,
                 },
         } => {
-            let artifact = open()?.verified_artifact(job)?;
-            let mapping = artifact.mappings.get(panel).ok_or_else(|| {
-                Error::new(
-                    ErrorCode::InvalidArgument,
-                    "artifact panel index is out of range",
-                )
-            })?;
+            let mapping: Mapping = if let Some(mapping) = mapping {
+                read_json(&mapping)?
+            } else {
+                open()?
+                    .verified_artifact(job.expect("required unless mapping is given"))?
+                    .mappings
+                    .into_iter()
+                    .nth(panel)
+                    .ok_or_else(|| {
+                        Error::new(
+                            ErrorCode::InvalidArgument,
+                            "artifact panel index is out of range",
+                        )
+                    })?
+            };
             Ok(Response::Point(mapping.map(
                 Point { x, y },
                 matches!(direction, Direction::ToSource),
@@ -3104,8 +3258,26 @@ fn run(cli: Cli) -> Result<Response> {
         Command::Op { command } => {
             let mut project = open()?;
             match command {
-                OpCommand::List { target } => Ok(Response::Revision(
-                    project.revision(&target.photo, &target.revision)?,
+                OpCommand::List {
+                    target,
+                    operation,
+                    details,
+                } => {
+                    let revision = project.revision(&target.photo, &target.revision)?;
+                    if let Some(id) = operation {
+                        let definition =
+                            discovery::OperationDefinition::from_revision(revision, id)?;
+                        Ok(Response::Operation(definition))
+                    } else if details {
+                        Ok(Response::Revision(revision))
+                    } else {
+                        Ok(Response::Operations(discovery::Operations::from_revision(
+                            &revision,
+                        )))
+                    }
+                }
+                OpCommand::Apply { definition } => Ok(Response::Compound(
+                    project.apply_compound(read_json(&definition)?, request)?,
                 )),
                 OpCommand::Add {
                     photo,
@@ -3193,12 +3365,6 @@ fn run(cli: Cli) -> Result<Response> {
                         .transpose()?
                         .or_else(|| ev.map(|ev| Adjustment::Exposure { ev }))
                         .or_else(|| rect.map(|rect| Adjustment::Crop { rect }));
-                    if adjustment.is_none() && strength.is_none() && enabled.is_none() {
-                        return Err(Error::new(
-                            ErrorCode::InvalidArgument,
-                            "provide at least one parameter to update",
-                        ));
-                    }
                     edit(
                         &mut project,
                         photo,
@@ -3313,23 +3479,54 @@ fn run(cli: Cli) -> Result<Response> {
             }
         },
         Command::Batch { command } => match command {
-            BatchCommand::Plan { input, dry_run } => Ok(Response::Batch(open()?.plan_batch(
-                &read_json(&input)?,
+            BatchCommand::Plan {
+                input,
                 dry_run,
-                request,
-            )?)),
+                run,
+                details,
+            } => {
+                let mut project = open()?;
+                let batch = project.plan_batch(&read_json(&input)?, dry_run, request)?;
+                let batch = if run {
+                    project.run_batch(batch.id, None, false).map_err(|mut error| {
+                        let context = error.context.get_or_insert_with(Box::default);
+                        context.batch_id = Some(batch.id);
+                        context.recovery.get_or_insert_with(|| {
+                            "Inspect the saved batch and use batch resume after resolving the error.".into()
+                        });
+                        error
+                    })?
+                } else {
+                    batch
+                };
+                Ok(receipts::batch(batch, details || dry_run))
+            }
             BatchCommand::List { paging } => Ok(Response::Batches(
                 open()?.batches(paging.offset, paging.limit)?,
             )),
-            BatchCommand::Show { batch } => Ok(Response::Batch(open()?.batch(batch)?)),
+            BatchCommand::Show { batch, details } => {
+                Ok(receipts::batch(open()?.batch(batch)?, details))
+            }
             BatchCommand::Photos { batch, paging } => Ok(Response::BatchPhotos(
                 open()?.batch_photos(batch, paging.offset, paging.limit)?,
             )),
-            BatchCommand::Run { batch } => {
-                Ok(Response::Batch(open()?.run_batch(batch, None, false)?))
-            }
-            BatchCommand::Resume { batch, photo } => {
-                Ok(Response::Batch(open()?.run_batch(batch, photo, true)?))
+            BatchCommand::Run { batch, details } => Ok(receipts::batch(
+                open()?.run_batch(batch, None, false)?,
+                details,
+            )),
+            BatchCommand::Resume {
+                batch,
+                photo,
+                details,
+            } => {
+                let mut project = open()?;
+                let photo = photo
+                    .map(|id| project.photo(&id).map(|photo| photo.id))
+                    .transpose()?;
+                Ok(receipts::batch(
+                    project.run_batch(batch, photo, true)?,
+                    details,
+                ))
             }
             BatchCommand::Cancel { batch } => Ok(Response::Batch(open()?.cancel_batch(batch)?)),
         },

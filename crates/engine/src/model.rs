@@ -453,26 +453,33 @@ pub struct Revision {
 }
 
 #[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
-#[serde(tag = "action", rename_all = "snake_case")]
-pub enum Edit {
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Edit<I = Uuid> {
     Add {
         adjustment: Adjustment,
+        #[serde(default = "full_strength")]
+        #[schemars(range(min = 0.0, max = 1.0))]
         strength: f64,
         index: Option<usize>,
     },
     Update {
-        id: Uuid,
+        id: I,
         adjustment: Option<Adjustment>,
+        #[schemars(range(min = 0.0, max = 1.0))]
         strength: Option<f64>,
         enabled: Option<bool>,
     },
     Move {
-        id: Uuid,
+        id: I,
         index: usize,
     },
     Remove {
-        id: Uuid,
+        id: I,
     },
+}
+
+fn full_strength() -> f64 {
+    1.0
 }
 
 impl Edit {
@@ -486,8 +493,17 @@ impl Edit {
             Self::Update {
                 adjustment,
                 strength,
+                enabled,
                 ..
-            } => (adjustment.as_ref(), *strength),
+            } => {
+                if adjustment.is_none() && strength.is_none() && enabled.is_none() {
+                    return Err(Error::new(
+                        ErrorCode::InvalidArgument,
+                        "provide at least one parameter to update",
+                    ));
+                }
+                (adjustment.as_ref(), *strength)
+            }
             _ => return Ok(()),
         };
         let valid_adjustment = match adjustment {

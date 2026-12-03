@@ -489,7 +489,9 @@ fn manual_locks(
                 {
                     row[roi.x as usize..(roi.x + roi.width) as usize].fill(true);
                 }
-                pending.push((input, combined));
+                if let Some(input) = input {
+                    pending.push((input, combined));
+                }
             }
             SelectionDefinition::Brush {
                 base: Some(base),
@@ -528,6 +530,81 @@ fn manual_locks(
     Ok(locks)
 }
 
+pub(crate) fn named_mask_in(
+    db: &Connection,
+    photo: Uuid,
+    name: &str,
+) -> Result<Option<ResolvedMask>> {
+    let mut statement = db.prepare(
+        "SELECT m.record FROM resolved_masks m
+         WHERE m.photo_id=?1 AND json_extract(m.record,'$.name')=?2
+         AND NOT EXISTS (
+             SELECT 1 FROM selection_recipes r WHERE r.id=m.recipe_id AND r.version>m.recipe_version
+         ) LIMIT 2",
+    )?;
+    let mut rows = statement.query(params![photo.to_string(), name])?;
+    let first = rows
+        .next()?
+        .map(|row| row.get::<_, String>(0))
+        .transpose()?;
+    if rows.next()?.is_some() {
+        return Err(argument(format!(
+            "selection name {name:?} is ambiguous; use an explicit mask UUID"
+        )));
+    }
+    first
+        .map(|value| serde_json::from_str(&value).map_err(Error::from))
+        .transpose()
+}
+
+pub(crate) fn store_selection(
+    db: &Connection,
+    selection: &MaskInspection,
+    amend: Option<SelectionVersion>,
+) -> Result<()> {
+    let MaskInspection { recipe, mask, .. } = selection;
+    let id = recipe.id.to_string();
+    let photo = recipe.photo_id.to_string();
+    if let Some(previous) = amend {
+        let parent = recipe_in(db, previous)?;
+        if parent.photo_id != recipe.photo_id {
+            return Err(argument("selection belongs to a different photo"));
+        }
+        let latest: u32 = db.query_row(
+            "SELECT MAX(version) FROM selection_recipes WHERE id=?1",
+            [&id],
+            |row| row.get(0),
+        )?;
+        if latest != previous.version {
+            return Err(Error::new(
+                ErrorCode::RevisionConflict,
+                "selection recipe already has a newer version",
+            ));
+        }
+    }
+    if let Some(name) = mask.name.as_deref()
+        && let Some(existing) = named_mask_in(db, recipe.photo_id, name)?
+        && existing.recipe.id != recipe.id
+    {
+        return Err(Error::new(
+            ErrorCode::AlreadyExists,
+            format!(
+                "selection name {name:?} is already assigned to mask {}; use that mask or choose a different name",
+                existing.id
+            ),
+        ));
+    }
+    db.execute(
+        "INSERT INTO selection_recipes(id,version,photo_id,record) VALUES (?1,?2,?3,?4)",
+        params![id, recipe.version, photo, serde_json::to_string(recipe)?],
+    )?;
+    db.execute(
+        "INSERT INTO resolved_masks(id,photo_id,recipe_id,recipe_version,record) VALUES (?1,?2,?3,?4,?5)",
+        params![mask.id.to_string(), photo, id, recipe.version, serde_json::to_string(mask)?],
+    )?;
+    Ok(())
+}
+
 impl Project {
     pub fn resolve_mask(
         &mut self,
@@ -557,7 +634,48 @@ impl Project {
             }
             _ => self.revision(photo_id, &command.revision)?,
         };
-        let stages = stages(&photo, &revision.graph)?;
+        let amend = command.amend;
+        let result = self.prepare_selection(&photo, &revision, command)?;
+        self.mutation(request, &key, |tx| {
+            let latest = photo_in(tx, photo_id)?;
+            check_expected(&latest, Some(photo.current_revision))?;
+            store_selection(tx, &result, amend)?;
+            Ok(result)
+        })
+    }
+
+    pub(crate) fn prepare_selection(
+        &self,
+        photo: &Photo,
+        revision: &Revision,
+        command: ResolveSelection,
+    ) -> Result<MaskInspection> {
+        let name = match (command.name, command.amend) {
+            (Some(name), _) => {
+                if name.trim().is_empty()
+                    || name.trim() != name
+                    || name.len() > 80
+                    || name.chars().any(char::is_control)
+                {
+                    return Err(argument(
+                        "selection name must be 1 to 80 bytes, without surrounding whitespace or control characters",
+                    ));
+                }
+                Some(name)
+            }
+            (None, Some(previous)) => {
+                let record: String = self.db.query_row(
+                    "SELECT record FROM resolved_masks WHERE recipe_id=?1 AND recipe_version=?2",
+                    params![previous.id.to_string(), previous.version],
+                    |row| row.get(0),
+                ).optional()?.ok_or_else(|| Error::new(ErrorCode::NotFound, format!(
+                    "selection {} version {} was not found", previous.id, previous.version
+                )))?;
+                serde_json::from_str::<ResolvedMask>(&record)?.name
+            }
+            (None, None) => None,
+        };
+        let stages = stages(photo, &revision.graph)?;
         let read_pixels = needs_raster(&command.definition);
         let index = command.stage.unwrap_or(0);
         let stage = stages
@@ -607,7 +725,7 @@ impl Project {
             ..
         } = command.definition
         {
-            manual_locks(self, input, &photo, &grid)?
+            manual_locks(self, input, photo, &grid)?
         } else {
             None
         };
@@ -623,14 +741,14 @@ impl Project {
         } = command.definition
         {
             let guide = super::boundary::guide_area(&grid, profile, radius, roi)?;
-            Some(self.render_prefix_region(&photo, revision.clone(), index, guide)?)
+            Some(self.render_prefix_region(photo, revision.clone(), index, guide)?)
         } else if read_pixels {
             Some(
-                self.render_prefix_scaled(&photo, revision.clone(), index, None)?
+                self.render_prefix_scaled(photo, revision.clone(), index, None)?
                     .0,
             )
         } else {
-            self.open_verified_source(&photo)?;
+            self.open_verified_source(photo)?;
             None
         };
         let mut model_analysis = Vec::new();
@@ -648,7 +766,7 @@ impl Project {
                 accept_proposal,
             } => Some(crate::vision::resolve_region(
                 self,
-                &photo,
+                photo,
                 subject,
                 region,
                 accept_proposal,
@@ -659,7 +777,7 @@ impl Project {
                 accept_proposal,
             } => Some(crate::vision::resolve_scene(
                 self,
-                &photo,
+                photo,
                 analysis,
                 region,
                 accept_proposal,
@@ -685,7 +803,7 @@ impl Project {
         } else {
             let load_input = |id| {
                 let record = mask_in(&self.db, id)?;
-                check_photo(&record, &photo)?;
+                check_photo(&record, photo)?;
                 if record.anchor.transform_id != stage.transform_id
                     && (changed_grid || record.anchor.transform_id != stages[0].transform_id)
                 {
@@ -762,6 +880,7 @@ impl Project {
         };
         let mask = ResolvedMask {
             id: Uuid::new_v4(),
+            name,
             recipe: SelectionVersion { id, version },
             photo_id: photo.id,
             source_blake3: photo.asset_hash.clone(),
@@ -785,20 +904,10 @@ impl Project {
                 MaskStatus::Ready
             },
         };
-        self.mutation(request,&key,|tx| {
-            let latest=photo_in(tx,photo_id)?;
-            check_expected(&latest,Some(photo.current_revision))?;
-            if let Some(previous)=command.amend {
-                let parent=recipe_in(tx,previous)?;
-                if parent.photo_id!=photo.id { return Err(argument("selection belongs to a different photo")); }
-                let latest: u32=tx.query_row("SELECT MAX(version) FROM selection_recipes WHERE id=?1",[id.to_string()],|row|row.get(0))?;
-                if latest!=previous.version { return Err(Error::new(ErrorCode::RevisionConflict,"selection recipe already has a newer version")); }
-            }
-            tx.execute("INSERT INTO selection_recipes(id,version,photo_id,record) VALUES (?1,?2,?3,?4)",
-                params![id.to_string(),version,photo.id.to_string(),serde_json::to_string(&recipe)?])?;
-            tx.execute("INSERT INTO resolved_masks(id,photo_id,recipe_id,recipe_version,record) VALUES (?1,?2,?3,?4,?5)",
-                params![mask.id.to_string(),photo.id.to_string(),id.to_string(),version,serde_json::to_string(&mask)?])?;
-            Ok(MaskInspection{mask,recipe,stale_dependencies})
+        Ok(MaskInspection {
+            mask,
+            recipe,
+            stale_dependencies,
         })
     }
 

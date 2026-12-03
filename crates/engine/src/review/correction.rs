@@ -17,11 +17,6 @@ pub struct CorrectionTrialRequest {
 
 impl CorrectionTrialRequest {
     fn edit(&self) -> Result<Edit> {
-        if self.adjustment.is_none() && self.strength.is_none() && self.enabled.is_none() {
-            return Err(invalid(
-                "a correction trial requires an adjustment, strength or enabled state",
-            ));
-        }
         let edit = Edit::Update {
             id: self.operation,
             adjustment: self.adjustment.clone(),

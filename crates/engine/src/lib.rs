@@ -3,6 +3,7 @@ mod batch;
 mod cache;
 mod collection;
 mod color;
+mod compound;
 mod delivery;
 mod error;
 mod export;
@@ -38,8 +39,9 @@ pub use adjustment::{
 };
 pub use batch::*;
 pub use collection::*;
+pub use compound::*;
 pub use delivery::{ExportResample, ExportResize, ResizeMode};
-pub use error::{Error, ErrorCode, Result};
+pub use error::{Error, ErrorCode, ErrorContext, Result};
 pub use export::{
     ExportOptions, ExportProfile, GamutMapping, JpegSubsampling, MetadataField, MetadataPolicy,
     PngCompression, ProfileInfo, TiffCompression,

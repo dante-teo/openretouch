@@ -877,6 +877,7 @@ mod tests {
             .resolve_mask(
                 &photo.short_id,
                 ResolveSelection {
+                    name: None,
                     definition: SelectionDefinition::Rectangle {
                         rect: Rect {
                             x: 38.0,
@@ -993,6 +994,7 @@ mod tests {
             .resolve_mask(
                 &photo.short_id,
                 ResolveSelection {
+                    name: None,
                     definition: SelectionDefinition::Rectangle {
                         rect: Rect {
                             x: 147.0,
@@ -1095,6 +1097,7 @@ mod tests {
             .resolve_mask(
                 &photo.short_id,
                 ResolveSelection {
+                    name: None,
                     revision: Selection::Revision(accepted.id),
                     stage: Some(2),
                     definition: SelectionDefinition::Rectangle {

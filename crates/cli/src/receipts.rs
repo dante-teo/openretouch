@@ -1,0 +1,105 @@
+use std::collections::BTreeMap;
+
+use openretouch_engine::{Batch, BatchStatus, Error, ReviewVerification, Revision};
+use schemars::JsonSchema;
+use serde::Serialize;
+use uuid::Uuid;
+
+use crate::Response;
+
+#[derive(Serialize, JsonSchema)]
+pub struct BatchReceipt {
+    id: Uuid,
+    status: BatchStatus,
+    photo_count: usize,
+    counts: BTreeMap<BatchStatus, usize>,
+    applied_operations: usize,
+    planned_outputs: usize,
+    completed_outputs: usize,
+    incomplete_count: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    incomplete: Vec<IncompletePhoto>,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct IncompletePhoto {
+    short_id: String,
+    status: BatchStatus,
+    revision: Uuid,
+    issues: usize,
+    output_failures: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<Error>,
+}
+
+pub fn batch(batch: Batch, details: bool) -> Response {
+    if details {
+        return Response::Batch(batch);
+    }
+    let mut result = BatchReceipt {
+        id: batch.id,
+        status: batch.status,
+        photo_count: batch.photos.len(),
+        counts: BTreeMap::new(),
+        applied_operations: 0,
+        planned_outputs: 0,
+        completed_outputs: 0,
+        incomplete_count: 0,
+        incomplete: Vec::new(),
+    };
+    for photo in batch.photos {
+        *result.counts.entry(photo.status).or_default() += 1;
+        result.applied_operations += photo.applied_operations.len();
+        result.planned_outputs += photo.outputs.len();
+        result.completed_outputs += photo.export_jobs.iter().flatten().count();
+        if matches!(
+            photo.status,
+            BatchStatus::Completed | BatchStatus::Pending | BatchStatus::Running
+        ) {
+            continue;
+        }
+        result.incomplete_count += 1;
+        if result.incomplete.len() < 20 {
+            result.incomplete.push(IncompletePhoto {
+                short_id: photo.short_id,
+                status: photo.status,
+                revision: photo.result_revision.unwrap_or(photo.input_revision),
+                issues: photo.issues.len(),
+                output_failures: photo.output_errors.iter().flatten().count(),
+                error: photo.error,
+            });
+        }
+    }
+    Response::BatchReceipt(result)
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct CorrectionAcceptance {
+    photo_id: Uuid,
+    revision: Uuid,
+    operation: Uuid,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    verification: Option<ReviewVerification>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    verification_error: Option<Error>,
+}
+
+impl CorrectionAcceptance {
+    pub fn new(
+        revision: Revision,
+        operation: Uuid,
+        verification: Result<ReviewVerification, Error>,
+    ) -> Self {
+        let (verification, verification_error) = match verification {
+            Ok(result) => (Some(result), None),
+            Err(error) => (None, Some(error)),
+        };
+        Self {
+            photo_id: revision.photo_id,
+            revision: revision.id,
+            operation,
+            verification,
+            verification_error,
+        }
+    }
+}

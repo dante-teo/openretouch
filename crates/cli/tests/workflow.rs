@@ -8,7 +8,7 @@ use image::{
     DynamicImage, ImageBuffer, ImageDecoder, ImageEncoder, ImageReader, Rgba,
     codecs::png::PngEncoder,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 
 fn cli() -> Command {
     Command::new(env!("CARGO_BIN_EXE_openretouch"))
@@ -419,7 +419,7 @@ fn style_strength_preserves_pixels_and_photo_overrides_across_revisions() {
     assert_eq!(inspect(b)["instance"]["strength"], 0.7);
 
     write(json!({"selection":{"include":{"ids":[photos[2]["id"]]}},"recipe":{"preset":id}}));
-    let plan = ok(&project, &["batch", "plan", as_path(&path)]);
+    let plan = ok(&project, &["batch", "plan", as_path(&path), "--details"]);
     assert_eq!(plan["style"]["generation"], 2);
     let batch = as_str(&plan["id"]);
     assert_eq!(
@@ -589,7 +589,10 @@ fn style_capture_keeps_the_manual_mask_and_rejects_spatial_operators() {
         "recipe": {"preset": id, "sync": {"reset_overrides": true}},
     }));
     let plan = ok(&project, &["batch", "plan", as_path(&path)]);
-    let batch = ok(&project, &["batch", "run", as_str(&plan["id"])]);
+    let batch = ok(
+        &project,
+        &["batch", "run", as_str(&plan["id"]), "--details"],
+    );
     assert_eq!(batch["status"], "completed");
     assert_eq!(
         ok(&project, &["history", "show", a])["graph"]["operations"][0],
@@ -3154,7 +3157,7 @@ fn batch_selection_is_frozen_and_reports_partial_recipes_and_revision_conflicts(
     ok(&project, &["photos", "tag", b, "--flag", "reject"]);
     ok(&project, &["photos", "catalog", c, as_path(&metadata)]);
     let manual = ok(&project, &["op", "exposure", a, "--ev", "0.5"]);
-    let result = ok(&project, &["batch", "run", batch]);
+    let result = ok(&project, &["batch", "run", batch, "--details"]);
     assert_eq!(result["status"], "partially_completed");
     let first = &result["photos"][0];
     assert_eq!(first["short_id"], b);
@@ -3177,7 +3180,8 @@ fn batch_selection_is_frozen_and_reports_partial_recipes_and_revision_conflicts(
             "resume",
             batch,
             "--photo",
-            as_str(&imported[1]["id"]),
+            as_str(&imported[1]["short_id"]),
+            "--details",
         ],
     );
     assert_eq!(
@@ -3262,7 +3266,7 @@ fn separate_master_and_svg_delivery_verify_and_restore_with_historical_pixels() 
     .unwrap();
     let plan = ok(&project, &["batch", "plan", as_path(&batch_file)]);
     let batch = as_str(&plan["id"]);
-    let result = ok(&project, &["batch", "run", batch]);
+    let result = ok(&project, &["batch", "run", batch, "--details"]);
     assert_eq!(result["status"], "completed", "{result:#}");
     let master_job = as_str(&result["photos"][0]["export_jobs"][0]);
     let social_job = as_str(&result["photos"][0]["export_jobs"][1]);
@@ -3432,11 +3436,17 @@ fn per_photo_delivery_override_uses_png_alpha_and_explicit_jpeg_sampling() {
         .unwrap(),
     )
     .unwrap();
-    let plan = ok(&project, &["batch", "plan", as_path(&plan_file)]);
+    let plan = ok(
+        &project,
+        &["batch", "plan", as_path(&plan_file), "--details"],
+    );
     let output = &plan["photos"][0]["outputs"][0];
     assert_eq!(output["required_watermarks"][0], digest);
     assert_eq!(output["overrides"]["options"]["jpeg_subsampling"], "4:2:0");
-    let result = ok(&project, &["batch", "run", as_str(&plan["id"])]);
+    let result = ok(
+        &project,
+        &["batch", "run", as_str(&plan["id"]), "--details"],
+    );
     assert_eq!(result["status"], "completed", "{result:#}");
     let capped = root.join("capped.jpg");
     let failure = decode(
@@ -3607,7 +3617,7 @@ fn collection_operation_types_filter_current_revisions_and_freeze_batch_selectio
         .unwrap(),
     )
     .unwrap();
-    let planned = ok(&project, &["batch", "plan", as_path(&request)]);
+    let planned = ok(&project, &["batch", "plan", as_path(&request), "--details"]);
     assert_eq!(planned["photos"].as_array().unwrap().len(), 1);
     assert_eq!(planned["photos"][0]["short_id"], photo_a);
 }
@@ -3682,9 +3692,9 @@ fn batch_recipe_preserves_a_renderable_revision_when_an_update_would_stale_a_clo
         serde_json::to_vec(&json!({"recipe":{"preset":preset_id}})).unwrap(),
     )
     .unwrap();
-    let planned = ok(&project, &["batch", "plan", as_path(&request)]);
+    let planned = ok(&project, &["batch", "plan", as_path(&request), "--details"]);
     let batch = as_str(&planned["id"]);
-    let result = ok(&project, &["batch", "run", batch]);
+    let result = ok(&project, &["batch", "run", batch, "--details"]);
     assert_eq!(result["status"], "partially_completed");
     let photos = result["photos"].as_array().unwrap();
     assert_eq!(photos[0]["short_id"], photo_a);
@@ -3698,7 +3708,8 @@ fn batch_recipe_preserves_a_renderable_revision_when_an_update_would_stale_a_clo
         original["id"]
     );
     assert_eq!(
-        ok(&project, &["op", "list", photo_b])["graph"]["operations"][0]["adjustment"]["ev"],
+        ok(&project, &["op", "list", photo_b, "--details"])["graph"]["operations"][0]["adjustment"]
+            ["ev"],
         0.5
     );
     let correction = root.join("correction.json");
@@ -6138,6 +6149,32 @@ fn correction_trial_preserves_history_and_rechecks_changed_operations() {
             trial["proposed_revision_id"]
         );
     }
+    let mapping = &trial["comparison"]["panels"][0]["mapping"];
+    let mapping_file = root.join("mapping.json");
+    json_file(&mapping_file, mapping.clone());
+    let x = mapping["artifact"]["x"].as_f64().unwrap() + 0.5;
+    let y = mapping["artifact"]["y"].as_f64().unwrap() + 0.5;
+    let point = ok(
+        &project,
+        &[
+            "coords",
+            "map",
+            "--mapping",
+            as_path(&mapping_file),
+            "--x",
+            &x.to_string(),
+            "--y",
+            &y.to_string(),
+        ],
+    );
+    assert!(
+        (point["x"].as_f64().unwrap() - mapping["source"]["x"].as_f64().unwrap() - 0.5).abs()
+            < 1e-8
+    );
+    assert!(
+        (point["y"].as_f64().unwrap() - mapping["source"]["y"].as_f64().unwrap() - 0.5).abs()
+            < 1e-8
+    );
     assert!(
         trial["verification"]["findings"]
             .as_array()
@@ -6161,7 +6198,6 @@ fn correction_trial_preserves_history_and_rechecks_changed_operations() {
         disabled["verification"]["verification"][0]["status"],
         "superseded"
     );
-    ok(&project, &["review", "discard", as_path(&definition)]);
     assert_eq!(fs::read(&database).unwrap(), accepted);
 
     let mut failed = request.clone();
@@ -6219,6 +6255,24 @@ fn correction_trial_preserves_history_and_rechecks_changed_operations() {
     assert_eq!(
         verified["unchanged_operations"][0],
         base["graph"]["operations"][0]["id"]
+    );
+    let accepted_and_verified = ok(
+        &project,
+        &[
+            "review",
+            "accept",
+            as_path(&definition),
+            "--request-id",
+            "choose",
+            "--verify",
+            "--finding",
+            id,
+        ],
+    );
+    assert_eq!(accepted_and_verified["revision"], corrected["id"]);
+    assert_eq!(
+        accepted_and_verified["verification"]["verification"][0]["status"],
+        "no_longer_detected"
     );
     let stale = command(&project)
         .args(["review", "accept", as_path(&definition)])
@@ -6484,5 +6538,212 @@ fn render_cache_evicts_older_entries_and_can_be_bypassed() {
     assert_eq!(
         ok(&project, &["project", "size"])["categories"]["render_cache"]["eligible"],
         *cache
+    );
+}
+
+#[test]
+fn compound_guarded_edits_resolve_steps_and_keep_independent_operations() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let project = root.join("compound.orp");
+    ok(&project, &["project", "create"]);
+    let input = root.join("source.png");
+    image::RgbImage::from_pixel(32, 24, image::Rgb([80, 110, 130]))
+        .save(&input)
+        .unwrap();
+    let photos = ok(&project, &["import", as_path(&input)]);
+    let photo = &photos[0];
+    let short = as_str(&photo["short_id"]);
+    let guard = &photo["current_revision"];
+    let request = root.join("edit.json");
+    let steps = json!([
+        {"type":"selection","name":"face","save_as":"client skin","definition":{"type":"ellipse",
+            "rect":{"x":4,"y":4,"width":16,"height":12}}},
+        {"type":"edit","name":"lift","edit":{"action":"add","adjustment":{
+            "type":"photographic","parameters":{"operator":"exposure","ev":0.3}}},
+            "masks":{"target":{"result":"face"}}},
+        {"type":"edit","edit":{"action":"update","id":{"result":"lift"},"strength":0.4}},
+    ]);
+    let definition = json!({"targets":[{"photo":short,"expect_revision":guard}],"steps":steps});
+    json_file(&request, definition.clone());
+    let apply = [
+        "op",
+        "apply",
+        as_path(&request),
+        "--request-id",
+        "local-edit",
+    ];
+    let result = ok(&project, &apply);
+    assert_eq!(result, ok(&project, &apply));
+    assert_eq!(result["completed_steps"], 3);
+    assert_eq!(result["failed_steps"], 0);
+    assert_eq!(result["photos"][0]["previous_revision"], *guard);
+    let outcomes = &result["photos"][0]["steps"];
+    assert_eq!(outcomes[0]["saved_name"], "client skin");
+    assert_eq!(outcomes[1]["masks"]["target"], outcomes[0]["mask"]);
+    assert_eq!(
+        ok(&project, &["masks", "list", short])[0]["name"],
+        "client skin"
+    );
+    assert_eq!(outcomes[1]["operation"], outcomes[2]["operation"]);
+    let op = as_str(&outcomes[1]["operation"]);
+    let selected = ok(&project, &["op", "list", short, "--operation", op]);
+    assert_eq!(selected["operation"]["adjustment"]["type"], "localized");
+    assert_eq!(selected["operation"]["strength"], 0.4);
+    let summary = ok(&project, &["op", "list", short]);
+    assert_eq!(summary["operations"][0]["id"], op);
+    assert!(summary.get("graph").is_none());
+    let error = invoke(&project, &["op", "apply", as_path(&request)], 4);
+    assert_eq!(
+        error["error"]["context"]["current_revision"],
+        summary["revision"]
+    );
+    assert_eq!(error["error"]["context"]["expected_revision"], *guard);
+    let changed = ok(
+        &project,
+        &[
+            "op",
+            "update",
+            short,
+            op,
+            "--enabled",
+            "false",
+            "--expect-revision",
+            as_str(&summary["revision"]),
+        ],
+    );
+    assert_eq!(changed["graph"]["operations"][0]["enabled"], false);
+    let later = json!({
+        "targets":[{"photo":short,"expect_revision":changed["id"]}],
+        "steps":[
+            {"type":"edit","edit":{"action":"add","adjustment":{"type":"photographic",
+                "parameters":{"operator":"color","vibrance":0.1}}},
+                "masks":{"target":{"name":"client skin"}}}
+        ]
+    });
+    json_file(&request, later);
+    let reused = ok(&project, &["op", "apply", as_path(&request)]);
+    assert_eq!(
+        reused["photos"][0]["steps"][0]["masks"]["target"],
+        outcomes[0]["mask"]
+    );
+    let duplicate = json!({
+        "name":"client skin",
+        "definition":{"type":"rectangle","rect":{"x":0,"y":0,"width":6,"height":6}}
+    });
+    json_file(&request, duplicate);
+    assert_eq!(
+        invoke(&project, &["masks", "resolve", short, as_path(&request)], 4)["error"]["code"],
+        "already_exists"
+    );
+    let amendment = json!({
+        "amend":outcomes[0]["recipe"],
+        "definition":{"type":"rectangle","rect":{"x":1,"y":1,"width":4,"height":4}}
+    });
+    json_file(&request, amendment);
+    let amended = ok(&project, &["masks", "resolve", short, as_path(&request)]);
+    assert_eq!(amended["mask"]["name"], "client skin");
+    assert_ne!(amended["mask"]["id"], outcomes[0]["mask"]);
+
+    let current = &reused["photos"][0]["revision"];
+    json_file(
+        &request,
+        json!({
+            "targets":[{"photo":short,"expect_revision":current}],
+            "steps":[
+                {"type":"edit","edit":{"action":"add","adjustment":{"type":"photographic",
+                    "parameters":{"operator":"color","vibrance":0.1}}},
+                    "masks":{"target":{"name":"client skin"}}}
+            ]
+        }),
+    );
+    let newest = ok(&project, &["op", "apply", as_path(&request)]);
+    assert_eq!(
+        newest["photos"][0]["steps"][0]["masks"]["target"],
+        amended["mask"]["id"]
+    );
+    let pinned = ok(&project, &["op", "list", short, "--operation", op]);
+    assert_eq!(
+        pinned["operation"]["adjustment"]["masks"]["target"],
+        outcomes[0]["mask"]
+    );
+}
+
+#[test]
+fn compound_rolls_back_across_photos_and_retains_only_successful_partial_steps() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let project = root.join("rollback.orp");
+    ok(&project, &["project", "create"]);
+    let inputs = [root.join("one.png"), root.join("two.png")];
+    for (i, path) in inputs.iter().enumerate() {
+        image::RgbImage::from_pixel(12, 12, image::Rgb([60 + i as u8, 80, 90]))
+            .save(path)
+            .unwrap();
+    }
+    let imported = ok(
+        &project,
+        &["import", as_path(&inputs[0]), as_path(&inputs[1])],
+    );
+    let a = &imported[0];
+    let b = &imported[1];
+    let request = root.join("compound.json");
+    let mut definition = json!({
+        "targets":[
+            {"photo":a["short_id"],"expect_revision":a["current_revision"]},
+            {"photo":b["id"],"expect_revision":b["current_revision"],"steps":[
+                {"type":"edit","name":"invalid","edit":{"action":"add","adjustment":{"type":"exposure","ev":12}}},
+                {"type":"edit","edit":{"action":"remove","id":{"result":"invalid"}}},
+                {"type":"edit","edit":{"action":"add","adjustment":{"type":"exposure","ev":0.1}}}
+            ]}
+        ],
+        "steps":[
+            {"type":"selection","name":"area","definition":{"type":"rectangle",
+                "rect":{"x":2,"y":2,"width":6,"height":8}}},
+            {"type":"edit","edit":{"action":"add","adjustment":{"type":"exposure","ev":0.2}}}
+        ]
+    });
+    json_file(&request, definition.clone());
+    let apply = ["op", "apply", as_path(&request)];
+    assert_eq!(invoke(&project, &apply, 2)["error"]["context"]["step"], 2);
+    for photo in [a, b] {
+        let short = as_str(&photo["short_id"]);
+        let current = ok(&project, &["op", "list", short]);
+        assert_eq!(current["revision"], photo["current_revision"]);
+        assert_eq!(current["operations"], json!([]));
+        assert_eq!(ok(&project, &["masks", "list", short]), json!([]));
+    }
+    definition["mode"] = json!("partial");
+    json_file(&request, definition);
+    let applied = ok(&project, &apply);
+    assert_eq!(applied["completed_steps"], 5);
+    assert_eq!(applied["failed_steps"], 2);
+    assert_eq!(
+        applied["photos"][1]["steps"][3]["error"]["code"],
+        "invalid_argument"
+    );
+    assert_eq!(applied["photos"][1]["steps"][4]["status"], "operation");
+}
+
+#[test]
+fn scoped_schema_keeps_reachable_definitions_and_omits_unrequested_variants() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("unused.orp");
+    let full = ok(&project, &["schema", "photographic"]);
+    let single = ok(&project, &["schema", "photographic", "--variant", "curve"]);
+    assert_eq!(single["oneOf"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        single["oneOf"][0]["properties"]["operator"]["const"],
+        "curve"
+    );
+    assert!(single["$defs"]["CurvePoint"].is_object());
+    assert!(full["oneOf"].as_array().unwrap().len() > 1);
+    assert!(single.to_string().len() * 2 < full.to_string().len());
+    let available = ok(&project, &["capabilities", "--category", "regions"]);
+    assert!(
+        available["details"]["regions"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("neck"))
     );
 }

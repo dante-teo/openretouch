@@ -14,6 +14,7 @@ pub(crate) use storage::{
     boundary_signal, check_local, check_photo, load, mask_in, mask_mapping, recipe_in, sample,
     sample_local, sample_local_at, statistics, validate_local_refs, verify_asset,
 };
+pub(crate) use storage::{named_mask_in, store_selection};
 
 #[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
@@ -42,7 +43,9 @@ pub enum SelectionDefinition {
         channel: MaskChannel,
     },
     Patch {
-        input: Uuid,
+        /// Omit to set the coverage outside the imported crop to zero.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        input: Option<Uuid>,
         path: PathBuf,
         channel: MaskChannel,
         roi: PixelRegion,
@@ -265,6 +268,9 @@ pub enum ColorSample {
 #[serde(deny_unknown_fields)]
 pub struct ResolveSelection {
     pub definition: SelectionDefinition,
+    /// Optional unique name on this photo. An amended selection inherits its name by default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     #[serde(default)]
     pub revision: Selection,
     pub stage: Option<usize>,
@@ -306,6 +312,8 @@ pub struct MaskStage {
 #[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
 pub struct ResolvedMask {
     pub id: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub recipe: SelectionVersion,
     pub photo_id: Uuid,
     pub source_blake3: String,
@@ -333,13 +341,13 @@ pub struct MaskInspection {
 }
 
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct LocalMask {
-    pub target: Uuid,
+#[serde(deny_unknown_fields, bound(deserialize = "I: Deserialize<'de>"))]
+pub struct LocalMask<I = Uuid> {
+    pub target: I,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub exclusions: Vec<Uuid>,
+    pub exclusions: Vec<I>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub protections: Vec<Protection>,
+    pub protections: Vec<Protection<I>>,
     #[serde(default)]
     pub use_frozen: bool,
     #[serde(default)]
@@ -348,8 +356,8 @@ pub struct LocalMask {
 
 #[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct Protection {
-    pub mask: Uuid,
+pub struct Protection<I = Uuid> {
+    pub mask: I,
     pub mode: ProtectionMode,
     #[schemars(range(min = 0.0, max = 1.0))]
     pub strength: f32,

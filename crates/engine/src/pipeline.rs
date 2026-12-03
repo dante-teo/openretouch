@@ -547,7 +547,21 @@ impl Project {
         let stages = stages(photo, &revision.graph)?;
         for (index, op) in revision.graph.operations.iter().enumerate() {
             if stages[index].key != stages[index + 1].key {
-                self.check_operation_dependencies(photo, op, &stages[..=index])?;
+                self.check_operation_dependencies(photo, op, &stages[..=index])
+                    .map_err(|error| {
+                        let code = error.code;
+                        error.with_context(|context| {
+                        context.photo = Some(photo.short_id.clone());
+                        context.operation = Some(op.id);
+                        context.current_revision = Some(photo.current_revision);
+                        if context.recovery.is_none() {
+                            context.recovery = match code {
+                                ErrorCode::StaleMask | ErrorCode::MaskNeedsReview => Some("Inspect the operation and resolve its mask at the intended stage.".into()),
+                                ErrorCode::StaleRetouch | ErrorCode::RetouchNeedsReview => Some("Inspect the changed input stage and review or replace the operation before re-anchoring.".into()),
+                                _ => None,
+                            };
+                        }
+                    })})?;
             }
         }
         Ok(stages)

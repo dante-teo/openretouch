@@ -1,0 +1,366 @@
+use std::collections::BTreeSet;
+
+use clap::ValueEnum;
+use openretouch_engine::{Adjustment, Error, ErrorCode, Operation, Result, Revision, doctor};
+use schemars::{JsonSchema, schema_for};
+use serde::Serialize;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum Category {
+    Adjustments,
+    Regions,
+    Retouch,
+    Inspection,
+    Delivery,
+    Dependencies,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct CapabilityIndex {
+    categories: Vec<String>,
+    category_query: &'static str,
+    schema_query: &'static str,
+}
+
+impl CapabilityIndex {
+    pub fn new() -> Self {
+        Self {
+            categories: Category::value_variants()
+                .iter()
+                .map(|item| {
+                    item.to_possible_value()
+                        .expect("visible category")
+                        .get_name()
+                        .to_owned()
+                })
+                .collect(),
+            category_query: "capabilities --category CATEGORY",
+            schema_query: "schema CONTRACT --variant NAME",
+        }
+    }
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct CapabilityCategory {
+    category: String,
+    workflows: &'static [&'static str],
+    schemas: &'static [&'static str],
+    #[serde(skip_serializing_if = "Value::is_null")]
+    details: Value,
+}
+
+fn variants<T: JsonSchema>() -> Vec<String> {
+    let value = serde_json::to_value(schema_for!(T)).expect("schema serializes");
+    value["oneOf"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(tag)
+        .map(str::to_owned)
+        .collect()
+}
+
+impl Category {
+    pub fn describe(self) -> CapabilityCategory {
+        use openretouch_engine::{Photographic, Region, Retouch, SkinCorrection};
+        let (workflows, schemas, details): (&[_], &[_], _) = match self {
+            Self::Adjustments => (
+                &[
+                    "op apply",
+                    "op list",
+                    "samples match",
+                    "styles",
+                    "op lens-profile",
+                ],
+                &[
+                    "compound-request",
+                    "adjustment",
+                    "photographic",
+                    "match-settings",
+                ],
+                json!({
+                    "operations": variants::<Adjustment>(),
+                    "operators": variants::<Photographic>(),
+                    "local_support": "Use localized for a resolved target, exclusions and hard or soft protections. Verify coverage with masks effective before delivery.",
+                    "geometry": "Coordinates are orientation-corrected source pixels unless a command explicitly specifies the revision grid.",
+                }),
+            ),
+            Self::Regions => (
+                &[
+                    "vision analyze",
+                    "subjects bind-role",
+                    "subjects bind-region",
+                    "masks resolve",
+                    "masks effective",
+                ],
+                &[
+                    "region",
+                    "selection-definition",
+                    "resolve-selection",
+                    "local-mask",
+                    "vision-config",
+                ],
+                json!({
+                    "regions": serde_json::to_value(schema_for!(Region)).expect("schema serializes")["enum"],
+                    "selections": variants::<openretouch_engine::SelectionDefinition>(),
+                    "constraint": "Verify coverage and anatomical laterality on the intended subject. A named role resolves only to an explicit binding.",
+                }),
+            ),
+            Self::Retouch => (
+                &[
+                    "op apply",
+                    "retouch report",
+                    "retouch detect",
+                    "retouch hair",
+                    "retouch propose-contour",
+                    "external prepare",
+                ],
+                &[
+                    "retouch",
+                    "skin-correction",
+                    "contour-reshape",
+                    "external-request",
+                    "patch-application",
+                ],
+                json!({
+                    "tools": variants::<Retouch>(),
+                    "skin_corrections": variants::<SkinCorrection>(),
+                    "qualified_defaults": {"skin_color": "harmonize", "texture": "frequency", "hair": "repair mode strand"},
+                    "constraint": "Review native-scale support and protections before geometry, and inspect donor, repair or alignment evidence when applicable.",
+                }),
+            ),
+            Self::Inspection => (
+                &[
+                    "inspect image",
+                    "inspect compare",
+                    "inspect roi",
+                    "inspect operation",
+                    "inspect contact",
+                    "inspect quality",
+                    "masks effective",
+                    "coords map",
+                    "review batch",
+                    "review inspect",
+                    "review trial",
+                    "review verify",
+                ],
+                &[
+                    "artifact",
+                    "coordinates",
+                    "review-intent",
+                    "review-finding",
+                    "correction-trial-request",
+                ],
+                json!({
+                    "defaults": {"image_long_edge": 1600, "compare_long_edge": 1200, "review_artifacts": "opt in"},
+                    "coordinates": "Use the job and panel mapping for artifact points. Review evidence carries its own source mappings.",
+                }),
+            ),
+            Self::Delivery => (
+                &[
+                    "photos select",
+                    "presets synchronize",
+                    "styles set",
+                    "batch plan",
+                    "batch run",
+                    "batch resume",
+                    "batch photos",
+                    "export",
+                    "jobs verify",
+                    "project clean",
+                ],
+                &[
+                    "collection-selection",
+                    "batch-request",
+                    "export-options",
+                    "export-preset",
+                    "cleanup-plan",
+                ],
+                Value::Null,
+            ),
+            Self::Dependencies => {
+                let runtime = doctor();
+                let vision = openretouch_engine::VisionCapabilities::discover();
+                (
+                    &["doctor", "vision models", "vision check"],
+                    &["vision-config", "raw-settings"],
+                    json!({
+                        "heic": {"dependency": "libheif", "available": runtime.libheif.is_some()},
+                        "raw": {"dependency": "RawTherapee 5.13", "path": runtime.rawtherapee_path},
+                        "semantic_vision": {
+                            "compatible_platform": vision.compatible_platform,
+                            "dependency": "local vision worker, runtimes and model bundle",
+                            "check_installation": "vision check INSTALLATION",
+                        },
+                        "external_processing": "The caller runs the external tool and imports its result.",
+                    }),
+                )
+            }
+        };
+        CapabilityCategory {
+            category: self
+                .to_possible_value()
+                .expect("visible category")
+                .get_name()
+                .to_owned(),
+            workflows,
+            schemas,
+            details,
+        }
+    }
+}
+
+pub fn scope_schema(mut schema: Value, variant: &str) -> Result<Value> {
+    fn collect_refs(value: &Value, refs: &mut BTreeSet<String>) {
+        match value {
+            Value::Object(values) => {
+                if let Some(name) = values
+                    .get("$ref")
+                    .and_then(Value::as_str)
+                    .and_then(|reference| reference.strip_prefix("#/$defs/"))
+                {
+                    refs.insert(name.to_owned());
+                }
+                for child in values.values() {
+                    collect_refs(child, refs);
+                }
+            }
+            Value::Array(values) => {
+                for child in values {
+                    collect_refs(child, refs);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let root = schema.as_object_mut().expect("object schema");
+    for key in ["oneOf", "anyOf"] {
+        let Some(choices) = root.get_mut(key).and_then(Value::as_array_mut) else {
+            continue;
+        };
+        let names: Vec<_> = choices.iter().filter_map(tag).collect();
+        let Some(index) = choices
+            .iter()
+            .position(|choice| tag(choice) == Some(variant))
+        else {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                format!(
+                    "unknown schema variant {variant:?}; available: {}",
+                    names.join(", ")
+                ),
+            ));
+        };
+        let selected = choices.swap_remove(index);
+        *choices = vec![selected];
+        let available = root.remove("$defs").unwrap_or_default();
+        let mut pending = BTreeSet::new();
+        let mut used = serde_json::Map::new();
+        for value in root.values() {
+            collect_refs(value, &mut pending);
+        }
+        while let Some(name) = pending.pop_first() {
+            if !used.contains_key(&name)
+                && let Some(definition) = available.get(&name)
+            {
+                collect_refs(definition, &mut pending);
+                used.insert(name, definition.clone());
+            }
+        }
+        if !used.is_empty() {
+            root.insert("$defs".into(), Value::Object(used));
+        }
+        return Ok(schema);
+    }
+    Err(Error::new(
+        ErrorCode::InvalidArgument,
+        "this schema has no tagged variants",
+    ))
+}
+
+fn tag(value: &Value) -> Option<&str> {
+    value
+        .get("properties")?
+        .as_object()?
+        .values()
+        .find_map(|property| property.get("const").and_then(Value::as_str))
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct Operations {
+    photo_id: Uuid,
+    revision: Uuid,
+    operations: Vec<OperationSummary>,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct OperationSummary {
+    id: Uuid,
+    adjustment: &'static str,
+    enabled: bool,
+    strength: f64,
+    effective_strength: f64,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct OperationDefinition {
+    photo_id: Uuid,
+    revision: Uuid,
+    effective_strength: f64,
+    operation: Operation,
+}
+
+impl Operations {
+    pub fn from_revision(revision: &Revision) -> Self {
+        Self {
+            photo_id: revision.photo_id,
+            revision: revision.id,
+            operations: revision
+                .graph
+                .operations
+                .iter()
+                .map(|op| OperationSummary {
+                    id: op.id,
+                    adjustment: match op.adjustment {
+                        Adjustment::Exposure { .. } => "exposure",
+                        Adjustment::Crop { .. } => "crop",
+                        Adjustment::LensProfile { .. } => "lens_profile",
+                        Adjustment::Geometry { .. } => "geometry",
+                        Adjustment::Photographic { .. } => "photographic",
+                        Adjustment::Retouch { .. } => "retouch",
+                        Adjustment::ExternalPatch { .. } => "external_patch",
+                        Adjustment::Localized { .. } => "localized",
+                    },
+                    enabled: op.enabled,
+                    strength: op.strength,
+                    effective_strength: revision.graph.operation_strength(op),
+                })
+                .collect(),
+        }
+    }
+}
+
+impl OperationDefinition {
+    pub fn from_revision(revision: Revision, id: Uuid) -> Result<Self> {
+        let op = revision
+            .graph
+            .operations
+            .iter()
+            .find(|op| op.id == id)
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::NotFound,
+                    format!("operation {id} was not found in revision {}", revision.id),
+                )
+            })?;
+        Ok(Self {
+            photo_id: revision.photo_id,
+            revision: revision.id,
+            effective_strength: revision.graph.operation_strength(op),
+            operation: op.clone(),
+        })
+    }
+}

@@ -203,3 +203,21 @@ python3 spikes/benchmark/validate_correction.py --cli target/release/openretouch
 ```
 
 [Diagnostic benchmark runner](../spikes/benchmark/validate_correction.py) · [Supplemental fixture sources and licenses](../spikes/benchmark/r18-fixtures.json)
+
+## R21 public workflow audit and replay
+
+A guarded pre-R21 portrait edit returned the complete graph on every add or update. A sequence also required one command per resolved mask and operation, with UUID substitutions between requests. The compound request uses the existing typed selections and edits, validates revision guards together and returns the IDs for later inspection and editing. It saves one revision per edited photo. Partial execution retains successful steps and reports dependencies that failed to resolve.
+
+The capability index previously mixed platform, model and command information. Query a workflow category and a single schema variant for the fields and defaults needed for the current operation. Exact operation lookup and batch receipts avoid repeating full graphs and dependency reports. Full definitions remain available with `--details` or paginated batch photos.
+
+In R18, finding detection, native evidence, acceptance and verification commonly used separate CLI calls. Batch review can now include native evidence and the associated editable definition. Acceptance can recheck the pinned correction in the same call. For an exact unresolved repair mask, the cropped patch selection can start with zero coverage outside the uploaded crop. That removes the separate base-mask mutation. Image preparation and reintegration still use the ordinary external patch APIs.
+
+Compare equivalent licensed assignments with the pre-R21 commit `c94c182` and an R21 build compiled with the same profile. Use a scratch destination. The runner verifies fixture checksums, records raw stdout bytes, wall time, command count and retained image volume, and compares equivalent outputs. It needs Python with Pillow and NumPy, and ImageMagick for the independent external correction.
+
+```sh
+python3 spikes/benchmark/validate_r21.py --before /path/to/pre-r21/openretouch \
+  --cli target/release/openretouch --fixtures target/photographic-fixtures \
+  --output target/r21-replay --fetch
+```
+
+The Linux replay uses manually traced anatomical selections. Running the bundled semantic inference path requires an Apple Silicon Mac and a configured local worker and model installation. Keep licensed source and derived files outside the repository. The replay writes provenance beside the evidence.

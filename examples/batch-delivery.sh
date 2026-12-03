@@ -46,8 +46,7 @@ jq -n --arg dir "$work/outputs" '{
 }' > "$work/batch.json"
 
 run batch plan "$work/batch.json" --dry-run | jq -e '.result.data.photos[].outputs | all(.collision == false)' > /dev/null
-batch=$(run batch plan "$work/batch.json" --request-id delivery | jq -er '.result.data.id')
-run batch run "$batch" > "$work/result.json"
+run batch plan "$work/batch.json" --run --details --request-id delivery > "$work/result.json"
 jq -e '.result.data.status == "completed"' "$work/result.json" > /dev/null
 jq -r '.result.data.photos[].export_jobs[]' "$work/result.json" | while IFS= read -r job; do
     run jobs verify "$job" > /dev/null

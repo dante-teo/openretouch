@@ -60,6 +60,26 @@ pub struct Error {
     pub job_id: Option<uuid::Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub region_state: Option<crate::RegionState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context: Option<Box<ErrorContext>>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, JsonSchema, Serialize)]
+pub struct ErrorContext {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub photo: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_revision: Option<uuid::Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<uuid::Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub step: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub operation: Option<uuid::Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub batch_id: Option<uuid::Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<String>,
 }
 
 impl Error {
@@ -69,7 +89,13 @@ impl Error {
             message: message.into(),
             job_id: None,
             region_state: None,
+            context: None,
         }
+    }
+
+    pub(crate) fn with_context(mut self, update: impl FnOnce(&mut ErrorContext)) -> Self {
+        update(self.context.get_or_insert_with(Box::default));
+        self
     }
 
     pub(crate) fn region(mut self, state: crate::RegionState) -> Self {

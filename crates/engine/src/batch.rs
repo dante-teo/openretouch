@@ -106,7 +106,9 @@ pub struct BatchOutput {
     pub overrides: Option<BatchDeliveryOverride>,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[derive(
+    Clone, Copy, Debug, Deserialize, Eq, JsonSchema, Ord, PartialEq, PartialOrd, Serialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum BatchStatus {
     Pending,
