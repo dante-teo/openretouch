@@ -1,0 +1,38 @@
+name: Verify the published OpenRetouch 0.20.0 Homebrew upgrade
+on:
+  push:
+    branches: [rollout/v0.20.0-homebrew-check]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: macos-26
+    timeout-minutes: 20
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_ANALYTICS: "1"
+    steps:
+      - name: Install OpenRetouch 0.19.0 from the previous tap revision
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          brew tap dante-teo/tap
+          tap="$(brew --repository dante-teo/tap)"
+          git -C "$tap" checkout --detach a76885d4277c4d687710ee9f6ad7099b9599afba
+          brew install dante-teo/tap/openretouch
+          test "$(openretouch --version)" = "openretouch 0.19.0"
+          openretouch --project "$RUNNER_TEMP/upgrade.orp" project create
+      - name: Upgrade through the published tap and run its formula test
+        shell: bash
+        run: |
+          set -euo pipefail
+          tap="$(brew --repository dante-teo/tap)"
+          git -C "$tap" fetch origin main
+          git -C "$tap" checkout --detach FETCH_HEAD
+          brew upgrade dante-teo/tap/openretouch
+          test "$(openretouch --version)" = "openretouch 0.20.0"
+          brew test dante-teo/tap/openretouch
+          openretouch --project "$RUNNER_TEMP/upgrade.orp" project validate
+          openretouch --json schema photographic --variant tone | jq -e '.result.data.oneOf | length == 1'
+          openretouch --json schema compound-request | jq -e '.result.data.properties.targets'
