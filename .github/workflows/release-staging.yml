@@ -1,0 +1,98 @@
+name: Build OpenRetouch v0.20.0
+on:
+  push:
+    branches: [rollout/v0.20.0-build]
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            platform: linux-x86_64
+          - runner: macos-26
+            platform: macos-arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    env:
+      PLATFORM: ${{ matrix.platform }}
+      RAYON_NUM_THREADS: "4"
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 6ca841a5b19c9f78fe9759f9eceef890468124a3
+          persist-credentials: false
+      - name: Verify the source and build platform
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 6ca841a5b19c9f78fe9759f9eceef890468124a3
+          case "$PLATFORM" in
+            macos-arm64)
+              test "$(uname -m)" = arm64
+              brew list --versions libheif || brew install libheif
+              ;;
+            linux-x86_64)
+              test "$(uname -m)" = x86_64
+              getconf GNU_LIBC_VERSION
+              ;;
+          esac
+          rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+          rustc +stable --version
+      - name: Check, test and build
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +stable fmt --all --check
+          cargo +stable clippy --workspace --all-targets --locked -- -D warnings
+          cargo +stable test --workspace --locked
+          cargo +stable build --workspace --release --locked
+      - name: Package and verify the release archives
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist payload previous smoke
+          previous="openretouch-0.19.0-$PLATFORM.tar.gz"
+          gh release download v0.19.0 --repo dante-teo/openretouch --pattern "$previous" --dir previous
+          tar -xzf "previous/$previous" -C payload licenses
+          cp Cargo.lock LICENSE THIRD_PARTY_NOTICES.md target/release/openretouch payload/
+          binary="$PWD/payload/openretouch"
+          if [[ "$PLATFORM" = macos-arm64 ]]; then
+            strip -x "$binary"
+            codesign --force --sign - "$binary"
+            codesign --verify --strict "$binary"
+          else
+            strip "$binary"
+          fi
+          test "$("$binary" --version)" = "openretouch 0.20.0"
+          (
+            cd smoke
+            "$binary" skill install
+            cmp .agents/skills/photo-retoucher/SKILL.md ../skills/photo-retoucher/SKILL.md
+            "$binary" --project test.orp project create
+            "$binary" --project test.orp project validate
+            "$binary" --json capabilities --category adjustments | jq -e '.result.data.category == "adjustments"'
+            "$binary" --json schema photographic --variant tone | jq -e '.result.data.oneOf | length == 1'
+            "$binary" --json schema compound-request | jq -e '.result.data.properties.targets'
+            "$binary" --json doctor > doctor.json
+            jq -e '.status == "ok"' doctor.json
+            if [[ "$PLATFORM" = macos-arm64 ]]; then
+              jq -e '.result.data.libheif != null' doctor.json
+            fi
+          )
+          tar -czf "dist/openretouch-0.20.0-$PLATFORM.tar.gz" -C payload openretouch Cargo.lock LICENSE THIRD_PARTY_NOTICES.md licenses
+          if [[ "$PLATFORM" = macos-arm64 ]]; then
+            cp -R docs examples skills spikes payload/
+            tar -czf dist/openretouch-0.20.0-macos-arm64-homebrew.tar.gz -C payload openretouch docs examples skills spikes Cargo.lock LICENSE THIRD_PARTY_NOTICES.md licenses
+          fi
+          (cd dist && shasum -a 256 ./*.tar.gz)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.platform }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
