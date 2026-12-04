@@ -1,0 +1,57 @@
+name: Verify the published OpenRetouch 1.1.0 Homebrew upgrade
+
+on:
+  push:
+    branches: [rollout/v1.1.0-homebrew-check]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: macos-26
+    timeout-minutes: 20
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_ANALYTICS: "1"
+    steps:
+      - name: Install OpenRetouch 1.0.0 from the previous tap revision
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          brew tap dante-teo/tap
+          tap="$(brew --repository dante-teo/tap)"
+          git -C "$tap" checkout --detach ed42d9e627c12b0850edea502ede173162a47403
+          brew install dante-teo/tap/openretouch
+          test "$(openretouch --version)" = "openretouch 1.0.0"
+          openretouch --project "$RUNNER_TEMP/upgrade.orp" project create
+      - name: Upgrade through the published tap and run its formula test
+        shell: bash
+        run: |
+          set -euo pipefail
+          tap="$(brew --repository dante-teo/tap)"
+          git -C "$tap" fetch origin main
+          git -C "$tap" checkout --detach FETCH_HEAD
+          brew upgrade dante-teo/tap/openretouch
+          test "$(openretouch --version)" = "openretouch 1.1.0"
+          brew test dante-teo/tap/openretouch
+          openretouch --project "$RUNNER_TEMP/upgrade.orp" project validate
+          openretouch --json schema skin-correction --variant glare_reduce |
+            jq -e '.result.data.oneOf[0].properties.type.const == "glare_reduce"'
+          openretouch --json schema revision-trial-request |
+            jq -e '.result.data.properties.reanchor'
+      - name: Verify and run the public standalone Apple Silicon archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          base=https://github.com/dante-teo/openretouch/releases/download/v1.1.0
+          archive=openretouch-1.1.0-macos-arm64.tar.gz
+          curl --fail --silent --show-error --location --retry 3 "$base/$archive" --output "$archive"
+          curl --fail --silent --show-error --location --retry 3 "$base/SHA256SUMS" --output SHA256SUMS
+          awk -v name="$archive" '$2 == name {print}' SHA256SUMS | shasum -a 256 -c
+          mkdir standalone
+          tar -xzf "$archive" -C standalone
+          codesign --verify --strict standalone/openretouch
+          test "$(standalone/openretouch --version)" = "openretouch 1.1.0"
