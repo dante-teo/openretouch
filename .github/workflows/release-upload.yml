@@ -1,0 +1,54 @@
+name: Attach verified OpenRetouch 1.1.0 archives
+
+on:
+  push:
+    branches: [rollout/v1.1.0-upload]
+
+permissions:
+  actions: read
+  contents: write
+
+jobs:
+  upload:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: dante-teo/openretouch
+    steps:
+      - name: Verify the build and attach the release archives
+        shell: bash
+        run: |
+          set -euo pipefail
+          run=47394234119
+          release_sha=9f804631660c36a888b22e8deb6ff7e38984ed91
+          gh run view "$run" --json headSha,conclusion,jobs | jq -e --arg sha "$release_sha" '
+            .headSha == $sha and .conclusion == "success"
+            and (.jobs | length == 2 and all(.conclusion == "success"))'
+          gh release view v1.1.0 --json isDraft,targetCommitish,assets | jq -e --arg sha "$release_sha" '
+            .isDraft and .targetCommitish == $sha and (.assets | length == 0)'
+          gh run download "$run" --name linux-x86_64 --dir dist
+          gh run download "$run" --name macos-arm64 --dir dist
+          cd dist
+          linux=openretouch-1.1.0-linux-x86_64.tar.gz
+          mac=openretouch-1.1.0-macos-arm64.tar.gz
+          brew=openretouch-1.1.0-macos-arm64-homebrew.tar.gz
+          for archive in "$linux" "$mac" "$brew"; do
+            test -s "$archive"
+            tar -tzf "$archive" > manifest
+            grep -Fx openretouch manifest
+            grep -Fx THIRD_PARTY_NOTICES.md manifest
+            grep -Fx LICENSE manifest
+          done
+          mkdir linux-smoke
+          tar -xzf "$linux" -C linux-smoke
+          test "$(linux-smoke/openretouch --version)" = "openretouch 1.1.0"
+          linux-smoke/openretouch --project linux-smoke/smoke.orp project create
+          linux-smoke/openretouch --project linux-smoke/smoke.orp project validate
+          linux-smoke/openretouch --json schema skin-correction --variant glare_reduce |
+            jq -e '.result.data.oneOf[0].properties.type.const == "glare_reduce"'
+          linux-smoke/openretouch --json schema revision-trial-request |
+            jq -e '.result.data.properties.reanchor'
+          sha256sum "$linux" "$mac" "$brew" | tee SHA256SUMS
+          sha256sum -c SHA256SUMS
+          gh release upload v1.1.0 "$linux" "$mac" "$brew" SHA256SUMS
