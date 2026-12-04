@@ -18,8 +18,9 @@ import numpy as np
 import PIL
 from PIL import Image, ImageDraw
 
-from benchlib import (CASES, CORPUS, HERE, RAW_FORMATS, ROOT, VERSION, CLI,
+from benchlib import (CURRENT_CASES as CASES, CORPUS, HERE, RAW_FORMATS, ROOT, VERSION, CLI,
                       CliError, MissingDependency, compare, identity, metric, save, sha, verify_fixture)
+from qualification import SUITES, qualify, required_cases, required_fixtures
 from measure import contact, lab, linear, mask_overlay, pixel_metrics, rgb16, save_rgb
 
 sys.path.insert(0, str(ROOT / "spikes/vision"))
@@ -373,7 +374,7 @@ def edit(source, case, directory, result):
             settings = {"tool": "fixed_frequency", "settings": {
                 "radius": correction["radius"], "smoothing": correction.get("amount", 0.35),
             }}
-        elif settings["tool"] == "frequency":
+        elif settings["tool"] == "frequency" and "radius" in settings["settings"]:
             settings = {**settings, "tool": "fixed_frequency"}
         adjustment = {"type": "retouch", "parameters": settings}
         if local:
@@ -498,17 +499,21 @@ def global_edit(source, case, directory, result):
         source.cli.run("cold-export", "export", source.photo, "--revision", after, "--bits", 16, "-o", cold)
         sample_state = source.cache_entries()
         source.cli.run("warm-export", "export", source.photo, "--revision", after, "--bits", 16, "-o", warm)
+        warm_state = source.cache_entries()
         warm_roi = directory / "warm-native.png"
         source.native("warm-native-64mib", after, case["roi"], warm_roi, {"OPENRETOUCH_MEMORY_MIB": "64"})
         dims = case["roi"][2:]
         exact = np.array_equal(rgb16(warm_roi, dims), rgb16(warm, dims, crop=case["roi"]))
-        warm_state = source.cache_entries()
-        result["references"]["cache"] = {"before_cold": cold_state, "before_warm": sample_state, "after_warm": warm_state}
+        roi_state = source.cache_entries()
+        result["references"]["cache"] = {"before_cold": cold_state, "before_warm": sample_state,
+                                         "after_warm": warm_state, "after_warm_roi": roi_state}
         native_identical = sha(directory / "cold-native.png") == sha(directory / "repeat-native.png")
         for name, value in {"native_repeat_mismatches": int(not native_identical),
                             "warm_roi_mismatches": int(not exact), "export_hash_mismatches": int(sha(cold) != sha(warm)),
-                            "cache_unpopulated": int(not sample_state), "warm_cache_layout_changed":
-                            int(sample_state != warm_state)}.items():
+                            "cache_unpopulated": int(not sample_state),
+                            "warm_cache_layout_changed": int(sample_state != warm_state),
+                            "warm_roi_replaced_cache_entries": int(any(roi_state.get(key) != size
+                                                                        for key, size in warm_state.items()))}.items():
             result["metrics"][name] = metric(value, "correctness", "lower", bounds={"max": 0})
     capture_pixels(source, case, directory, result, after)
 
@@ -548,6 +553,10 @@ def run_case(source, name, case, root, result, args):
     phases = result.pop("timing", []) + [
         event for event in source.cli.events[start:] if event not in source.analysis_events
     ]
+    result["phases"] = [
+        {"name": event["phase"], "status": event.get("status", "unevaluated")}
+        for event in phases
+    ]
     phase_counts = Counter()
     for entry in phases:
         phase = entry["phase"]
@@ -586,7 +595,9 @@ def case_record(case):
 def execute(args):
     cli = Path(shutil.which(args.cli) or args.cli).resolve(strict=True)
     args.fixtures = args.fixtures.resolve()
-    fixtures = CORPUS.keys() if not args.case else dict.fromkeys(CASES[name]["source"] for name in args.case)
+    selected = dict.fromkeys(args.case or required_cases(args.required_suite))
+    fixtures = (required_fixtures(args.required_suite, selected)
+                if not args.case else dict.fromkeys(CASES[name]["source"] for name in selected))
     root = args.output.resolve()
     root.mkdir(parents=True)
     (root / "corpus").mkdir()
@@ -604,7 +615,6 @@ def execute(args):
                "corpus": {}, "cases": {}}
     photos = results["corpus"]
     cases = results["cases"]
-    selected = dict.fromkeys(args.case or CASES)
     for name in selected:
         cases[name] = case_record(CASES[name])
     preview_dir = root / "corpus"
@@ -667,8 +677,12 @@ def execute(args):
     results["summary"] = {"cases": dict(Counter(v["status"] for v in cases.values())),
                           "corpus": dict(Counter(v["status"] for v in photos.values())),
                           "checks": dict(Counter(m["status"] for c in cases.values() for m in c["metrics"].values()))}
+    if args.required_suite:
+        results["qualification"] = qualify(results, args.required_suite)
     path = save(root / "results.json", results)
     print(json.dumps({"results": str(path), **results["summary"]}))
+    if args.required_suite:
+        return int(results["qualification"]["status"] != "evaluated")
     return int(any(item["status"] != "evaluated" for item in [*photos.values(), *cases.values()]))
 
 
@@ -676,6 +690,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     run = commands.add_parser("run", help="execute all cases or repeat --case")
+    run.add_argument("--required-suite", choices=SUITES, help="require all evidence in the named suite")
     run.add_argument("--case", action="append", choices=sorted(CASES))
     run.add_argument("--cli", default="openretouch")
     run.add_argument("--fixtures", type=Path, required=True)
@@ -692,6 +707,7 @@ def main():
     comparison = commands.add_parser("compare", help="compare a run with the immutable v0.3.0 baseline")
     comparison.add_argument("results", type=Path)
     comparison.add_argument("--baseline", type=Path, default=BASELINE)
+    comparison.add_argument("--required-suite", choices=SUITES, help="fail if candidate qualification is incomplete")
     comparison.add_argument("--tolerances", type=Path)
     comparison.add_argument("--output", type=Path, required=True, help="new comparison JSON")
     commands.add_parser("list", help="list the fixed case definitions")
@@ -708,9 +724,13 @@ def main():
         report = compare(baseline, current, read(args.tolerances) if args.tolerances else {})
         report.update(baseline_results=str(args.baseline.resolve()), current_results=str(args.results.resolve()),
                       baseline_evidence_root=baseline["evidence_root"], current_evidence_root=current["evidence_root"])
+        if args.required_suite:
+            report["qualification"] = qualify(current, args.required_suite)
         save(args.output, report)
         summary = Counter(check["status"] for case in report["cases"].values() for check in case["checks"].values())
         print(json.dumps({"comparison": str(args.output.resolve()), "checks": summary}))
+        if args.required_suite and report["qualification"]["status"] != "evaluated":
+            return 1
         return int(bool(summary["regressed"])
                    or any(case["status"] == "regressed" for case in report["cases"].values())
                    or any(photo["baseline"] == "evaluated" and photo["current"] in {"failed", "unsupported"}

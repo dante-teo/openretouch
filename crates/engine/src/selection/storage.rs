@@ -53,7 +53,32 @@ fn hash_mask(bytes: &[u8], width: u32, height: u32) -> String {
         .to_string()
 }
 
-pub(super) fn save(project: &Project, values: &[f32], width: u32, height: u32) -> Result<String> {
+struct FingerprintedWriter<'a> {
+    file: &'a mut File,
+    hash: Option<blake3::Hasher>,
+}
+
+impl Write for FingerprintedWriter<'_> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let written = self.file.write(data)?;
+        if let Some(hash) = &mut self.hash {
+            hash.update(&data[..written]);
+        }
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
+fn save(
+    project: &Project,
+    values: &[f32],
+    width: u32,
+    height: u32,
+    fingerprint: bool,
+) -> Result<(String, Option<blake3::Hash>)> {
     if values.len() != count(width, height)? || values.par_iter().any(|v| !(0.0..=1.0).contains(v))
     {
         return Err(Error::new(
@@ -72,15 +97,23 @@ pub(super) fn save(project: &Project, values: &[f32], width: u32, height: u32) -
     fs::create_dir_all(&directory)?;
     sync_dir(&project.root)?;
     let dest = directory.join(&digest);
+    let mut compressed = None;
     if !dest.exists() {
         let mut temp = crate::storage::staging_file(&directory)?;
-        temp.write_all(MAGIC)?;
-        let mut encoder = ZlibEncoder::new(temp.as_file_mut(), Compression::fast());
+        let mut writer = FingerprintedWriter {
+            file: temp.as_file_mut(),
+            hash: fingerprint.then(blake3::Hasher::new),
+        };
+        writer.write_all(MAGIC)?;
+        let mut encoder = ZlibEncoder::new(writer, Compression::fast());
         encoder.write_all(bytes)?;
-        encoder.finish()?;
+        let hash = encoder.finish()?.hash.map(|hash| hash.finalize());
         temp.as_file().sync_all()?;
         match temp.persist_noclobber(&dest) {
-            Ok(_) => sync_dir(&directory)?,
+            Ok(_) => {
+                sync_dir(&directory)?;
+                compressed = hash;
+            }
             Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error.error.into()),
         }
@@ -88,7 +121,7 @@ pub(super) fn save(project: &Project, values: &[f32], width: u32, height: u32) -
         // Verify preexisting content before reusing the digest.
         drop(load_bytes(project, &digest, width, height)?);
     }
-    Ok(digest)
+    Ok((digest, compressed))
 }
 
 fn read_mask(
@@ -97,7 +130,7 @@ fn read_mask(
     width: u32,
     height: u32,
     buffer: &mut [u8],
-    valid_chunk: impl Fn(&[u8]) -> bool,
+    mut consume: impl FnMut(&[u8]) -> bool,
 ) -> Result<()> {
     let invalid = || {
         Error::new(
@@ -124,10 +157,11 @@ fn read_mask(
     let mut remaining = mask_count(width, height)? * size_of::<f32>();
     let mut hash = mask_hasher(width, height);
     while remaining != 0 {
+        project.check_render_cancellation()?;
         let size = remaining.min(buffer.len());
         let chunk = &mut buffer[..size];
         decoded.read_exact(chunk).map_err(|_| invalid())?;
-        if !valid_chunk(chunk) {
+        if !consume(chunk) {
             return Err(invalid());
         }
         hash.update(chunk);
@@ -142,25 +176,37 @@ fn read_mask(
 }
 
 fn load_bytes(project: &Project, digest: &str, width: u32, height: u32) -> Result<Vec<f32>> {
-    let mut values = vec![0.0; count(width, height)?];
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(count(width, height)?)
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::Unsupported,
+                "could not allocate decoded mask samples",
+            )
+        })?;
+    let mut buffer = [0.0_f32; 16 * 1024];
     read_mask(
         project,
         digest,
         width,
         height,
-        bytemuck::cast_slice_mut(&mut values),
-        |_| true,
+        bytemuck::cast_slice_mut(&mut buffer),
+        |chunk| {
+            let start = values.len();
+            #[cfg(target_endian = "little")]
+            values.extend_from_slice(bytemuck::cast_slice(chunk));
+            #[cfg(target_endian = "big")]
+            values.extend(
+                chunk
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&sample| f32::from_le_bytes(sample)),
+            );
+            values[start..].iter().all(|v| (0.0..=1.0).contains(v))
+        },
     )?;
-    #[cfg(target_endian = "big")]
-    for value in &mut values {
-        *value = f32::from_le_bytes(value.to_ne_bytes());
-    }
-    if values.par_iter().any(|v| !(0.0..=1.0).contains(v)) {
-        return Err(Error::new(
-            ErrorCode::InvalidProject,
-            format!("missing, corrupt or invalid mask asset {digest}"),
-        ));
-    }
     Ok(values)
 }
 
@@ -212,6 +258,51 @@ pub(crate) fn check_photo(mask: &ResolvedMask, photo: &Photo) -> Result<()> {
 
 pub(crate) fn load(project: &Project, mask: &ResolvedMask) -> Result<Vec<f32>> {
     load_bytes(project, &mask.asset_blake3, mask.width, mask.height)
+}
+
+pub(crate) struct MaskSnapshot {
+    asset: String,
+    width: u32,
+    height: u32,
+    values: Vec<f32>,
+}
+
+impl MaskSnapshot {
+    pub(crate) fn bytes(&self) -> u64 {
+        self.values.capacity() as u64 * 4
+    }
+}
+
+fn with_samples<T>(
+    project: &Project,
+    mask: &ResolvedMask,
+    work: impl FnOnce(&[f32]) -> T,
+) -> Result<T> {
+    if project.render_execution.get().is_none() {
+        return Ok(work(&load(project, mask)?));
+    }
+    {
+        let saved = project.render_mask.borrow();
+        if let Some(snapshot) = saved.as_ref()
+            && snapshot.asset == mask.asset_blake3
+            && (snapshot.width, snapshot.height) == (mask.width, mask.height)
+        {
+            return Ok(work(&snapshot.values));
+        }
+    }
+    // Hold at most one mask and drop it before a miss allocates another.
+    project.render_mask.take();
+    let values = crate::render_profile::measure("decode_mask", || load(project, mask))?;
+    let result = work(&values);
+    if values.capacity() as u64 * 4 <= 128 * 1024 * 1024 {
+        project.render_mask.replace(Some(MaskSnapshot {
+            asset: mask.asset_blake3.clone(),
+            width: mask.width,
+            height: mask.height,
+            values,
+        }));
+    }
+    Ok(result)
 }
 
 pub(crate) fn verify_asset(project: &Project, mask: &ResolvedMask) -> Result<()> {
@@ -337,57 +428,87 @@ pub(crate) fn sample_local_at(
     local: &LocalMask,
     (x, y): (u32, u32),
 ) -> Result<Vec<f32>> {
+    sample_local_region(
+        project,
+        geometry,
+        local,
+        PixelRegion {
+            x,
+            y,
+            width: raster.width,
+            height: raster.height,
+        },
+    )
+}
+
+pub(crate) fn sample_local_region(
+    project: &Project,
+    geometry: Geometry,
+    local: &LocalMask,
+    area: PixelRegion,
+) -> Result<Vec<f32>> {
     let target = mask_in(&project.db, local.target)?;
-    resource::check_bytes(
-        36 * raster.pixels.len() as u64 + 4 * u64::from(target.width) * u64::from(target.height),
+    let count = area.width as usize * area.height as usize;
+    project.check_render_bytes(
+        36 * count as u64 + 4 * u64::from(target.width) * u64::from(target.height),
     )?;
     let transform = geometry.pixels_to_source()?;
-    let point = |i| {
+    let at = |data: &[f32], mask: &ResolvedMask, i: usize| {
+        let p = Point {
+            x: (i % area.width as usize + area.x as usize) as f64 + 0.5,
+            y: (i / area.width as usize + area.y as usize) as f64 + 0.5,
+        };
         transform
-            .map(Point {
-                x: (i % raster.width as usize + x as usize) as f64 + 0.5,
-                y: (i / raster.width as usize + y as usize) as f64 + 0.5,
-            })
+            .map(p)
             .and_then(|p| geometry.lens.map_or(Ok(p), |lens| lens.distort(p)))
+            .map_or(0.0, |p| sample(data, mask.width, mask.height, p))
     };
-    let weights = |mask: &ResolvedMask| -> Result<Vec<f32>> {
-        let data = load(project, mask)?;
-        Ok((0..raster.pixels.len())
+
+    let mut out: Vec<_> = with_samples(project, &target, |data| {
+        (0..count)
             .into_par_iter()
-            .map(|i| point(i).map_or(0.0, |p| sample(&data, mask.width, mask.height, p)))
-            .collect())
-    };
-    let mut out = weights(&target)?;
+            .map(|i| at(data, &target, i))
+            .collect()
+    })?;
+    if local.exclusions.is_empty() && local.protections.is_empty() {
+        return Ok(out);
+    }
     let mut blocked = vec![0.0_f32; out.len()];
-    for id in &local.exclusions {
-        let coverage = weights(&mask_in(&project.db, *id)?)?;
-        blocked
-            .par_iter_mut()
-            .zip(coverage)
-            .for_each(|(v, c)| *v = v.max(c));
+    let accumulate = |blocked: &mut [f32], id, map: &(dyn Fn(f32) -> f32 + Sync)| -> Result<()> {
+        project.check_render_cancellation()?;
+        let mask = mask_in(&project.db, id)?;
+        project.check_render_bytes(
+            36 * count as u64 + 4 * u64::from(mask.width) * u64::from(mask.height),
+        )?;
+        with_samples(project, &mask, |data| {
+            blocked
+                .par_iter_mut()
+                .enumerate()
+                .for_each(|(i, v)| *v = v.max(map(at(data, &mask, i))));
+        })
+    };
+    for &id in &local.exclusions {
+        accumulate(&mut blocked, id, &|v| v)?;
     }
-    out.par_iter_mut()
-        .zip(blocked.par_iter_mut())
-        .for_each(|(v, b)| {
-            *v = (*v - *b).max(0.0);
-            *b = 0.0;
-        });
+    if !local.exclusions.is_empty() {
+        out.par_iter_mut()
+            .zip(blocked.par_iter_mut())
+            .for_each(|(v, b)| {
+                *v = (*v - *b).max(0.0);
+                *b = 0.0;
+            });
+    }
     for rule in &local.protections {
-        let coverage = weights(&mask_in(&project.db, rule.mask)?)?;
-        blocked.par_iter_mut().zip(coverage).for_each(|(v, c)| {
-            let c = if rule.mode == ProtectionMode::Hard && c >= 0.5 {
-                1.0
-            } else if rule.mode == ProtectionMode::Hard {
-                0.0
-            } else {
-                c * rule.strength
-            };
-            *v = v.max(c);
-        });
+        accumulate(&mut blocked, rule.mask, &|c| match rule.mode {
+            ProtectionMode::Hard => f32::from(c >= 0.5),
+            ProtectionMode::Soft => c * rule.strength,
+        })?;
     }
-    out.par_iter_mut()
-        .zip(blocked)
-        .for_each(|(v, b)| *v *= 1.0 - b);
+    if !local.protections.is_empty() {
+        out.par_iter_mut()
+            .zip(blocked)
+            .for_each(|(v, b)| *v *= 1.0 - b);
+    }
     Ok(out)
 }
 
@@ -650,6 +771,17 @@ impl Project {
         revision: &Revision,
         command: ResolveSelection,
     ) -> Result<MaskInspection> {
+        self.prepare_selection_asset(photo, revision, command, false)
+            .map(|(selection, _)| selection)
+    }
+
+    pub(crate) fn prepare_selection_asset(
+        &self,
+        photo: &Photo,
+        revision: &Revision,
+        command: ResolveSelection,
+        fingerprint: bool,
+    ) -> Result<(MaskInspection, Option<blake3::Hash>)> {
         let name = match (command.name, command.amend) {
             (Some(name), _) => {
                 if name.trim().is_empty()
@@ -861,7 +993,7 @@ impl Project {
             .cloned()
             .collect();
         let (bounds, nonzero_pixels, mean_coverage) = statistics(&values, width);
-        let asset_blake3 = save(self, &values, width, height)?;
+        let (asset_blake3, compressed) = save(self, &values, width, height, fingerprint)?;
         let (id, version) = match command.amend {
             Some(previous) => (
                 previous.id,
@@ -904,11 +1036,14 @@ impl Project {
                 MaskStatus::Ready
             },
         };
-        Ok(MaskInspection {
-            mask,
-            recipe,
-            stale_dependencies,
-        })
+        Ok((
+            MaskInspection {
+                mask,
+                recipe,
+                stale_dependencies,
+            },
+            compressed,
+        ))
     }
 
     pub fn masks(&self, photo_id: &str) -> Result<Vec<ResolvedMask>> {

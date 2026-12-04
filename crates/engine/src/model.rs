@@ -688,12 +688,21 @@ pub enum OutputFormat {
     Tiff,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreviewFilter {
+    Area,
+}
+
 #[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
 pub struct RenderPlan {
     pub kind: RenderKind,
     pub path: PathBuf,
     pub format: OutputFormat,
     pub quality: u8,
+    /// Absent on legacy jobs, which retain their original bilinear preview.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_filter: Option<PreviewFilter>,
     #[serde(default, skip_serializing_if = "crate::ExportOptions::is_default")]
     pub options: crate::ExportOptions,
 }
@@ -1113,6 +1122,14 @@ pub(crate) fn stages(photo: &Photo, graph: &Graph) -> Result<Vec<Stage>> {
 
 impl Graph {
     pub(crate) fn edit(&mut self, photo: &Photo, source_revision: Uuid, edit: Edit) -> Result<()> {
+        let supplied_adjustment = match &edit {
+            Edit::Add { adjustment, .. } => Some(adjustment),
+            Edit::Update { adjustment, .. } => adjustment.as_ref(),
+            _ => None,
+        };
+        if let Some(Adjustment::ExternalPatch { parameters }) = supplied_adjustment {
+            parameters.blend.validate_luminance_match()?;
+        }
         let locate = |ops: &[Operation], id| {
             ops.iter().position(|op| op.id == id).ok_or_else(|| {
                 Error::new(ErrorCode::NotFound, format!("operation {id} was not found"))

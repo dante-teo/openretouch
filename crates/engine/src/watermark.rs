@@ -356,7 +356,7 @@ pub(crate) fn apply(project: &Project, raster: &mut Raster, watermark: &Watermar
             "watermark positions must fit inside the exported image",
         ));
     }
-    crate::resource::check_bytes(
+    project.check_render_bytes(
         u64::from(raster.width) * u64::from(raster.height) * 16
             + u64::from(box_width) * u64::from(box_height) * 32
             + match &graphic {

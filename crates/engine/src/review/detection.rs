@@ -688,6 +688,44 @@ impl Observations {
     }
 }
 
+fn hard_protection_violations(
+    frame: &Frame,
+    patch: &ReviewPatch,
+    map: impl Fn(u32, u32) -> Option<Point>,
+) -> Vec<Candidate> {
+    if !frame
+        .protections
+        .rules
+        .iter()
+        .any(|(_, rule)| rule.mode == ProtectionMode::Hard)
+    {
+        return Vec::new();
+    }
+    let mut observations = Observations {
+        cells: BTreeMap::new(),
+        stride: 1,
+        tile: 24,
+    };
+    let area = patch.area;
+    for y in area.y..area.y + area.height {
+        for x in area.x..area.x + area.width {
+            let before = frame.input_at(x, y);
+            let after = patch.output.pixels[((y - area.y) * area.width + x - area.x) as usize];
+            if before != after && map(x, y).is_some_and(|point| frame.protections.hard(point)) {
+                observations.record(
+                    ProtectionViolation,
+                    Confirmed,
+                    x,
+                    y,
+                    magnitude(before, after),
+                    &[],
+                );
+            }
+        }
+    }
+    observations.regions()
+}
+
 fn scan_stride(area: PixelRegion) -> u32 {
     let pixels = f64::from(area.width) * f64::from(area.height);
     (pixels / 900_000.0).sqrt().ceil().max(1.0) as u32
@@ -731,6 +769,12 @@ pub(super) fn scan(review: &OperationReview<'_>, intent: Option<IntentMasks<'_>>
                     ),
                 )
             }
+            ProtectionViolation => (
+                Evaluated,
+                Some(
+                    "Compares changed pixels in the rendered operation footprint against hard protection.",
+                ),
+            ),
             ExternalPatchMisalignment => (
                 Evaluated,
                 Some(
@@ -826,9 +870,10 @@ pub(super) fn scan(review: &OperationReview<'_>, intent: Option<IntentMasks<'_>>
                 if check_clipping {
                     clipping_check(&mut samples, (x, y), before, after);
                 }
-                if source.is_some_and(|p| frame.protections.hard(p)) {
-                    samples.record(ProtectionViolation, Confirmed, x, y, change, &[]);
-                } else if check_locality && weight <= 0.0 {
+                if check_locality
+                    && weight <= 0.0
+                    && !source.is_some_and(|p| frame.protections.hard(p))
+                {
                     samples.record(OutsideMaskChange, Confirmed, x, y, change, &[]);
                 }
             } else if weight > MASK_EPSILON {
@@ -896,6 +941,11 @@ pub(super) fn scan(review: &OperationReview<'_>, intent: Option<IntentMasks<'_>>
 
     result.sampled_effect = Some(effect);
     result.candidates = samples.regions();
+    result
+        .candidates
+        .extend(hard_protection_violations(&frame, patch, |x, y| {
+            map_point(geom, transform, point(x, y)).ok()
+        }));
     if covered < 10 {
         result.candidates.retain(|f| f.issue != IncompleteCoverage);
         if intent.as_ref().is_some_and(|i| i.expected.is_some()) {
@@ -1720,4 +1770,77 @@ pub(super) fn alignment_evidence(frame: &Frame, finding: &ReviewFinding, x: u32,
     let a = gradient(frame, x, y, false);
     let b = gradient(frame, x, y, true);
     (a[0] - b[0]).hypot(a[1] - b[1]) * 4.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_single_protected_pixel_between_review_sample_positions() {
+        let area = PixelRegion {
+            x: 1,
+            y: 1,
+            width: 3,
+            height: 3,
+        };
+        let input = Raster {
+            width: 5,
+            height: 5,
+            pixels: vec![[0.0, 0.0, 0.0, 1.0]; 25],
+        };
+        let mut output = Raster {
+            width: 3,
+            height: 3,
+            pixels: vec![[0.0, 0.0, 0.0, 1.0]; 9],
+        };
+        let mut values = vec![0.0; 25];
+        values[11] = 1.0; // (1, 2), skipped by the centered stride-two grid.
+        output.pixels[3] = [0.4, 0.0, 0.0, 1.0];
+        let frame = Frame {
+            input,
+            patch: Some(ReviewPatch {
+                area,
+                output,
+                weights: vec![0.0; 9],
+                alignment: vec![],
+                repair_issues: vec![],
+                limited_regions: vec![],
+                unresolved_repair: None,
+                displacement: None,
+            }),
+            protections: Protections {
+                exclusions: vec![],
+                rules: vec![(
+                    SourceMask {
+                        width: 5,
+                        height: 5,
+                        values,
+                        bounds: None,
+                    },
+                    Protection {
+                        mask: Uuid::nil(),
+                        mode: ProtectionMode::Hard,
+                        strength: 1.0,
+                    },
+                )],
+            },
+            warp: None,
+        };
+        let findings = hard_protection_violations(&frame, frame.patch.as_ref().unwrap(), |x, y| {
+            Some(point(x, y))
+        });
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].issue, ProtectionViolation);
+        assert_eq!(
+            findings[0].region,
+            PixelRegion {
+                x: 1,
+                y: 2,
+                width: 1,
+                height: 1
+            }
+        );
+        assert_eq!(findings[0].measurement.sample_stride, 1);
+    }
 }

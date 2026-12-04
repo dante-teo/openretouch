@@ -355,6 +355,8 @@ fn validate_snapshot(root: &Path, manifest: &PackageManifest) -> Result<()> {
         root: root.to_owned(),
         db,
         _access: Project::lock_access(root, false)?,
+        render_execution: Default::default(),
+        render_mask: Default::default(),
     };
     let schema: u32 = project
         .db

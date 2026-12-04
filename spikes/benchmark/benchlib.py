@@ -34,6 +34,12 @@ CASES["mask-rear-face-rejection"] = {
     "expected": "Return mask_needs_review without creating a mask.",
 }
 
+# The original case definitions are also inputs to the pinned R7/R17
+# comparison scripts. Only current qualification uses these authored updates.
+CURRENT_CASES = CASES.copy()
+for name, recipe in json.loads((HERE / "core-recipes.json").read_text()).items():
+    CURRENT_CASES[name] = CASES[name] | recipe
+
 UA = "OpenRetouch photographic benchmark (github.com/dante-teo/openretouch)"
 
 
@@ -88,6 +94,28 @@ class CliError(RuntimeError):
         super().__init__(error.get("message", str(error)))
 
 
+def parse_receipt(stdout, returncode, phase):
+    try:
+        envelope = json.loads(stdout)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        raise ValueError(f"{phase} returned malformed JSON (exit {returncode})") from None
+    if not isinstance(envelope, dict) or envelope.get("schema_version") != VERSION:
+        raise ValueError(f"{phase} returned an invalid protocol envelope")
+    if returncode:
+        error = envelope.get("error")
+        if (envelope.get("status") != "error" or "result" in envelope
+                or not isinstance(error, dict) or not isinstance(error.get("code"), str)
+                or not isinstance(error.get("message"), str)):
+            raise ValueError(f"{phase} exited {returncode} without a valid error receipt")
+    else:
+        result = envelope.get("result")
+        if (envelope.get("status") != "ok" or "error" in envelope
+                or not isinstance(result, dict) or not isinstance(result.get("kind"), str)
+                or "data" not in result or result["data"] is None):
+            raise ValueError(f"{phase} returned an invalid success receipt")
+    return envelope
+
+
 class CLI:
     def __init__(self, executable, project, env):
         self.executable = executable
@@ -105,25 +133,30 @@ class CLI:
         if not shutil.which("time"):
             wrapper = []
         start = perf_counter()
-        proc = subprocess.run([*wrapper, *command], text=True, capture_output=True,
-                              env=self.env | (env or {}), timeout=timeout)
-        rss = re.search(rss_pattern, proc.stderr, re.MULTILINE)
-        entry = {"phase": phase, "seconds": round(perf_counter() - start, 6),
-                 "peak_rss_bytes": int(rss[1]) * scale if rss else None,
-                 "stdout_bytes": len(proc.stdout.encode("utf-8"))}
+        entry = {"phase": phase, "status": "failed", "peak_rss_bytes": None, "stdout_bytes": 0}
         self.events.append(entry)
         try:
-            envelope = json.loads(proc.stdout)
-        except json.JSONDecodeError:
-            raise RuntimeError(f"{phase} returned no JSON (exit {proc.returncode}): {proc.stderr[-1200:]}") from None
+            proc = subprocess.run([*wrapper, *command], text=True, capture_output=True,
+                                  env=self.env | (env or {}), timeout=timeout)
+        finally:
+            entry["seconds"] = round(perf_counter() - start, 6)
+        rss = re.search(rss_pattern, proc.stderr, re.MULTILINE)
+        entry.update(exit_status=proc.returncode, peak_rss_bytes=int(rss[1]) * scale if rss else None,
+                     stdout_bytes=len(proc.stdout.encode("utf-8")))
+        try:
+            envelope = parse_receipt(proc.stdout, proc.returncode, phase)
+        except ValueError as error:
+            raise RuntimeError(f"{error}: {proc.stderr[-1200:]}") from error
         entry["receipt"] = save(self.directory / f"{len(self.events):03d}-{phase}.json", envelope)
         if proc.returncode:
             error = envelope["error"]
             if error["code"] == expect_error:
+                entry["status"] = "evaluated"
                 return error
             raise CliError(error)
         if expect_error:
             raise ValueError(f"{phase} succeeded, expected {expect_error}")
+        entry["status"] = "evaluated"
         return envelope["result"]["data"]
 
     def request(self, phase, args, data, *options, **kwargs):

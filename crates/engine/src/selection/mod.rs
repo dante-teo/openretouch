@@ -11,8 +11,9 @@ use uuid::Uuid;
 use crate::{CoordinateSystem, Error, ErrorCode, PixelRegion, Point, Rect, Result, Selection};
 
 pub(crate) use storage::{
-    boundary_signal, check_local, check_photo, load, mask_in, mask_mapping, recipe_in, sample,
-    sample_local, sample_local_at, statistics, validate_local_refs, verify_asset,
+    MaskSnapshot, boundary_signal, check_local, check_photo, load, mask_in, mask_mapping,
+    recipe_in, sample, sample_local, sample_local_at, sample_local_region, statistics,
+    validate_local_refs, verify_asset,
 };
 pub(crate) use storage::{named_mask_in, store_selection};
 

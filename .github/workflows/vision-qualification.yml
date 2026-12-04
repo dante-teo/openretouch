@@ -1,0 +1,61 @@
+name: Apple Silicon vision qualification
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  vision:
+    runs-on: macos-15
+    env:
+      LITERT_NO_DOWNLOAD: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Prepare pinned dependencies
+        run: |
+          test "$(uname -m)" = arm64
+          rustup default stable
+          rustup component add rustfmt clippy
+          brew install imagemagick
+          python3 -m pip install -r spikes/benchmark/requirements.txt 'mediapipe==0.10.35' 'onnxruntime==1.24.4'
+          mkdir -p target
+          bash spikes/vision/fetch-models.sh target/vision-models
+          echo "LITERT_LIB_DIR=$PWD/target/vision-models/litert" >> "$GITHUB_ENV"
+      - run: cargo fmt --manifest-path crates/vision/Cargo.toml --all --check
+      - run: cargo clippy --manifest-path crates/vision/Cargo.toml --all-targets --locked -- -D warnings
+      - run: cargo build --manifest-path crates/vision/Cargo.toml --release --locked
+      - run: cargo test --manifest-path crates/vision/Cargo.toml --locked
+      - name: Qualify required vision cases
+        run: |
+          cargo build --release --locked
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          import site
+
+          root = Path.cwd()
+          site_packages = Path(site.getsitepackages()[0])
+          models = root / 'target/vision-models'
+          settings = {
+              'worker': root / 'crates/vision/target/release/openretouch-vision',
+              'models': models / 'models',
+              'litert': models / 'litert/libLiteRt.dylib',
+              'onnx': site_packages / 'onnxruntime/capi/libonnxruntime.1.24.4.dylib',
+              'mediapipe': site_packages / 'mediapipe/tasks/c/libmediapipe.dylib',
+              'provider': 'cpu',
+          }
+          (root / 'target/vision-config.json').write_text(json.dumps(settings, default=str))
+          PY
+          python3 spikes/benchmark/benchmark.py run --required-suite vision \
+            --cli target/release/openretouch --vision-config target/vision-config.json \
+            --fixtures target/photographic-fixtures --fetch --output target/vision-qualification
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: vision-qualification
+          path: target/vision-qualification/results.json

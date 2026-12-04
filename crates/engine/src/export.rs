@@ -880,13 +880,13 @@ fn tiff_error(err: tiff::TiffError) -> Error {
     Error::new(ErrorCode::InvalidImage, format!("TIFF: {err}"))
 }
 
-struct StagedOutput<'a> {
-    file: &'a mut File,
+struct StagedOutput<'a, W> {
+    file: &'a mut W,
     position: u64,
     limit: u64,
 }
 
-impl Write for StagedOutput<'_> {
+impl<W: Write> Write for StagedOutput<'_, W> {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
         if self.position.saturating_add(data.len() as u64) > self.limit {
             return Err(io::Error::other(format!(
@@ -904,7 +904,7 @@ impl Write for StagedOutput<'_> {
     }
 }
 
-impl Seek for StagedOutput<'_> {
+impl<W: Seek> Seek for StagedOutput<'_, W> {
     fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
         self.position = self.file.seek(position)?;
         Ok(self.position)
@@ -912,7 +912,7 @@ impl Seek for StagedOutput<'_> {
 }
 
 fn tiff<C: colortype::ColorType>(
-    destination: &mut BufWriter<StagedOutput<'_>>,
+    destination: &mut (impl Write + Seek),
     raster: &Raster,
     metadata: &Metadata,
     icc: &[u8],
@@ -1039,16 +1039,11 @@ fn sample16(v: f32) -> u16 {
     (v * 65535.0).round() as u16
 }
 
-pub(crate) fn encode(
+pub(crate) fn workspace_bytes(
     raster: &Raster,
     format: OutputFormat,
-    quality: u8,
     options: &ExportOptions,
-    metadata: &Metadata,
-    icc: &[u8],
-    file: &mut File,
-) -> Result<()> {
-    let bits = options.bits(format)?;
+) -> u64 {
     let streaming = format == OutputFormat::Png
         || format == OutputFormat::Tiff
             && options
@@ -1056,11 +1051,24 @@ pub(crate) fn encode(
                 .unwrap_or(TiffCompression::Uncompressed)
                 == TiffCompression::Uncompressed;
     let pixels = raster.pixels.len() as u64;
-    crate::resource::check_bytes(if streaming {
+    if streaming {
         pixels * 16 + pixels.min(PNG_BLOCK_PIXELS as u64) * 32
     } else {
         pixels * 32
-    })?;
+    }
+}
+
+pub(crate) fn encode(
+    raster: &Raster,
+    format: OutputFormat,
+    quality: u8,
+    options: &ExportOptions,
+    metadata: &Metadata,
+    icc: &[u8],
+    file: &mut (impl Write + Seek),
+) -> Result<()> {
+    let bits = options.bits(format)?;
+    crate::resource::check_bytes(workspace_bytes(raster, format, options))?;
     if raster
         .pixels
         .par_iter()

@@ -1,0 +1,30 @@
+name: Core photographic qualification
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  qualify:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: rustup default stable
+      - run: brew install imagemagick
+      - run: python3 -m pip install -r spikes/benchmark/requirements.txt
+      - run: cargo build --workspace --release --locked
+      - name: Run the required core cases
+        run: |
+          python3 spikes/benchmark/benchmark.py run --required-suite core \
+            --cli target/release/openretouch --fixtures target/photographic-fixtures \
+            --fetch --output target/photographic-qualification
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: photographic-qualification
+          path: target/photographic-qualification/results.json

@@ -20,6 +20,7 @@ pub(crate) type Pixel = [f32; 4];
 pub(crate) type CmsTransform<const N: usize> =
     Transform<[f32; N], [f32; 3], GlobalContext, DisallowCache>;
 
+#[derive(Clone)]
 pub(crate) struct Raster {
     pub width: u32,
     pub height: u32,
@@ -216,7 +217,7 @@ pub(crate) fn decode_jpeg_region(file: &mut File, roi: PixelRegion) -> Result<Ra
 
 fn decode_with_region(file: &mut File, roi: Option<PixelRegion>) -> Result<(SourceInfo, Raster)> {
     if crate::heif::matches(file)? {
-        return crate::heif::decode(file);
+        return crate::render_profile::measure("decode_heif", || crate::heif::decode(file));
     }
     file.rewind()?;
     let reader = ImageReader::new(BufReader::new(file.try_clone()?)).with_guessed_format()?;
@@ -287,7 +288,8 @@ fn decode_with_region(file: &mut File, roi: Option<PixelRegion>) -> Result<(Sour
             "CMYK TIFF is unsupported",
         ));
     }
-    let mut image = DynamicImage::from_decoder(decoder)?;
+    let mut image =
+        crate::render_profile::measure("decode_samples", || DynamicImage::from_decoder(decoder))?;
     image.apply_orientation(orientation);
     let (width, height) = (image.width(), image.height());
     let (associated, icc) = if format == ImageFormat::Tiff {
@@ -323,13 +325,17 @@ fn decode_with_region(file: &mut File, roi: Option<PixelRegion>) -> Result<(Sour
         image = image.crop_imm(roi.x, roi.y, roi.width, roi.height);
     }
     let (raster_width, raster_height) = (image.width(), image.height());
-    let mut pixels: Vec<Pixel> = bytemuck::allocation::cast_vec(image.into_rgba32f().into_raw());
-    interpret_pixels(
-        &mut pixels,
-        associated,
-        profile.as_ref(),
-        !color.has_color(),
-    )?;
+    let pixels = crate::render_profile::measure("input_color", || {
+        let mut pixels: Vec<Pixel> =
+            bytemuck::allocation::cast_vec(image.into_rgba32f().into_raw());
+        interpret_pixels(
+            &mut pixels,
+            associated,
+            profile.as_ref(),
+            !color.has_color(),
+        )?;
+        Ok::<_, Error>(pixels)
+    })?;
     let description = profile.as_ref().and_then(profile_description);
     Ok((
         SourceInfo {

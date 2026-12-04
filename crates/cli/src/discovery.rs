@@ -1,11 +1,152 @@
 use std::collections::BTreeSet;
 
-use clap::ValueEnum;
-use openretouch_engine::{Adjustment, Error, ErrorCode, Operation, Result, Revision, doctor};
+use clap::{CommandFactory, ValueEnum};
+use openretouch_engine::{
+    Adjustment, Error, ErrorCode, Operation, Result, Revision, VisionCapabilities, doctor,
+};
 use schemars::{JsonSchema, schema_for};
 use serde::Serialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
+
+use crate::{commands::Cli, protocol::Response};
+
+#[derive(Serialize, JsonSchema)]
+pub(crate) struct Capabilities {
+    protocol: u32,
+    pub(crate) commands: Vec<String>,
+    pub(crate) supported: Vec<&'static str>,
+    pub(crate) unsupported: Vec<&'static str>,
+    pub(crate) optional_features: Vec<&'static str>,
+    optional_vision: VisionCapabilities,
+}
+
+fn capabilities() -> Capabilities {
+    let commands = Cli::command()
+        .get_subcommands()
+        .map(|command| command.get_name().to_owned())
+        .collect();
+    Capabilities {
+        protocol: crate::protocol::PROTOCOL,
+        commands,
+        optional_features: vec![
+            "semantic_segmentation",
+            "subject_detection",
+            "face_landmarks",
+            "pose_landmarks",
+            "sam2",
+        ],
+        optional_vision: VisionCapabilities::discover(),
+        supported: vec![
+            "skill_install",
+            "jpeg_import",
+            "png_import",
+            "tiff_import",
+            "heic_import",
+            "raw_import",
+            "raw_development",
+            "jpeg_export",
+            "png_export",
+            "tiff_export",
+            "output_profiles",
+            "metadata_policies",
+            "geometry",
+            "lens_profile",
+            "references",
+            "color_sampling",
+            "reference_matching",
+            "presets",
+            "semantic_preset_sync",
+            "style_groups",
+            "style_strength_comparison",
+            "persistent_soft_masks",
+            "localized_adjustments",
+            "mask_protection",
+            "mask_inspection",
+            "mask_algebra",
+            "native_mask_boundary_refinement",
+            "cropped_mask_patches",
+            "source_color_selections",
+            "operation_comparison",
+            "clipping_visualization",
+            "icc",
+            "exposure",
+            "photographic_adjustments",
+            "curves",
+            "color_grading",
+            "crop",
+            "roi",
+            "comparison",
+            "contact_sheet",
+            "batch_visual_review",
+            "correction_trials",
+            "incremental_review_verification",
+            "history",
+            "jobs",
+            "export_verification",
+            "export_presets",
+            "collection_selection",
+            "batch_recipes",
+            "export_resize",
+            "jpeg_subsampling",
+            "watermark_presets",
+            "portable_project_directories",
+            "operation_migration",
+            "current_revision_packages",
+            "mapped_reshape_recipes",
+            "healing",
+            "classical_inpainting",
+            "cloning",
+            "skin_retouching",
+            "spatial_skin_harmonization",
+            "frequency_separation",
+            "dodge_and_burn",
+            "liquify",
+            "constrained_liquify",
+            "contour_proposals",
+            "retouch_evidence",
+            "blemish_review",
+            "flyaway_review",
+            "strand_repair",
+            "semantic_upper_arm_reshape",
+            "semantic_face_reshape",
+            "semantic_waist_reshape",
+            "semantic_leg_reshape",
+            "semantic_retouch_presets",
+            "external_patch_integration",
+            "external_patch_registration",
+            "project_storage_management",
+        ],
+        unsupported: vec!["generative_editing", "project_archive", "gui"],
+    }
+}
+
+pub(crate) fn discover(
+    feature: Option<String>,
+    category: Option<Category>,
+    details: bool,
+) -> Result<Response> {
+    match (feature, category, details) {
+        (None, Some(category), _) => Ok(Response::CapabilityCategory(category.describe())),
+        (None, _, true) => Ok(Response::Capabilities(capabilities())),
+        (None, _, _) => Ok(Response::CapabilityIndex(CapabilityIndex::new())),
+        (Some(feature), _, _) => {
+            let capabilities = capabilities();
+            if capabilities.supported.contains(&feature.as_str()) {
+                Ok(Response::Supported(feature))
+            } else if capabilities.optional_features.contains(&feature.as_str())
+                && capabilities.optional_vision.compatible_platform
+            {
+                Ok(Response::VisionModels(capabilities.optional_vision))
+            } else {
+                Err(Error::new(
+                    ErrorCode::Unsupported,
+                    format!("capability {feature} is unavailable"),
+                ))
+            }
+        }
+    }
+}
 
 #[derive(Clone, Copy, ValueEnum)]
 pub enum Category {

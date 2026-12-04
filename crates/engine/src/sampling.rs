@@ -249,21 +249,100 @@ fn distribution(values: &mut [f32]) -> Distribution {
     let standard_deviation = (squares / values.len() as f64 - mean * mean)
         .max(0.0)
         .sqrt();
-    values.par_sort_unstable_by(f32::total_cmp);
-    let percentile = |q: f64| {
-        let index = q * (values.len() - 1) as f64;
-        let (a, b) = (
-            values[index.floor() as usize],
-            values[index.ceil() as usize],
-        );
+    let indices = [0.05, 0.5, 0.95].map(|q| q * (values.len() - 1) as f64);
+    let mut ranks = [0; 6];
+    for (pair, index) in ranks.as_chunks_mut::<2>().0.iter_mut().zip(indices) {
+        *pair = [index.floor() as usize, index.ceil() as usize];
+    }
+    ranks.sort_unstable();
+
+    // Each selection leaves larger ranks in the remaining tail. Small populations can
+    // request the same rank for several quantiles, so retain the last selected value.
+    let mut tail = values;
+    let mut first_rank = 0;
+    let mut last = 0.0;
+    let selected = ranks.map(|rank| {
+        if rank >= first_rank {
+            let (_, value, rest) =
+                std::mem::take(&mut tail).select_nth_unstable_by(rank - first_rank, f32::total_cmp);
+            last = *value;
+            tail = rest;
+            first_rank = rank + 1;
+        }
+        last
+    });
+    let at = |rank| selected[ranks.partition_point(|&candidate| candidate < rank)];
+    let [p05, median, p95] = indices.map(|index| {
+        let (a, b) = (at(index.floor() as usize), at(index.ceil() as usize));
         (f64::from(a) + f64::from(b - a) * index.fract()) as f32
-    };
+    });
     Distribution {
         mean,
-        p05: percentile(0.05),
-        median: percentile(0.5),
-        p95: percentile(0.95),
+        p05,
+        median,
+        p95,
         standard_deviation,
+    }
+}
+
+#[cfg(test)]
+mod statistics_tests {
+    use super::*;
+
+    #[test]
+    fn exact_quantiles_keep_the_sort_based_order_and_interpolation() {
+        let mut many: Vec<_> = (0..129).map(|i| ((i * 53) % 37) as f32 - 20.0).collect();
+        many.extend([0.0, -0.0, f32::MAX, f32::MIN]);
+        for mut sample in [
+            vec![-0.0],
+            vec![0.0, -0.0],
+            vec![f32::MIN, f32::MAX],
+            vec![3.0, 2.0, 2.0, 1.0],
+            vec![2.0, 3.0, -4.0, 0.0, -0.0],
+            many,
+        ] {
+            let measured = distribution(&mut sample);
+            sample.sort_unstable_by(f32::total_cmp);
+            let reference = [0.05, 0.5, 0.95].map(|quantile| {
+                let rank = quantile * (sample.len() - 1) as f64;
+                let a = sample[rank.floor() as usize];
+                let b = sample[rank.ceil() as usize];
+                ((f64::from(a) + f64::from(b - a) * rank.fract()) as f32).to_bits()
+            });
+            assert_eq!(
+                [measured.p05, measured.median, measured.p95].map(f32::to_bits),
+                reference
+            );
+        }
+    }
+
+    #[test]
+    fn masked_statistics_only_use_selected_nontransparent_samples() {
+        let raster = Raster {
+            width: 4,
+            height: 1,
+            pixels: [
+                [0.0, 0.0, 0.0, 0.0],
+                [0.25, 0.5, 1.0, 0.5],
+                [-1.0, 1.0, 3.0, 1.0],
+                [3.0, 3.0, 3.0, 1.0],
+            ]
+            .to_vec(),
+        };
+        let region = SampleRegion::Mask {
+            mask: Mask::Raster {
+                width: 4,
+                height: 1,
+                values: vec![1.0, 1.0, 1.0, 0.0],
+            },
+        };
+        let statistics = stats(&raster, &region, SampleSpace::LinearRec2020, None).unwrap();
+        assert_eq!(statistics.selected_pixels, 3);
+        assert_eq!(statistics.opaque_or_translucent_pixels, 2);
+        assert_eq!(
+            statistics.channels.map(|channel| channel.median),
+            [-0.25, 1.0, 2.5]
+        );
     }
 }
 
@@ -328,8 +407,16 @@ fn stats(
     let skin_bytes = skin
         .as_ref()
         .map_or(0, |_| 12 * count.min(MAX_MASKED_SKIN_SAMPLES as u64));
-    crate::resource::check_bytes(16 * raster.pixels.len() as u64 + 20 * count + skin_bytes)?;
-    let mut values = Vec::with_capacity(count as usize);
+    crate::resource::check_bytes(16 * raster.pixels.len() as u64 + 16 * count + skin_bytes)?;
+    let mut values: [Vec<f32>; 4] = std::array::from_fn(|_| Vec::new());
+    for channel in &mut values {
+        channel.try_reserve_exact(count as usize).map_err(|_| {
+            Error::new(
+                ErrorCode::Unsupported,
+                "could not allocate exact color statistics workspace",
+            )
+        })?;
+    }
     let mut histogram = vec![0; 256];
     let (mut selected, mut shadow, mut highlight, mut below, mut above) = (0, 0, 0, 0, 0);
     let mut lab_sum = [0.0; 3];
@@ -378,24 +465,20 @@ fn stats(
             let (s, h) = clipping(rgb);
             shadow += u64::from(s);
             highlight += u64::from(h);
-            values.push([channels[0], channels[1], channels[2], y]);
+            for (axis, value) in values.iter_mut().zip(channels.into_iter().chain([y])) {
+                axis.push(value);
+            }
         }
     }
-    if values.is_empty() {
+    if values[0].is_empty() {
         return Err(Error::new(
             ErrorCode::InvalidArgument,
             "sample has no covered nontransparent pixels",
         ));
     }
-    let mut scratch = Vec::with_capacity(values.len());
-    let mut axis = |i| {
-        scratch.clear();
-        scratch.extend(values.iter().map(|value| value[i]));
-        distribution(&mut scratch)
-    };
-    let channels = [axis(0), axis(1), axis(2)];
-    let luminance = axis(3);
-    let included = values.len() as u64;
+    let included = values[0].len() as u64;
+    let [red, green, blue, luminance] = values.each_mut().map(|axis| distribution(axis));
+    let channels = [red, green, blue];
     let average_oklab = lab_sum.map(|sum| sum / included as f64);
     let [_, a, b] = average_oklab;
     let chroma = a.hypot(b);

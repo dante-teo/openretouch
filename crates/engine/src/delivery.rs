@@ -1,11 +1,13 @@
+use std::borrow::Cow;
+
 use rayon::prelude::*;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Error, ErrorCode, Homography, Mapping, Rect, Result,
+    Error, ErrorCode, Homography, Mapping, Project, Rect, Result,
     color::{Pixel, Raster},
-    pipeline, resource,
+    pipeline,
 };
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, JsonSchema, PartialEq, Serialize)]
@@ -126,7 +128,8 @@ fn mix(taps: &[(usize, f32)], at: impl Fn(usize) -> Pixel) -> Pixel {
 }
 
 fn resample(
-    raster: Raster,
+    project: &Project,
+    raster: Cow<'_, Raster>,
     window: Rect,
     target: (u32, u32),
     filter: ExportResample,
@@ -136,7 +139,12 @@ fn resample(
     let output = u64::from(width) * u64::from(height);
     let original = u64::from(raster.width) * u64::from(raster.height);
     let filter_bytes = u64::from(width + height + raster.width + raster.height) * 144;
-    resource::check_bytes((intermediate + original.max(output)) * 16 + filter_bytes)?;
+    let extra = match &raster {
+        Cow::Owned(_) => original.max(output),
+        // The caller accounts for the shared original throughout the delivery.
+        Cow::Borrowed(_) => output,
+    };
+    project.check_render_bytes((intermediate + extra) * 16 + filter_bytes)?;
     let x = taps(raster.width, width, window.x, window.width, filter);
     let y = taps(raster.height, height, window.y, window.height, filter);
     let mut horizontal = vec![[0.0; 4]; intermediate as usize];
@@ -150,6 +158,7 @@ fn resample(
             }
         });
     drop(raster);
+    project.check_render_cancellation()?;
     let mut pixels = vec![[0.0; 4]; output as usize];
     pixels
         .par_chunks_exact_mut(width as usize)
@@ -205,11 +214,12 @@ fn update_mapping(mapping: &mut Mapping, prior: Rect, window: Rect, panel: Rect)
     Ok(())
 }
 
-pub(crate) fn resize(
-    raster: Raster,
+pub(crate) fn resize<'a>(
+    project: &Project,
+    raster: Cow<'a, Raster>,
     settings: &ExportResize,
     mapping: &mut Mapping,
-) -> Result<Raster> {
+) -> Result<Cow<'a, Raster>> {
     let mut window = Rect::image(raster.width, raster.height);
     let original = window;
     let mut scale = if settings.width.is_some() || settings.height.is_some() {
@@ -260,7 +270,7 @@ pub(crate) fn resize(
     let scaled = if target == (raster.width, raster.height) && window == original {
         raster
     } else {
-        resample(raster, window, target, settings.filter)?
+        Cow::Owned(resample(project, raster, window, target, settings.filter)?)
     };
     if settings.mode == ResizeMode::Pad {
         let width = settings.width.expect("validated pad width");
@@ -268,9 +278,11 @@ pub(crate) fn resize(
         pipeline::check_size(width, height)?;
         let x = (width - scaled.width) / 2;
         let y = (height - scaled.height) / 2;
-        resource::check_bytes(
-            16 * (u64::from(width) * u64::from(height) + u64::from(target.0) * u64::from(target.1)),
-        )?;
+        let scaled_pixels = match &scaled {
+            Cow::Owned(scaled) => scaled.pixels.len() as u64,
+            Cow::Borrowed(_) => 0,
+        };
+        project.check_render_bytes(16 * (u64::from(width) * u64::from(height) + scaled_pixels))?;
         let mut canvas = Raster {
             width,
             height,
@@ -287,7 +299,7 @@ pub(crate) fn resize(
                 ..Rect::image(target.0, target.1)
             },
         )?;
-        Ok(canvas)
+        Ok(Cow::Owned(canvas))
     } else {
         update_mapping(mapping, original, window, Rect::image(target.0, target.1))?;
         Ok(scaled)

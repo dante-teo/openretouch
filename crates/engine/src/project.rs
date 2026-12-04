@@ -1,6 +1,6 @@
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, Seek},
+    io::{self, Read, Seek},
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -75,6 +75,8 @@ pub struct Project {
     pub(crate) root: PathBuf,
     pub(crate) db: Connection,
     pub(crate) _access: Option<File>,
+    pub(crate) render_execution: std::cell::Cell<Option<crate::render::RenderExecution>>,
+    pub(crate) render_mask: std::cell::RefCell<Option<crate::selection::MaskSnapshot>>,
 }
 
 pub(crate) fn now() -> i64 {
@@ -773,6 +775,8 @@ impl Project {
             root,
             db,
             _access: access,
+            render_execution: Default::default(),
+            render_mask: Default::default(),
         })
     }
 
@@ -1038,6 +1042,28 @@ impl Project {
         })
     }
 
+    pub(crate) fn hash_render_file(&self, file: &mut File) -> Result<String> {
+        if self.render_execution.get().is_none() {
+            return hash_file(file);
+        }
+        file.rewind()?;
+        let mut hash = blake3::Hasher::new();
+        let mut buffer = [0; 64 * 1024];
+        loop {
+            self.check_render_cancellation()?;
+            match file.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(bytes) => {
+                    hash.update(&buffer[..bytes]);
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        file.rewind()?;
+        Ok(hash.finalize().to_hex().to_string())
+    }
+
     pub(crate) fn open_verified_source(&self, photo: &Photo) -> Result<File> {
         let source = match photo.mode {
             ImportMode::Copy => {
@@ -1068,7 +1094,10 @@ impl Project {
                 e.into()
             }
         })?;
-        if hash_file(&mut file)? != photo.asset_hash {
+        if crate::render_profile::measure("source_verification", || {
+            self.hash_render_file(&mut file)
+        })? != photo.asset_hash
+        {
             return Err(modified("no longer has the imported content"));
         }
         Ok(file)
@@ -1098,7 +1127,10 @@ impl Project {
         let result = if let Some(development) = development {
             let mut tiff = self.open_development(photo, development)?;
             let result = read(&mut tiff)?;
-            if hash_file(&mut tiff)? != development.tiff_blake3 {
+            if crate::render_profile::measure("source_verification", || {
+                self.hash_render_file(&mut tiff)
+            })? != development.tiff_blake3
+            {
                 return Err(Error::new(
                     ErrorCode::InvalidProject,
                     "RAW development changed while reading",
@@ -1108,7 +1140,10 @@ impl Project {
         } else {
             read(original)?
         };
-        if hash_file(original)? != photo.asset_hash {
+        if crate::render_profile::measure("source_verification", || {
+            self.hash_render_file(original)
+        })? != photo.asset_hash
+        {
             return Err(Error::new(
                 ErrorCode::SourceModified,
                 "source changed while reading",
@@ -1399,6 +1434,35 @@ impl Project {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reference_mutation_during_a_read_is_detected_through_a_writable_alias() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("alias.orp");
+        Project::create(&root, None).unwrap();
+        let mut project = Project::open(&root).unwrap();
+        let source = dir.path().join("source.png");
+        let alias = dir.path().join("alias.png");
+        image::RgbImage::new(8, 9).save(&source).unwrap();
+        fs::hard_link(&source, &alias).unwrap();
+        let photo = project
+            .import(&[source], ImportMode::Reference, None)
+            .unwrap()
+            .remove(0);
+        let mut original = project.open_verified_source(&photo).unwrap();
+        let error = project
+            .read_photo_source(&photo, &mut original, None, |file| {
+                color::decode(file)?;
+                image::RgbImage::from_pixel(8, 9, image::Rgb([40, 20, 30])).save(&alias)?;
+                Ok(())
+            })
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::SourceModified);
+        assert_eq!(
+            project.open_verified_source(&photo).unwrap_err().code,
+            ErrorCode::SourceModified
+        );
+    }
 
     #[test]
     fn migrates_v1_and_reopens_after_move() {

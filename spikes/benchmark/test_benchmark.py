@@ -40,8 +40,8 @@ class HarmonizationValidationTests(unittest.TestCase):
 class CaseReportingTests(unittest.TestCase):
     def test_failed_warm_analysis_keeps_the_failed_case_and_cli_receipts(self):
         replies = [{"current_revision": "original"}, {"id": "installation"}, {"id": "analysis"}]
-        commands = [CompletedProcess([], 0, json.dumps({"result": {"data": reply}}), "") for reply in replies]
-        commands.append(CompletedProcess([], 1, '{"error":{"code":"inference","message":"worker failed"}}', ""))
+        commands = [CompletedProcess([], 0, json.dumps({"schema_version": 1, "status": "ok", "result": {"kind": "test", "data": reply}}), "") for reply in replies]
+        commands.append(CompletedProcess([], 1, '{"schema_version":1,"status":"error","error":{"code":"inference","message":"worker failed"}}', ""))
 
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

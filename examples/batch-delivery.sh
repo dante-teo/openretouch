@@ -29,6 +29,7 @@ jq -n '{version:1,id:"e75bd65d-6465-4075-82bc-9831cd3d0893",name:"Social crop",f
 jq -n '{version:1,id:"e75bd65d-6465-4075-82bc-9831cd3d0894",name:"Archival TIFF",format:"tiff",options:{bits:16,profile:{type:"pro_photo_rgb"},tiff_compression:"deflate",metadata:{type:"camera"}}}' > "$work/archive.json"
 jq -n --arg asset "$asset" '{version:1,id:"e75bd65d-6465-4075-82bc-9831cd3d0895",name:"Dual watermarks",format:"jpeg",options:{
   resize:{max_long_edge:1600},
+  sharpening:0.18,
   watermarks:[
     {asset:$asset,position:{type:"anchor",anchor:"top_left",margin_x:4,margin_y:4},size:{type:"fraction",width:0.18},opacity:0.45},
     {asset:$asset,position:{type:"relative",x:0.95,y:0.92},size:{type:"fraction",width:0.14},opacity:0.32,rotation_degrees:5}

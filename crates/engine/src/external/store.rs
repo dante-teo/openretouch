@@ -629,10 +629,12 @@ impl Project {
         application: PatchApplication,
         request_id: Option<&str>,
     ) -> Result<Revision> {
+        application.blend.validate()?;
         let key = signature("external-apply", &application)?;
         if let Some(revision) = receipt(&self.db, request_id, &key)? {
             return Ok(revision);
         }
+        application.blend.validate_luminance_match()?;
         let prepared = preparation_in(&self.db, application.preparation)?;
         verify(
             self,

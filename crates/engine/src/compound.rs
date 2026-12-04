@@ -6,10 +6,14 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
-    Adjustment, Edit, Error, ErrorCode, LocalMask, MaskStatus, Photo, Project, Protection, Region,
-    ResolveSelection, Result, Revision, Selection, SelectionDefinition, SelectionVersion,
-    project::{check_expected, commit_revision, photo_in, prepare_edit, revision_in, signature},
-    selection::{named_mask_in, store_selection},
+    Adjustment, Edit, Error, ErrorCode, LocalMask, MaskInspection, MaskStatus, Photo, Project,
+    Protection, Region, ResolveSelection, Result, Revision, Selection, SelectionDefinition,
+    SelectionVersion,
+    project::{
+        check_expected, commit_revision, hash_file, photo_in, prepare_edit, receipt, revision_in,
+        signature,
+    },
+    selection::{named_mask_in, store_selection, verify_asset},
     vision::{region_binding, subject_role},
 };
 
@@ -393,7 +397,184 @@ fn apply_edit(
     Ok(outcome)
 }
 
+fn checked_targets<'a>(
+    db: &Connection,
+    input: &'a CompoundRequest,
+) -> Result<Vec<(Photo, &'a CompoundTarget)>> {
+    let mut seen = HashSet::new();
+    let mut targets = Vec::new();
+    for target in &input.targets {
+        let photo = photo_in(db, &target.photo)?;
+        if !seen.insert(photo.id) {
+            return Err(invalid(format!(
+                "photo {} occurs more than once",
+                photo.short_id
+            )));
+        }
+        check_expected(&photo, Some(target.expect_revision))?;
+        let steps = input.steps.iter().chain(&target.steps);
+        if !(1..=200).contains(&(input.steps.len() + target.steps.len())) {
+            return Err(invalid(
+                "compound requests require 1 to 200 steps per photo",
+            ));
+        }
+        let mut names = HashSet::new();
+        for (index, step) in steps.enumerate() {
+            if let Some(name) = step.name()
+                && (name.trim().is_empty() || name.len() > 80 || !names.insert(name))
+            {
+                return Err(guarded_context(
+                    invalid(format!(
+                        "step name {name:?} must be nonempty, at most 80 bytes and unique within the photo"
+                    )),
+                    &photo,
+                    index,
+                ));
+            }
+        }
+        targets.push((photo, target));
+    }
+    Ok(targets)
+}
+
+fn selection_request(
+    definition: SelectionDefinition,
+    name: Option<String>,
+    stage: Option<usize>,
+) -> ResolveSelection {
+    ResolveSelection {
+        definition,
+        name,
+        revision: Selection::Current,
+        stage,
+        amend: None,
+        expect_revision: None,
+    }
+}
+
+fn independent_shape(step: &CompoundStep) -> bool {
+    matches!(
+        step,
+        CompoundStep::Selection {
+            definition: SelectionDefinition::Rectangle { .. }
+                | SelectionDefinition::Ellipse { .. }
+                | SelectionDefinition::Polygon { .. }
+                | SelectionDefinition::Bezier { .. },
+            ..
+        }
+    )
+}
+
+struct PreparedShape {
+    selection: MaskInspection,
+    compressed: Option<blake3::Hash>,
+}
+
 impl Project {
+    fn prepare_compound_shapes(
+        &self,
+        input: &CompoundRequest,
+    ) -> HashMap<(Uuid, usize), PreparedShape> {
+        // Most requests just edit operations. Avoid an extra database lookup for those.
+        let has_shapes = match input.steps.first() {
+            Some(step) => independent_shape(step),
+            None => input
+                .targets
+                .iter()
+                .filter_map(|target| target.steps.first())
+                .any(independent_shape),
+        };
+        if !has_shapes {
+            return HashMap::new();
+        }
+        let Ok(targets) = checked_targets(&self.db, input) else {
+            // Recheck revisions and any concurrent receipt in the main transaction.
+            return HashMap::new();
+        };
+        // Limit speculative writes in large compound requests. Further steps
+        // take the ordinary path inside the transaction.
+        let mut remaining = 512 * 1024 * 1024_u64;
+        let mut prepared = HashMap::new();
+        for (photo, target) in targets {
+            let Ok(accepted) = revision_in(&self.db, photo.id, target.expect_revision) else {
+                continue;
+            };
+            let sample_bytes = 4 * u64::from(photo.source.width) * u64::from(photo.source.height);
+            for (index, step) in input
+                .steps
+                .iter()
+                .chain(&target.steps)
+                .take_while(|step| independent_shape(step))
+                .enumerate()
+            {
+                let Some(next) = remaining.checked_sub(sample_bytes) else {
+                    break;
+                };
+                let CompoundStep::Selection {
+                    definition,
+                    save_as,
+                    stage,
+                    ..
+                } = step
+                else {
+                    break;
+                };
+                let command = selection_request(definition.clone(), save_as.clone(), *stage);
+                let Ok((selection, compressed)) =
+                    self.prepare_selection_asset(&photo, &accepted, command, true)
+                else {
+                    break;
+                };
+                remaining = next;
+                prepared.insert(
+                    (photo.id, index),
+                    PreparedShape {
+                        selection,
+                        compressed,
+                    },
+                );
+            }
+        }
+        prepared
+    }
+
+    fn use_compound_shape(
+        &self,
+        photo: &Photo,
+        accepted: &Revision,
+        prepared: PreparedShape,
+    ) -> Result<Option<MaskInspection>> {
+        let PreparedShape {
+            selection,
+            compressed,
+        } = prepared;
+        let anchor = &selection.mask.anchor;
+        let stages = crate::model::stages(photo, &accepted.graph)?;
+        let matches = selection.mask.source_blake3 == photo.asset_hash
+            && anchor.revision_id == accepted.id
+            && stages.get(anchor.stage).is_some_and(|stage| {
+                stage.key == anchor.stage_key && stage.transform_id == anchor.transform_id
+            });
+        if !matches {
+            return Ok(None);
+        }
+        self.open_verified_source(photo)?;
+        let mask = &selection.mask;
+        let exact_compressed_match = compressed.is_some_and(|expected| {
+            let path = std::path::Path::new("masks-v1").join(&mask.asset_blake3);
+            crate::package::open_regular(&self.root, &path)
+                .ok()
+                .and_then(|mut file| hash_file(&mut file).ok())
+                .is_some_and(|digest| expected.to_hex().as_str() == digest)
+        });
+        // A newly written asset can be verified against the exact compressed
+        // stream emitted by the trusted encoder. Other assets need the logical check.
+        if !exact_compressed_match {
+            verify_asset(self, mask)?;
+        }
+        Ok(Some(selection))
+    }
+
     /// Apply ordered photo edits with required revision guards and one receipt.
     pub fn apply_compound(
         &self,
@@ -404,34 +585,18 @@ impl Project {
             return Err(invalid("compound requests require 1 to 200 photos"));
         }
         let key = signature("op apply", &input)?;
+        if let Some(replayed) = receipt(&self.db, request, &key)? {
+            return Ok(replayed);
+        }
+        let mut prepared = self.prepare_compound_shapes(&input);
         self.mutation(request, &key, |tx| {
-            let mut seen = HashSet::new();
-            let mut targets = Vec::new();
-            for target in &input.targets {
-                let photo = photo_in(tx, &target.photo)?;
-                if !seen.insert(photo.id) {
-                    return Err(invalid(format!("photo {} occurs more than once", photo.short_id)));
-                }
-                check_expected(&photo, Some(target.expect_revision))?;
-                let steps = input.steps.iter().chain(&target.steps);
-                if !(1..=200).contains(&(input.steps.len() + target.steps.len())) {
-                    return Err(invalid("compound requests require 1 to 200 steps per photo"));
-                }
-                let mut names = HashSet::new();
-                for (index, step) in steps.enumerate() {
-                    if let Some(name) = step.name()
-                        && (name.trim().is_empty() || name.len() > 80 || !names.insert(name))
-                    {
-                        return Err(guarded_context(invalid(format!(
-                            "step name {name:?} must be nonempty, at most 80 bytes and unique within the photo"
-                        )), &photo, index));
-                    }
-                }
-                targets.push((photo, target));
-            }
+            let targets = checked_targets(tx, &input)?;
 
             let mut result = CompoundResult {
-                mode: input.mode, completed_steps: 0, failed_steps: 0, photos: Vec::new(),
+                mode: input.mode,
+                completed_steps: 0,
+                failed_steps: 0,
+                photos: Vec::new(),
             };
             for (photo, target) in targets {
                 let accepted = revision_in(tx, photo.id, target.expect_revision)?;
@@ -445,10 +610,25 @@ impl Project {
                         tx.execute_batch("SAVEPOINT compound_step")?;
                     }
                     let outcome = match step.clone() {
-                        CompoundStep::Selection { definition, stage, save_as, .. } => (|| {
-                            let selection = self.prepare_selection(&photo, &accepted, ResolveSelection {
-                                definition, name: save_as, revision: Selection::Current, stage, amend: None, expect_revision: None,
-                            })?;
+                        CompoundStep::Selection {
+                            definition,
+                            stage,
+                            save_as,
+                            ..
+                        } => (|| {
+                            let staged = prepared
+                                .remove(&(photo.id, index))
+                                .map(|mask| self.use_compound_shape(&photo, &accepted, mask))
+                                .transpose()?
+                                .flatten();
+                            let selection = match staged {
+                                Some(mask) => mask,
+                                None => self.prepare_selection(
+                                    &photo,
+                                    &accepted,
+                                    selection_request(definition, save_as, stage),
+                                )?,
+                            };
                             store_selection(tx, &selection, None)?;
                             Ok(CompoundOutcomeKind::Selection {
                                 mask: selection.mask.id,
@@ -459,9 +639,12 @@ impl Project {
                         })(),
                         CompoundStep::Edit { edit, masks, .. } => (|| {
                             let mut roles = Vec::new();
-                            let masks = masks.map(|value| resolve_masks(tx, &photo, value, &prior, &mut roles)).transpose()?;
+                            let masks = masks
+                                .map(|value| resolve_masks(tx, &photo, value, &prior, &mut roles))
+                                .transpose()?;
                             let mut proposed = revision.clone();
-                            let outcome = apply_edit(tx, &photo, &mut proposed, *edit, masks, roles, &prior)?;
+                            let outcome =
+                                apply_edit(tx, &photo, &mut proposed, *edit, masks, roles, &prior)?;
                             if partial {
                                 self.checked_stages(&photo, &proposed)?;
                             }
@@ -483,7 +666,9 @@ impl Project {
                         }
                         Err(error) => {
                             let error = guarded_context(error, &photo, index);
-                            if !partial || matches!(error.code, ErrorCode::Database | ErrorCode::Internal) {
+                            if !partial
+                                || matches!(error.code, ErrorCode::Database | ErrorCode::Internal)
+                            {
                                 return Err(error);
                             }
                             tx.execute_batch("ROLLBACK TO compound_step; RELEASE compound_step")?;
@@ -518,5 +703,46 @@ impl Project {
             }
             Ok(result)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prepared_shape_rechecks_the_published_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project.orp");
+        Project::create(&root, None).unwrap();
+        let mut project = Project::open(&root).unwrap();
+        let path = dir.path().join("source.png");
+        image::RgbImage::new(32, 24).save(&path).unwrap();
+        let photo = project
+            .import(&[path], crate::ImportMode::Copy, None)
+            .unwrap()
+            .remove(0);
+        let input: CompoundRequest = serde_json::from_value(serde_json::json!({
+            "targets": [{"photo": photo.short_id, "expect_revision": photo.current_revision}],
+            "steps": [{"type": "selection", "name": "shape", "definition": {
+                "type": "ellipse", "rect": {"x":4, "y":5, "width":13, "height":10}
+            }}]
+        }))
+        .unwrap();
+        let shape = project
+            .prepare_compound_shapes(&input)
+            .remove(&(photo.id, 0))
+            .unwrap();
+        assert!(shape.compressed.is_some());
+        let asset = root
+            .join("masks-v1")
+            .join(&shape.selection.mask.asset_blake3);
+        std::fs::write(asset, b"corrupt compressed mask data").unwrap();
+
+        let revision = revision_in(&project.db, photo.id, photo.current_revision).unwrap();
+        let error = project
+            .use_compound_shape(&photo, &revision, shape)
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidProject);
     }
 }

@@ -103,3 +103,38 @@ impl CorrectionAcceptance {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openretouch_engine::{ErrorCode, Graph};
+
+    #[test]
+    fn committed_correction_reports_a_separate_verification_error() {
+        let photo_id = Uuid::new_v4();
+        let revision = Uuid::new_v4();
+        let operation = Uuid::new_v4();
+        let receipt = CorrectionAcceptance::new(
+            Revision {
+                id: revision,
+                photo_id,
+                parent_id: None,
+                created_at: 0,
+                graph: Graph::default(),
+            },
+            operation,
+            Err(Error::new(
+                ErrorCode::SourceModified,
+                "source changed during verification",
+            )),
+        );
+        let envelope = serde_json::to_value(Response::CorrectionAcceptance(receipt)).unwrap();
+        assert_eq!(envelope["kind"], "correction_acceptance");
+        let data = &envelope["data"];
+        assert_eq!(data["photo_id"], photo_id.to_string());
+        assert_eq!(data["revision"], revision.to_string());
+        assert_eq!(data["operation"], operation.to_string());
+        assert_eq!(data["verification_error"]["code"], "source_modified");
+        assert!(data.get("verification").is_none());
+    }
+}

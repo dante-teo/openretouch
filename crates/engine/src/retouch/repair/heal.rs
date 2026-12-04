@@ -179,8 +179,13 @@ pub(super) fn screened_heal(
             *sum += screen * value;
         }
     }
-    for _ in 0..72 {
-        let mut maximum = 0.0_f32;
+    const MAX_ITERATIONS: u32 = 72;
+    const UPDATE_TOLERANCE: f32 = 0.00015;
+    let mut maximum = 0.0_f32;
+    let mut iterations = 0;
+    for _ in 0..MAX_ITERATIONS {
+        iterations += 1;
+        maximum = 0.0;
         for parity in 0..2 {
             for &i in active {
                 let (x, y) = area.xy(i);
@@ -204,10 +209,36 @@ pub(super) fn screened_heal(
                 correction[i] = next;
             }
         }
-        if maximum < 0.00015 {
+        if maximum < UPDATE_TOLERANCE {
             break;
         }
     }
+    crate::render_profile::record_screened_solve(|| {
+        let mut residual = 0.0_f32;
+        for &i in active {
+            let (x, y) = area.xy(i);
+            let mut sum = fixed[i];
+            for (dx, dy) in NEIGHBORS {
+                let nx = x.saturating_add_signed(dx);
+                let ny = y.saturating_add_signed(dy);
+                if let Some(j) = area.index(nx, ny).filter(|&j| ink[j] > 0.0) {
+                    for (acc, value) in sum.iter_mut().zip(correction[j]) {
+                        *acc += value;
+                    }
+                }
+            }
+            for (rhs, value) in sum.into_iter().zip(correction[i]) {
+                residual = residual.max((rhs - (4.0 + screen) * value).abs());
+            }
+        }
+        crate::render_profile::ScreenedSolve {
+            active_pixels: active.len(),
+            iterations,
+            maximum_update: maximum,
+            maximum_residual: residual,
+            converged: maximum < UPDATE_TOLERANCE,
+        }
+    });
     for &i in active {
         let color = rgb(colors[i]);
         let (x, y) = area.xy(i);

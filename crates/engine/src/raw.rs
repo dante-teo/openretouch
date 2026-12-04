@@ -267,6 +267,25 @@ fn command(backend: &Path, directory: &Path) -> Command {
     cmd
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn probe_version(backend: &Path, work: &Path) -> Result<Output> {
+    crate::native_process::capture(
+        command(backend, work).arg("-v"),
+        "RawTherapee version probe",
+        std::time::Duration::from_secs(20),
+        64 * 1024,
+        |_| Ok(()),
+    )
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn probe_version(_backend: &Path, _work: &Path) -> Result<Output> {
+    Err(Error::new(
+        ErrorCode::Unsupported,
+        "the RAW backend is not supported on this platform",
+    ))
+}
+
 pub(crate) fn backend() -> Result<PathBuf> {
     let fallback = Path::new("/Applications/RawTherapee.app/Contents/MacOS/rawtherapee-cli");
     std::env::var_os("OPENRETOUCH_RAWTHERAPEE")
@@ -380,45 +399,22 @@ fn verify_container(source: &mut File, extension: &str) -> Result<()> {
 }
 
 #[cfg(target_os = "macos")]
-fn limited_output(mut command: Command, directory: &Path, budget: u64) -> Result<Output> {
-    use std::{os::unix::process::CommandExt, thread, time::Duration};
-    let mut stdout = tempfile::tempfile_in(directory)?;
-    let mut stderr = tempfile::tempfile_in(directory)?;
-    let mut child = command
-        .process_group(0)
-        .stdout(stdout.try_clone()?)
-        .stderr(stderr.try_clone()?)
-        .spawn()?;
-    let group = child.id();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {}
-            Err(error) => {
-                crate::resource::stop_process_group(group, &mut child);
-                return Err(error.into());
+fn limited_output(mut command: Command, _directory: &Path, budget: u64) -> Result<Output> {
+    crate::native_process::capture(
+        &mut command,
+        "RawTherapee",
+        std::time::Duration::from_secs(900),
+        1024 * 1024,
+        |group| {
+            if crate::resource::resident_process_group(group) > budget {
+                return Err(Error::new(
+                    ErrorCode::Unsupported,
+                    format!("RawTherapee exceeded the configured memory budget of {budget} bytes"),
+                ));
             }
-        }
-        if crate::resource::resident_process_group(group) > budget {
-            crate::resource::stop_process_group(group, &mut child);
-            return Err(Error::new(
-                ErrorCode::Unsupported,
-                format!("RawTherapee exceeded the configured memory budget of {budget} bytes"),
-            ));
-        }
-        thread::sleep(Duration::from_millis(25));
-    };
-    fn log(file: &mut File) -> std::io::Result<Vec<u8>> {
-        file.rewind()?;
-        let mut bytes = Vec::new();
-        file.take(64 * 1024).read_to_end(&mut bytes)?;
-        Ok(bytes)
-    }
-    Ok(Output {
-        status,
-        stdout: log(&mut stdout)?,
-        stderr: log(&mut stderr)?,
-    })
+            Ok(())
+        },
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -437,7 +433,13 @@ fn limited_output(mut command: Command, _directory: &Path, budget: u64) -> Resul
             Ok(())
         });
     }
-    let result = command.output()?;
+    let result = crate::native_process::capture(
+        &mut command,
+        "RawTherapee",
+        std::time::Duration::from_secs(900),
+        1024 * 1024,
+        |_| Ok(()),
+    )?;
     if !result.status.success() {
         let logs = [result.stderr.as_slice(), result.stdout.as_slice()];
         if logs.iter().any(|bytes| {
@@ -507,7 +509,7 @@ pub(crate) fn develop(
         .tempdir_in(&directory)?;
     fs::create_dir(work.path().join("settings"))?;
     fs::create_dir(work.path().join("cache"))?;
-    let reported = command(&backend, work.path()).arg("-v").output()?;
+    let reported = probe_version(&backend, work.path())?;
     let version = format!("RawTherapee, version {VERSION}, command line.");
     if ![reported.stdout, reported.stderr].iter().any(|bytes| {
         String::from_utf8_lossy(bytes)

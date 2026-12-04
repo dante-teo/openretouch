@@ -26,7 +26,7 @@ use crate::{
     selection, *,
 };
 
-const VERSION: &str = "review-v5";
+const VERSION: &str = "review-v6";
 use crate::storage::REVIEW_CACHE as CACHE_DIRECTORY;
 const MAX_ARTIFACTS: usize = 24;
 

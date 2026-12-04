@@ -62,7 +62,10 @@ pub(crate) fn check_pixels(width: u32, height: u32, bytes_per_pixel: u64) -> Res
 }
 
 pub(crate) fn check_bytes(estimate: u64) -> Result<()> {
-    let budget = budget()?;
+    check_budget(estimate, budget()?)
+}
+
+pub(crate) fn check_budget(estimate: u64, budget: u64) -> Result<()> {
     if estimate > budget {
         return Err(Error::new(
             ErrorCode::Unsupported,

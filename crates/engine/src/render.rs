@@ -1,7 +1,9 @@
 use std::{
+    borrow::Cow,
     fs::{self, OpenOptions},
-    io,
+    io::{self, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -11,8 +13,8 @@ use crate::{
     color::{self, Raster},
     pipeline::check_size,
     project::{
-        hash_file, hash_path, now, path_text, receipt, revision_in, save_receipt, signature,
-        sync_dir, validate_page,
+        hash_path, now, path_text, receipt, revision_in, save_receipt, signature, sync_dir,
+        validate_page,
     },
     *,
 };
@@ -124,24 +126,117 @@ fn replay_job(job: Job) -> Result<Job> {
     Ok(job)
 }
 
-#[derive(Default)]
-pub(crate) struct BatchRaster(Option<(Raster, Mapping)>);
-
-enum ExportRaster<'a> {
-    Owned(Raster),
-    Shared(&'a Raster),
+#[derive(Clone, Copy)]
+pub(crate) struct RenderExecution {
+    job: Uuid,
+    attempt: u32,
+    budget: u64,
+    retained: u64,
+    pub(crate) preview_filter: Option<PreviewFilter>,
+    next_poll: Instant,
 }
 
-impl ExportRaster<'_> {
-    fn as_ref(&self) -> &Raster {
-        match self {
-            Self::Owned(raster) => raster,
-            Self::Shared(raster) => raster,
-        }
+struct CheckedOutput<'a> {
+    project: &'a Project,
+    file: &'a mut std::fs::File,
+}
+
+impl Write for CheckedOutput<'_> {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        self.project
+            .check_render_cancellation()
+            .map_err(io::Error::other)?;
+        self.file.write(buffer)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.project
+            .check_render_cancellation()
+            .map_err(io::Error::other)?;
+        self.file.flush()
     }
 }
 
+impl Seek for CheckedOutput<'_> {
+    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+        self.file.seek(position)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct BatchRaster(Option<(Raster, Mapping)>);
+
 impl Project {
+    pub(crate) fn check_render_cancellation(&self) -> Result<()> {
+        let Some(mut execution) = self.render_execution.get() else {
+            return Ok(());
+        };
+        let now = Instant::now();
+        if now < execution.next_poll {
+            return Ok(());
+        }
+        let job = job_in(&self.db, execution.job)?;
+        if job.attempt != execution.attempt || !matches!(job.status, JobStatus::Running) {
+            return Err(error(
+                ErrorCode::Canceled,
+                format!("job {} is no longer running", job.id),
+            ));
+        }
+        execution.next_poll = now + Duration::from_millis(50);
+        self.render_execution.set(Some(execution));
+        Ok(())
+    }
+
+    pub(crate) fn check_render_bytes(&self, bytes: u64) -> Result<()> {
+        match self.render_execution.get() {
+            Some(execution) => {
+                let required = bytes.saturating_add(execution.retained);
+                let mask = self
+                    .render_mask
+                    .borrow()
+                    .as_ref()
+                    .map_or(0, |mask| mask.bytes());
+                if required.saturating_add(mask) > execution.budget {
+                    self.render_mask.take();
+                }
+                resource::check_budget(required, execution.budget)
+            }
+            None => resource::check_bytes(bytes),
+        }
+    }
+
+    pub(crate) fn check_render_pixels(
+        &self,
+        width: u32,
+        height: u32,
+        bytes_per_pixel: u64,
+    ) -> Result<()> {
+        self.check_render_bytes(
+            (u64::from(width) * u64::from(height)).saturating_mul(bytes_per_pixel),
+        )
+    }
+
+    pub(crate) fn with_retained_raster<T>(
+        &self,
+        raster: &Raster,
+        operation: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        let bytes = raster.pixels.len() as u64 * 16;
+        self.check_render_bytes(bytes)?;
+        let Some(mut execution) = self.render_execution.get() else {
+            return operation();
+        };
+        let retained = execution.retained;
+        execution.retained += bytes;
+        self.render_execution.set(Some(execution));
+        let result = operation();
+        // Keep the polling deadline advanced by work inside this scope.
+        let mut execution = self.render_execution.get().expect("active render");
+        execution.retained = retained;
+        self.render_execution.set(Some(execution));
+        result
+    }
+
     fn plan(&self, request: &RenderRequest) -> Result<RenderPlan> {
         let check_edge = |edge: u32| check_size(edge, 1);
         let kind = match &request.input {
@@ -445,8 +540,24 @@ impl Project {
                 }
             }
         };
+        let preview_filter = match &kind {
+            RenderKind::Single {
+                max_edge: Some(_), ..
+            }
+            | RenderKind::Clipping { .. }
+            | RenderKind::Compare { roi: None, .. }
+            | RenderKind::SubjectEvidence {
+                roi: None,
+                max_edge: Some(_),
+                ..
+            }
+            | RenderKind::Contact { .. }
+            | RenderKind::StyleComparison { roi: None, .. } => Some(PreviewFilter::Area),
+            _ => None,
+        };
         Ok(RenderPlan {
             kind,
+            preview_filter,
             path: request.path.clone(),
             format: request.format,
             quality: request.quality,
@@ -811,7 +922,21 @@ impl Project {
     }
 
     fn run_job(&mut self, job: Job, reuse: Option<&mut BatchRaster>) -> Result<Job> {
-        let result = self.prepare_output(&job, reuse);
+        let _profile = crate::render_profile::RenderProfile::begin(job.id, job.attempt);
+        let result = resource::budget().and_then(|budget| {
+            self.render_execution.set(Some(RenderExecution {
+                job: job.id,
+                attempt: job.attempt,
+                budget,
+                retained: 0,
+                preview_filter: job.plan.preview_filter,
+                next_poll: Instant::now(),
+            }));
+            let result = self.prepare_output(&job, reuse);
+            self.render_mask.take();
+            self.render_execution.set(None);
+            result
+        });
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -838,60 +963,92 @@ impl Project {
         if matches!(current.status, JobStatus::Failed) {
             return Err(failed_job(&current));
         }
-        self.publish(current)
+        crate::render_profile::measure("publish", || self.publish(current))
     }
 
     fn prepare_output(&self, job: &Job, reuse: Option<&mut BatchRaster>) -> Result<Artifact> {
+        self.check_render_cancellation()?;
         let dest = &job.plan.path;
         if dest.symlink_metadata().is_ok() {
             return Err(output_collision(dest));
         }
-        let options = &job.plan.options;
-        let mut batch = reuse;
-        let shareable =
-            options.resize.is_none() && options.sharpening == 0.0 && options.watermarks.is_empty();
-        let (raster, mut mappings) = if shareable
-            && let RenderKind::Single {
+        if let Some(shared) = reuse {
+            if let RenderKind::Single {
                 target,
                 roi: None,
                 max_edge: None,
             } = &job.plan.kind
-            && target.bypass_operation.is_none()
-            && let Some(shared) = batch.as_mut()
-        {
-            if let Some((_, mapping)) = &shared.0
-                && mapping.photo_id == target.photo_id
-                && mapping.revision_id == target.revision_id
+                && target.bypass_operation.is_none()
             {
-                let photo = self.photo(&target.photo_id.to_string())?;
-                let revision = revision_in(&self.db, photo.id, target.revision_id)?;
-                self.checked_stages(&photo, &revision)?;
-                self.open_verified_source(&photo)?;
-            } else {
-                shared.0 = None;
-                shared.0 = Some(self.render_target(target, None, None)?);
+                if let Some((_, mapping)) = &shared.0
+                    && mapping.photo_id == target.photo_id
+                    && mapping.revision_id == target.revision_id
+                {
+                    // A later delivery revalidates mutable source and dependency assets.
+                    let photo = self.photo(&target.photo_id.to_string())?;
+                    let revision = revision_in(&self.db, photo.id, target.revision_id)?;
+                    self.checked_stages(&photo, &revision)?;
+                    self.open_verified_source(&photo)?;
+                } else {
+                    shared.0 = None;
+                    shared.0 = Some(self.render_target(target, None, None)?);
+                }
+                let (raster, mapping) = shared.0.as_ref().expect("rendered batch raster");
+                let result =
+                    self.prepare_delivery(job, Cow::Borrowed(raster), vec![mapping.clone()]);
+                if !result
+                    .as_ref()
+                    .is_err_and(|error| error.code == ErrorCode::Unsupported)
+                {
+                    return result;
+                }
+                // A delivery can fit after dropping its reusable base. Retry on an
+                // owned raster and let the original per-stage resource checks apply.
             }
-            let (raster, mapping) = shared.0.as_ref().expect("rendered batch raster");
-            (ExportRaster::Shared(raster), vec![mapping.clone()])
-        } else {
-            if let Some(shared) = batch.as_mut() {
-                shared.0 = None;
+            shared.0 = None;
+        }
+        let (raster, mappings) = self.raster(&job.plan.kind)?;
+        self.prepare_delivery(job, Cow::Owned(raster), mappings)
+    }
+
+    fn delivery_raster<'a>(
+        &self,
+        job: &Job,
+        mut raster: Cow<'a, Raster>,
+        mappings: &mut [Mapping],
+    ) -> Result<Cow<'a, Raster>> {
+        let options = &job.plan.options;
+        if let Some(settings) = &options.resize {
+            raster = crate::render_profile::measure("delivery_resize", || {
+                crate::delivery::resize(self, raster, settings, &mut mappings[0])
+            })?;
+        }
+        if options.sharpening != 0.0 || !options.watermarks.is_empty() {
+            if let Cow::Borrowed(base) = raster {
+                self.check_render_bytes(base.pixels.len() as u64 * 16)?;
+                let mut pixels = Vec::new();
+                pixels.try_reserve_exact(base.pixels.len()).map_err(|_| {
+                    error(ErrorCode::Unsupported, "could not allocate delivery raster")
+                })?;
+                pixels.extend_from_slice(&base.pixels);
+                raster = Cow::Owned(Raster {
+                    pixels,
+                    width: base.width,
+                    height: base.height,
+                });
             }
-            let (mut raster, mut mappings) = self.raster(&job.plan.kind)?;
-            if let Some(settings) = &options.resize {
-                raster = crate::delivery::resize(raster, settings, &mut mappings[0])?;
-            }
+            let editable = raster.to_mut();
             if options.sharpening != 0.0 {
-                resource::check_bytes(
-                    raster.pixels.len() as u64 * 16
+                self.check_render_bytes(
+                    editable.pixels.len() as u64 * 16
                         + crate::adjustment::detail::scratch_bytes(
-                            raster.width,
-                            raster.height,
+                            editable.width,
+                            editable.height,
                             0.65,
                         ),
                 )?;
                 crate::adjustment::detail::apply(
-                    &mut raster,
+                    editable,
                     crate::DetailKind::Sharpening,
                     options.sharpening,
                     0.65,
@@ -900,14 +1057,36 @@ impl Project {
                 );
             }
             for watermark in &options.watermarks {
-                crate::watermark::apply(self, &mut raster, watermark)?;
+                self.check_render_cancellation()?;
+                crate::watermark::apply(self, editable, watermark)?;
             }
-            (ExportRaster::Owned(raster), mappings)
+        }
+        if let Cow::Owned(ref derivative) = raster {
+            self.check_render_bytes(export::workspace_bytes(
+                derivative,
+                job.plan.format,
+                options,
+            ))?;
+        }
+        Ok(raster)
+    }
+
+    fn prepare_delivery(
+        &self,
+        job: &Job,
+        raster: Cow<'_, Raster>,
+        mut mappings: Vec<Mapping>,
+    ) -> Result<Artifact> {
+        let raster = match raster {
+            Cow::Owned(_) => self.delivery_raster(job, raster, &mut mappings)?,
+            Cow::Borrowed(base) => self
+                .with_retained_raster(base, || self.delivery_raster(job, raster, &mut mappings))?,
         };
+        self.check_render_cancellation()?;
         mappings
             .iter_mut()
             .for_each(Mapping::set_artifact_transform_id);
-        let (width, height) = (raster.as_ref().width, raster.as_ref().height);
+        let (width, height) = (raster.width, raster.height);
         let path = staging(job);
         let mut file = OpenOptions::new()
             .create_new(true)
@@ -942,33 +1121,42 @@ impl Project {
                     "metadata preservation requires a single photo",
                 ));
             };
-            export::encode(
-                raster.as_ref(),
-                job.plan.format,
-                job.plan.quality,
-                options,
-                &metadata,
-                &icc,
-                &mut file,
-            )?;
+            crate::render_profile::measure("encode", || {
+                export::encode(
+                    raster.as_ref(),
+                    job.plan.format,
+                    job.plan.quality,
+                    options,
+                    &metadata,
+                    &icc,
+                    &mut CheckedOutput {
+                        project: self,
+                        file: &mut file,
+                    },
+                )
+            })?;
             drop(raster);
-            export::verify(
-                &path,
-                job.plan.format,
-                (width, height),
-                bits_per_sample,
-                &icc,
-            )?;
+            self.check_render_cancellation()?;
+            crate::render_profile::measure("verify_output", || {
+                export::verify(
+                    &path,
+                    job.plan.format,
+                    (width, height),
+                    bits_per_sample,
+                    &icc,
+                )
+            })?;
             if let Some(sampling) = options.jpeg_subsampling {
                 export::verify_subsampling(&path, sampling)?;
             }
             let metadata_fields = metadata.verify(&path)?;
+            self.check_render_cancellation()?;
             let icc_blake3 = Some(blake3::hash(&icc).to_hex().to_string());
             file.sync_all()?;
             sync_dir(path.parent().expect("staging path is absolute"))?;
-            let blake3 = hash_file(&mut file)?;
+            let blake3 = self.hash_render_file(&mut file)?;
             Ok(Artifact {
-                path: dest.clone(),
+                path: job.plan.path.clone(),
                 width,
                 height,
                 format: job.plan.format,
@@ -1104,6 +1292,7 @@ mod tests {
                 path,
                 format: OutputFormat::Png,
                 quality: 90,
+                preview_filter: None,
                 options: ExportOptions::default(),
                 kind: RenderKind::Single {
                     target: target(photo, photo.initial_revision),
@@ -1135,6 +1324,14 @@ mod tests {
         let root = project.root.clone();
         drop(project);
         let mut reopened = Project::open(&root).unwrap();
+        assert_eq!(
+            reopened.cancel_job(pending.id, None).unwrap_err().code,
+            ErrorCode::JobConflict
+        );
+        assert!(matches!(
+            reopened.job(pending.id).unwrap().status,
+            JobStatus::Prepared
+        ));
         let active_worker = reopened.lifecycle_lock(abandoned.id).unwrap();
         assert_eq!(
             reopened.retry_job(abandoned.id, None).unwrap_err().code,
@@ -1193,6 +1390,75 @@ mod tests {
             project.job(job.id).unwrap().status,
             JobStatus::Succeeded
         ));
+    }
+
+    #[test]
+    fn running_checkpoint_observes_cancellation_from_another_connection() {
+        let (dir, mut project, photo) = fixture();
+        let job = store_running(&project, &photo, dir.path().join("cancel-before-write.png"));
+        project.render_execution.set(Some(RenderExecution {
+            job: job.id,
+            attempt: job.attempt,
+            budget: 3072 * 1024 * 1024,
+            retained: 0,
+            preview_filter: None,
+            next_poll: Instant::now(),
+        }));
+        project.check_render_cancellation().unwrap();
+        let mut canceler = Project::open(&project.root).unwrap();
+        canceler.cancel_job(job.id, None).unwrap();
+        let mut execution = project.render_execution.get().unwrap();
+        execution.next_poll = Instant::now();
+        project.render_execution.set(Some(execution));
+        let mut file = tempfile::tempfile().unwrap();
+        let result = CheckedOutput {
+            project: &project,
+            file: &mut file,
+        }
+        .write(b"incomplete");
+        assert!(result.is_err());
+        assert_eq!(file.metadata().unwrap().len(), 0);
+        project.render_execution.set(None);
+        assert_eq!(
+            project.run_job(job.clone(), None).unwrap_err().code,
+            ErrorCode::Canceled
+        );
+        assert!(!staging(&job).exists());
+        assert!(!job.plan.path.exists());
+        assert!(matches!(
+            project.retry_job(job.id, None).unwrap().status,
+            JobStatus::Succeeded
+        ));
+    }
+
+    #[test]
+    fn resized_delivery_drops_a_shared_base_when_only_owned_work_fits() {
+        let (dir, project, photo) = fixture();
+        let mut job = store_running(&project, &photo, dir.path().join("small.png"));
+        job.plan.options.resize = Some(ExportResize {
+            max_long_edge: Some(6),
+            ..ExportResize::default()
+        });
+        project.render_execution.set(Some(RenderExecution {
+            job: job.id,
+            attempt: job.attempt,
+            budget: 6_800,
+            retained: 0,
+            preview_filter: None,
+            next_poll: Instant::now(),
+        }));
+        let mut base = BatchRaster::default();
+        let shared_result = project.prepare_output(&job, Some(&mut base)).unwrap();
+        assert!(
+            base.0.is_none(),
+            "delivery must release the shared raster to fit"
+        );
+        assert_eq!((shared_result.width, shared_result.height), (6, 4));
+        fs::remove_file(staging(&job)).unwrap();
+
+        project.render_execution.set(None);
+        let independent = project.prepare_output(&job, None).unwrap();
+        assert_eq!(shared_result.blake3, independent.blake3);
     }
 
     #[test]

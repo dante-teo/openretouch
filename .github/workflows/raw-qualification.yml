@@ -1,0 +1,41 @@
+name: Linux RAW camera qualification
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  raw:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup default stable
+      - run: cargo build --workspace --release --locked
+      - name: Verify the pinned RawTherapee backend
+        run: |
+          test "$(uname -m)" = x86_64
+          mkdir -p target/raw-backend
+          cd target/raw-backend
+          curl -fLSs --retry 2 --max-time 120 \
+            https://github.com/RawTherapee/RawTherapee/releases/download/5.13/RawTherapee_5.13_x86_64_release.AppImage \
+            -o rawtherapee.AppImage
+          printf '%s  %s\n' 746a3509a234804c3a5f66649006ac29ac67f193a8559d2297357949a890b097 rawtherapee.AppImage \
+            | sha256sum -c
+          chmod +x rawtherapee.AppImage
+          ./rawtherapee.AppImage --appimage-extract > /dev/null
+          echo "OPENRETOUCH_RAWTHERAPEE=$PWD/squashfs-root/usr/bin/rawtherapee-cli" >> "$GITHUB_ENV"
+      - name: Verify the full camera matrix
+        run: |
+          export PATH="$PWD/target/release:$PATH"
+          bash spikes/qualify-raw-matrix.sh target/raw-qualification target/raw-fixtures --fetch \
+            | tee target/raw-camera-matrix.tsv
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: raw-qualification
+          path: |
+            target/raw-camera-matrix.tsv
+            target/raw-qualification/*.json
+            target/raw-qualification/*.png

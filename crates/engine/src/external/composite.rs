@@ -25,13 +25,21 @@ pub enum PatchSeam {
 #[derive(Clone, Copy, Debug, Default, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PatchColorMatch {
+    #[schemars(range(min = 0.0, max = 1.0))]
     pub exposure: f32,
+    #[schemars(range(min = 0.0, max = 1.0))]
     pub luminance: f32,
+    #[schemars(range(min = 0.0, max = 1.0))]
     pub white_balance: f32,
+    #[schemars(range(min = 0.0, max = 1.0))]
     pub local_color: f32,
+    #[schemars(range(min = 0.0, max = 1.0))]
     pub contrast: f32,
+    #[schemars(range(min = 0.0, max = 1.0))]
     pub hue: f32,
+    #[schemars(range(min = 0.0, max = 1.0))]
     pub chroma: f32,
+    #[schemars(range(min = 0.0, max = 1.0))]
     pub illumination: f32,
 }
 
@@ -40,8 +48,11 @@ pub struct PatchColorMatch {
 pub struct PatchComposite {
     pub color: PatchColorMatch,
     pub seam: PatchSeam,
+    #[schemars(range(min = 0.0, max = 1.0))]
     pub seam_strength: f32,
+    #[schemars(range(min = 0.0, max = 64.0))]
     pub seam_radius: f32,
+    #[schemars(range(min = 0.0, max = 1.0))]
     pub sharpness_match: f32,
     pub detail_restore: Option<PatchRestoration>,
 }

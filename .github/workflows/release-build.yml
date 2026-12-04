@@ -1,0 +1,72 @@
+name: Release archives
+
+on:
+  push:
+    branches: ['release/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            platform: linux-x86_64
+          - os: macos-26
+            platform: macos-arm64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '11.0'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build release executable
+        run: |
+          rustup default stable
+          cargo build --release --workspace --locked
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            strip -x target/release/openretouch
+            codesign --force --sign - target/release/openretouch
+            codesign --verify --strict target/release/openretouch
+          else
+            strip target/release/openretouch
+          fi
+          python3 spikes/package-release.py --binary target/release/openretouch --output target/dist
+      - name: Verify native archives
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            brew list --versions libheif || brew install libheif
+          fi
+          version=$(target/release/openretouch --version | cut -d' ' -f2)
+          for archive in "$PWD"/target/dist/*.tar.gz; do
+            stage=$(mktemp -d)
+            tar -xzf "$archive" -C "$stage"
+            (
+              cd "$stage"
+              test "$(./openretouch --version)" = "openretouch $version"
+              ./openretouch --json doctor > doctor.json
+              ./openretouch --project verify.orp project create
+              ./openretouch --project verify.orp project validate
+              ./openretouch skill install
+              test -f .agents/skills/photo-retoucher/SKILL.md
+              test -f licenses/clap-*/LICENSE-MIT
+              if [[ "$archive" == *-homebrew.tar.gz ]]; then
+                cmp .agents/skills/photo-retoucher/SKILL.md skills/photo-retoucher/SKILL.md
+                python3 -c 'import json; assert json.load(open("doctor.json"))["result"]["data"]["libheif"]'
+                test -f spikes/benchmark/baseline-v0.3.0.json
+              fi
+            )
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.platform }}
+          path: target/dist/*.tar.gz
+          if-no-files-found: error

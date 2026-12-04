@@ -205,6 +205,32 @@ fn worker(config: &VisionConfig) -> Command {
     command
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn probe_worker(config: &VisionConfig) -> Result<()> {
+    let result = crate::native_process::capture(
+        worker(config).arg("--protocol"),
+        "vision worker probe",
+        Duration::from_secs(30),
+        64 * 1024,
+        |_| Ok(()),
+    )
+    .map_err(|error| failure(format!("worker probe failed: {error}")))?;
+    if !result.status.success() || result.stdout != b"1\n" {
+        return Err(failure(format!(
+            "wrong vision worker protocol or runtime: {}",
+            String::from_utf8_lossy(&result.stderr)
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn probe_worker(_config: &VisionConfig) -> Result<()> {
+    Err(failure(
+        "vision worker probe is unavailable on this platform",
+    ))
+}
+
 fn installation_in(db: &Connection, id: Uuid) -> Result<VisionInstallation> {
     let raw: String = db
         .query_row(
@@ -817,16 +843,7 @@ impl Project {
             runtimes: capabilities.runtimes,
         };
         verify_installation(&installation)?;
-        let result = worker(&installation.config)
-            .arg("--protocol")
-            .output()
-            .map_err(|e| failure(format!("worker probe failed: {e}")))?;
-        if !result.status.success() || result.stdout != b"1\n" {
-            return Err(failure(format!(
-                "wrong vision worker protocol or runtime: {}",
-                String::from_utf8_lossy(&result.stderr)
-            )));
-        }
+        probe_worker(&installation.config)?;
         self.mutation(request, &key, |tx| {
             tx.execute(
                 "INSERT INTO vision_installations(id,record) VALUES (?1,?2)",

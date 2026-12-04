@@ -31,12 +31,19 @@ pub struct ExternalPatch {
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PatchBlend {
+    #[schemars(range(min = 0.0, max = 1.0))]
     pub opacity: f32,
+    #[schemars(range(min = 0.0, max = 1.0))]
     pub luminance_match: f32,
+    #[schemars(range(min = 0.0, max = 512.0))]
     pub feather_pixels: f32,
+    #[schemars(range(min = 0.0, max = 1.0))]
     pub color_match: f32,
+    #[schemars(range(min = 0.0, max = 1.0))]
     pub contrast_match: f32,
+    #[schemars(range(min = 0.0, max = 1.0))]
     pub preserve_detail: f32,
+    #[schemars(range(max = 120))]
     pub gradient_iterations: u8,
     pub offset: (i32, i32),
     pub acknowledge_changed_geometry: bool,
@@ -66,12 +73,61 @@ impl Default for PatchBlend {
     }
 }
 
+impl PatchBlend {
+    pub(crate) fn validate_luminance_match(&self) -> Result<()> {
+        if !(0.0..=1.0).contains(&self.luminance_match) {
+            return Err(invalid(
+                "patch luminance_match must be between zero and one",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn validate(&self) -> Result<()> {
+        if !(0.0..=1.0).contains(&self.opacity) {
+            return Err(invalid("patch opacity must be between zero and one"));
+        }
+        // Earlier releases accepted finite out-of-range values. Preserve their
+        // authored operation and stage identity when reading a saved revision.
+        if !self.luminance_match.is_finite() {
+            return Err(invalid("patch luminance_match must be finite"));
+        }
+        if let Some(alignment) = self.alignment {
+            alignment.validate()?;
+        }
+        if let Some(compositing) = &self.compositing {
+            compositing.validate()?;
+        }
+        let fraction = |v| (0.0..=1.0).contains(&v);
+        let feather = |v| (0.0..=512.0).contains(&v);
+        if !feather(self.feather_pixels)
+            || self.gradient_iterations > 120
+            || ![self.color_match, self.contrast_match, self.preserve_detail]
+                .into_iter()
+                .all(fraction)
+        {
+            return Err(invalid(
+                "invalid patch feather, color, contrast or detail strength",
+            ));
+        }
+        if let Some(restoration) = &self.restoration {
+            restoration.masks.validate()?;
+            if !fraction(restoration.strength) || !feather(restoration.feather_pixels) {
+                return Err(invalid("invalid restoration strength or feather"));
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PatchRestoration {
     pub masks: LocalMask,
+    #[schemars(range(min = 0.0, max = 1.0))]
     pub strength: f32,
     #[serde(default)]
+    #[schemars(range(min = 0.0, max = 512.0))]
     pub feather_pixels: f32,
 }
 
@@ -90,6 +146,7 @@ pub struct PatchApplication {
     #[serde(default)]
     pub blend: PatchBlend,
     #[serde(default = "full")]
+    #[schemars(range(min = 0.0, max = 1.0))]
     pub strength: f64,
 }
 
@@ -123,39 +180,7 @@ impl ExternalPatch {
         if let Some(masks) = &self.masks {
             masks.validate()?;
         }
-        let blend = &self.blend;
-        if !(0.0..=1.0).contains(&blend.opacity) {
-            return Err(invalid("patch opacity must be between zero and one"));
-        }
-        if let Some(alignment) = blend.alignment {
-            alignment.validate()?;
-        }
-        if let Some(compositing) = &blend.compositing {
-            compositing.validate()?;
-        }
-        let fraction = |v| (0.0..=1.0).contains(&v);
-        let feather = |v| (0.0..=512.0).contains(&v);
-        if !feather(blend.feather_pixels)
-            || blend.gradient_iterations > 120
-            || ![
-                blend.color_match,
-                blend.contrast_match,
-                blend.preserve_detail,
-            ]
-            .into_iter()
-            .all(fraction)
-        {
-            return Err(invalid(
-                "invalid patch feather, color, contrast or detail strength",
-            ));
-        }
-        if let Some(restoration) = &blend.restoration {
-            restoration.masks.validate()?;
-            if !fraction(restoration.strength) || !feather(restoration.feather_pixels) {
-                return Err(invalid("invalid restoration strength or feather"));
-            }
-        }
-        Ok(())
+        self.blend.validate()
     }
 
     pub(crate) fn restorations(&self) -> impl Iterator<Item = &PatchRestoration> {
@@ -378,6 +403,23 @@ pub(super) fn mask_weights(
         resource::check_pixels(full.width, full.height, 20)?;
         Ok(vec![1.0; full.pixels.len()])
     }
+}
+
+fn mask_weights_region(
+    project: &Project,
+    full: &Raster,
+    stage: &Stage,
+    mask: Option<&LocalMask>,
+    area: PixelRegion,
+) -> Result<Vec<f32>> {
+    project.with_retained_raster(full, || {
+        if let Some(mask) = mask {
+            selection::sample_local_region(project, stage.geometry, mask, area)
+        } else {
+            project.check_render_pixels(area.width, area.height, 4)?;
+            Ok(vec![1.0; area.width as usize * area.height as usize])
+        }
+    })
 }
 
 pub(super) fn single_mask(
@@ -734,11 +776,7 @@ fn prepare_restoration(
     rule: &PatchRestoration,
 ) -> Result<(Raster, Vec<f32>, f32)> {
     let (raster, stage) = source;
-    let mut mask = portion(
-        &mask_weights(project, raster, stage, Some(&rule.masks))?,
-        raster.width,
-        area,
-    );
+    let mut mask = mask_weights_region(project, raster, stage, Some(&rule.masks), area)?;
     feather(&mut mask, area.width as usize, rule.feather_pixels);
     let pinned = restoration_pixels(project, prepared, stage, patch, placement, area, &mut mask)?;
     Ok((pinned, mask, rule.strength))
@@ -787,11 +825,7 @@ fn render_patch(
         patch_bytes += 36 * patch_pixels;
     }
     resource::check_bytes(20 * raster.pixels.len() as u64 + patch_bytes)?;
-    let mut weights = portion(
-        &mask_weights(project, raster, stage, patch.masks.as_ref())?,
-        raster.width,
-        area,
-    );
+    let mut weights = mask_weights_region(project, raster, stage, patch.masks.as_ref(), area)?;
     let review_alignment =
         matches!(mode, RenderPatchMode::Review) && strength * patch.blend.opacity > 0.0;
     let mut stable = (settings.is_some() || review_alignment).then(|| {
@@ -815,11 +849,8 @@ fn render_patch(
         && prepared.masks.is_some()
         && prepared.masks != patch.masks
     {
-        let prepared_target = portion(
-            &mask_weights(project, raster, stage, prepared.masks.as_ref())?,
-            raster.width,
-            area,
-        );
+        let prepared_target =
+            mask_weights_region(project, raster, stage, prepared.masks.as_ref(), area)?;
         for (value, coverage) in stable.iter_mut().zip(prepared_target) {
             *value = value.min(1.0 - coverage);
         }
@@ -1070,11 +1101,19 @@ fn hard_weights(
         .flat_map(|mask| &mask.protections)
         .filter(|rule| rule.mode == crate::ProtectionMode::Hard)
     {
-        let coverage = portion(
-            &single_mask(project, full, stage, rule.mask)?,
-            full.width,
+        let coverage = mask_weights_region(
+            project,
+            full,
+            stage,
+            Some(&LocalMask {
+                target: rule.mask,
+                exclusions: vec![],
+                protections: vec![],
+                use_frozen: true,
+                accept_review: true,
+            }),
             area,
-        );
+        )?;
         hard.iter_mut()
             .zip(coverage)
             .for_each(|(out, v)| *out = out.max(f32::from(v >= 0.5)));
@@ -1232,20 +1271,13 @@ impl Project {
                 )?
                 .weights
             } else {
-                portion(
-                    &mask_weights(self, &full, stage, patch.masks.as_ref())?,
-                    full.width,
-                    view_area,
-                )
+                mask_weights_region(self, &full, stage, patch.masks.as_ref(), view_area)?
             };
             let hard = hard_weights(self, &full, stage, patch.masks.as_ref(), view_area)?;
             let mut restoration = vec![0.0_f32; weights.len()];
             for rule in patch.restorations() {
-                let mut mask = portion(
-                    &mask_weights(self, &full, stage, Some(&rule.masks))?,
-                    full.width,
-                    view_area,
-                );
+                let mut mask =
+                    mask_weights_region(self, &full, stage, Some(&rule.masks), view_area)?;
                 feather(&mut mask, view_area.width as usize, rule.feather_pixels);
                 for ((r, m), &w) in restoration.iter_mut().zip(mask).zip(&weights) {
                     *r = r.max(rule.strength * m * w);
@@ -1440,6 +1472,144 @@ fn patch_operation(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn luminance_match_requires_a_finite_unit_fraction() {
+        let blend = |luminance_match| PatchBlend {
+            luminance_match,
+            ..PatchBlend::default()
+        };
+        for value in [0.0, 0.5, 1.0] {
+            blend(value).validate_luminance_match().unwrap();
+        }
+        for value in [-0.01, 1.01, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let error = blend(value).validate_luminance_match().unwrap_err();
+            assert_eq!(error.code, ErrorCode::InvalidArgument);
+            assert!(error.message.contains("luminance_match"));
+        }
+        let schema = serde_json::to_value(schemars::schema_for!(PatchBlend)).unwrap();
+        let property = &schema["properties"]["luminance_match"];
+        assert_eq!(property["minimum"], 0.0);
+        assert_eq!(property["maximum"], 1.0);
+        assert_eq!(property["default"], 0.0);
+    }
+
+    #[test]
+    fn external_application_rejects_invalid_blend_before_loading_dependencies() {
+        let temporary = tempfile::tempdir().unwrap();
+        let path = temporary.path().join("test.orp");
+        Project::create(&path, None).unwrap();
+        let mut project = Project::open(&path).unwrap();
+        let error = project
+            .apply_external(
+                PatchApplication {
+                    preparation: Uuid::nil(),
+                    candidate: Uuid::nil(),
+                    placement: None,
+                    expected_revision: Uuid::nil(),
+                    index: None,
+                    replace: None,
+                    allow_stale: false,
+                    masks: None,
+                    blend: PatchBlend {
+                        luminance_match: f32::NAN,
+                        ..PatchBlend::default()
+                    },
+                    strength: 1.0,
+                },
+                Some("invalid-external-patch"),
+            )
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidArgument);
+        assert!(error.message.contains("luminance_match"));
+    }
+
+    #[test]
+    fn saved_out_of_range_blend_keeps_its_value_but_new_edits_reject_it() {
+        let temporary = tempfile::tempdir().unwrap();
+        let path = temporary.path().join("test.orp");
+        let input = temporary.path().join("source.png");
+        image::RgbImage::from_pixel(4, 3, image::Rgb([128, 96, 54]))
+            .save(&input)
+            .unwrap();
+        Project::create(&path, None).unwrap();
+        let mut project = Project::open(&path).unwrap();
+        let photo = project
+            .import(&[input], crate::ImportMode::Copy, None)
+            .unwrap()
+            .remove(0);
+        let parameters = ExternalPatch {
+            preparation: Uuid::new_v4(),
+            candidate: Uuid::new_v4(),
+            placement: None,
+            masks: None,
+            blend: PatchBlend {
+                luminance_match: 1.5,
+                ..PatchBlend::default()
+            },
+        };
+        let adjustment = Adjustment::ExternalPatch {
+            parameters: parameters.clone(),
+        };
+        let mut graph = crate::Graph::default();
+        let error = graph
+            .edit(
+                &photo,
+                photo.initial_revision,
+                crate::Edit::Add {
+                    adjustment: adjustment.clone(),
+                    strength: 1.0,
+                    index: None,
+                },
+            )
+            .unwrap_err();
+        assert!(error.message.contains("luminance_match"));
+        assert!(graph.operations.is_empty());
+
+        graph.operations.push(Operation {
+            id: Uuid::new_v4(),
+            enabled: true,
+            strength: 1.0,
+            adjustment,
+            preset: None,
+            anchor: None,
+        });
+        let saved: crate::Graph =
+            serde_json::from_slice(&serde_json::to_vec(&graph).unwrap()).unwrap();
+        assert_eq!(
+            stages(&photo, &saved).unwrap().last().unwrap().key,
+            stages(&photo, &graph).unwrap().last().unwrap().key
+        );
+        let application = PatchApplication {
+            preparation: parameters.preparation,
+            candidate: parameters.candidate,
+            placement: None,
+            expected_revision: photo.initial_revision,
+            index: None,
+            replace: None,
+            allow_stale: false,
+            masks: None,
+            blend: parameters.blend,
+            strength: 1.0,
+        };
+        let recorded = crate::Revision {
+            id: Uuid::new_v4(),
+            photo_id: photo.id,
+            parent_id: Some(photo.initial_revision),
+            created_at: 0,
+            graph: saved,
+        };
+        let key = crate::project::signature("external-apply", &application).unwrap();
+        crate::project::save_receipt(&project.db, Some("historical-apply"), &key, &recorded)
+            .unwrap();
+        assert_eq!(
+            project
+                .apply_external(application, Some("historical-apply"))
+                .unwrap()
+                .id,
+            recorded.id
+        );
+    }
 
     #[test]
     fn fractional_patch_and_pinned_restoration_respect_zero_coverage() {
