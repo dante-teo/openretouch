@@ -1,0 +1,49 @@
+name: Attach verified OpenRetouch 1.0.0 archives
+
+on:
+  push:
+    branches: [rollout/v1.0.0-upload]
+
+permissions:
+  actions: read
+  contents: write
+
+jobs:
+  upload:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: dante-teo/openretouch
+    steps:
+      - name: Verify the build and attach the release archives
+        shell: bash
+        run: |
+          set -euo pipefail
+          run=47260131391
+          release_sha=f41b5cded4ee7e4a802c17f3dc33bbbda0aa7164
+          gh run view "$run" --json headSha,conclusion,jobs | jq -e --arg sha "$release_sha" '
+            .headSha == $sha and .conclusion == "success"
+            and ([.jobs[] | select(.conclusion == "success")] | length) == 2'
+          gh release view v1.0.0 --json isDraft,targetCommitish,assets | jq -e --arg sha "$release_sha" '
+            .isDraft and .targetCommitish == $sha and (.assets | length == 0)'
+          gh run download "$run" --name linux-x86_64 --dir dist
+          gh run download "$run" --name macos-arm64 --dir dist
+          cd dist
+          linux=openretouch-1.0.0-linux-x86_64.tar.gz
+          mac=openretouch-1.0.0-macos-arm64.tar.gz
+          brew=openretouch-1.0.0-macos-arm64-homebrew.tar.gz
+          for archive in "$linux" "$mac" "$brew"; do
+            test -s "$archive"
+            tar -tzf "$archive" > manifest
+            grep -Fx openretouch manifest
+            grep -Fx THIRD_PARTY_NOTICES.md manifest
+            grep -Fx LICENSE manifest
+          done
+          mkdir linux-smoke
+          tar -xzf "$linux" -C linux-smoke
+          test "$(linux-smoke/openretouch --version)" = "openretouch 1.0.0"
+          linux-smoke/openretouch --project linux-smoke/smoke.orp project create
+          linux-smoke/openretouch --project linux-smoke/smoke.orp project validate
+          sha256sum "$linux" "$mac" "$brew" | tee SHA256SUMS
+          gh release upload v1.0.0 "$linux" "$mac" "$brew" SHA256SUMS
