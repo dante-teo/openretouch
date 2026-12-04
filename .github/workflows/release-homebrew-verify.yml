@@ -1,0 +1,71 @@
+name: Verify the published OpenRetouch 1.0.0 Homebrew upgrade
+on:
+  push:
+    branches: [rollout/v1.0.0-homebrew-check]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: macos-26
+    timeout-minutes: 20
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_ANALYTICS: "1"
+    steps:
+      - name: Install OpenRetouch 0.20.0 from the previous tap revision
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          brew tap dante-teo/tap
+          tap="$(brew --repository dante-teo/tap)"
+          git -C "$tap" checkout --detach 12292d28d31c91d637b7df4203c7788974851cc4
+          brew install dante-teo/tap/openretouch
+          test "$(openretouch --version)" = "openretouch 0.20.0"
+          openretouch --project "$RUNNER_TEMP/upgrade.orp" project create
+      - name: Upgrade through the published tap and run its formula test
+        shell: bash
+        run: |
+          set -euo pipefail
+          tap="$(brew --repository dante-teo/tap)"
+          git -C "$tap" fetch origin main
+          git -C "$tap" checkout --detach FETCH_HEAD
+          brew upgrade dante-teo/tap/openretouch
+          test "$(openretouch --version)" = "openretouch 1.0.0"
+          brew test dante-teo/tap/openretouch
+          openretouch --project "$RUNNER_TEMP/upgrade.orp" project validate
+          openretouch --json schema photographic --variant tone | jq -e '.result.data.oneOf | length == 1'
+          openretouch --json schema compound-request | jq -e '.result.data.properties.targets'
+      - name: Download and verify the standalone Apple Silicon archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          archive=openretouch-1.0.0-macos-arm64.tar.gz
+          curl --fail --silent --show-error --location --retry 3 \
+            "https://github.com/dante-teo/openretouch/releases/download/v1.0.0/$archive" --output "$archive"
+          echo "1d410e1c468bbb6b9b78c0ceb07dbbfe3a9fa0b11e9cdccf7fe2010a7210ee1d  $archive" | shasum -a 256 -c
+          mkdir macos-standalone
+          tar -xzf "$archive" -C macos-standalone
+          codesign --verify --strict macos-standalone/openretouch
+          test "$(macos-standalone/openretouch --version)" = "openretouch 1.0.0"
+  linux:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - name: Download and verify the published Linux archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          archive=openretouch-1.0.0-linux-x86_64.tar.gz
+          curl --fail --silent --show-error --location --retry 3 \
+            "https://github.com/dante-teo/openretouch/releases/download/v1.0.0/$archive" --output "$archive"
+          echo "5ed191dcc1be50cd999313bc7c72bafc302a346dd63d0210eb3ce4ab0edda1bc  $archive" | sha256sum -c
+          mkdir linux-standalone
+          tar -xzf "$archive" -C linux-standalone
+          cd linux-standalone
+          test "$(./openretouch --version)" = "openretouch 1.0.0"
+          ./openretouch --project release.orp project create
+          ./openretouch --project release.orp project validate
+          ./openretouch --json schema compound-request | jq -e '.result.data.properties.targets'
