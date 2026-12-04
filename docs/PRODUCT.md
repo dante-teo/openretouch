@@ -449,7 +449,7 @@ Use `schema adjustment` for the complete operation object, `schema retouch` for 
 
 Retouching runs on the oriented source grid before lens correction, crop and projective transforms. Coordinates are pixel edges with centers at `(x + 0.5, y + 0.5)`. A stroke has a UUID, `path` points with optional `pressure`, and a `brush` with `radius`, optional `hardness`, `opacity`, `flow` and `spacing`. Radius is in source pixels. Spacing is a fraction of radius. Pressure, hardness, opacity, flow and stroke/operation strengths use 0–1. A stroke can be disabled with `enabled:false`.
 
-Resolve a subject and the intended skin region, then review its mask. Supply `masks` using the local mask schema. Add explicit hard protections for makeup, eyes, eyebrows, lips, natural marks, jewelry, clothing and neighboring subjects as needed. Tools with paths may use the brush alone. Skin, frequency and automatic donor tools require a mask. Save a fresh region or explicitly use frozen coverage when dependencies change. Version 1 and 2 repairs and liquify record their original input stage and, when that input changes, fail with `stale_retouch`. Inspect the new input, verify points and donor appearance, then resubmit the operation parameters to re-anchor it.
+Resolve a subject and the intended skin region, then review its mask. Supply `masks` using the local mask schema. Add explicit hard protections for makeup, eyes, eyebrows, lips, natural marks, jewelry, clothing and neighboring subjects as needed. Tools with paths may use the brush alone. Skin, frequency and automatic donor tools require a mask. Save a fresh region or explicitly use frozen coverage when dependencies change. Version 1 and 2 repairs and liquify record their original input stage and, when that input changes, fail with `stale_retouch`. See [Recover stale retouch dependencies](#recover-stale-retouch-dependencies) to review and re-anchor downstream edits.
 
 | Tool | Parameters and review |
 | --- | --- |
@@ -582,6 +582,40 @@ openretouch --json --project session.orp retouch inspect PHOTO OP --revision REV
 
 Use `masks resolve` with `type:"import"` and `channel:"alpha"` for a full native image. For a crop, use `type:"patch"` with the mapped source ROI and an empty base mask. Review, refine or narrow the coverage. Apply it through a separate existing `dodge` or `burn` operation with a small EV value and the same hard protections. Avoid applying both a micro-tone correction and its proposal over the same spots unless that is intentional. Use `review batch` on the edited revision and check native crops before export.
 
+### Reduce skin glare
+
+Review a target mask covering the reflection and its transition into diffuse skin. A feathered edge and exclusions or protections for nearby features help confine the edit. Optionally review a second mask over nearby unaffected skin in the same light. Use its ID as `reference_mask` to estimate the highlight threshold and restore color in washed-out areas. Without a reliable reference, the tool estimates diffuse skin from lower-brightness samples inside the target and avoids applying an uncertain color estimate. A tight mask entirely inside a bright reflection can leave too little evidence. Clipped source texture cannot be recovered.
+
+Save a revision trial request as `glare-trial.json`, substituting IDs from the photo and its reviewed masks. Use a lower operation strength for facial glow, or increase it for a stronger reflection on the body. The adjustment works on the native source grid before crop, lens or projective transforms, like the other retouch tools.
+
+```json
+{
+  "photo": "PHOTO_ID",
+  "expected_revision": "CURRENT_REVISION_UUID",
+  "edits": [{
+    "action": "add",
+    "strength": 0.35,
+    "adjustment": {
+      "type": "retouch",
+      "parameters": {
+        "tool": "skin",
+        "correction": {"type": "glare_reduce", "reference_mask": "REFERENCE_MASK_UUID"}
+      },
+      "masks": {"target": "TARGET_MASK_UUID"}
+    }
+  }]
+}
+```
+
+```sh
+openretouch --json --project session.orp schema skin-correction --variant glare_reduce
+openretouch --json --project session.orp review trial-edits glare-trial.json \
+  --compare-roi 200,300,320,240 --artifacts-dir review-evidence
+openretouch --json --project session.orp review accept-edits glare-trial.json --request-id glare-1
+```
+
+Choose an ROI on the final revision canvas. Review the aligned 16-bit PNG at native scale and tune the trial strength before acceptance. Later, change the saved strength with `op update PHOTO OPERATION --strength 0.5 --expect-revision REV`.
+
 ### Harmonize skin color
 
 Use `correction.type:"harmonize"` for a spatial color correction on a reviewed skin mask. Use `chroma_match` when you need a uniform, luminance-preserving shift to an explicit OKLab color anchor. Work on one subject at a time. Use separately reviewed masks and references for differently lit areas of the face, neck, chest, shoulders, or arms. For adjacent areas under similar light, use one combined mask to avoid fading each side of a shared border. Refine the mask before adding the operation, and apply hard protection wherever makeup, straps, jewelry, hair or another person must remain exact.
@@ -694,6 +728,14 @@ Crop edges use floating-point source-oriented coordinates after EXIF orientation
 
 Use `review batch` to focus inspection on mask spill, missing coverage, abrupt skin transitions, detail loss, clipping, repair artifacts, local deformation and patch mismatches.
 
+Use the delivery profile for final clipping review.
+
+```sh
+openretouch --json --project session.orp review batch --photo PHOTO --issue clipping --profile srgb
+```
+
+The operation priority, source and operation bounds, and intermediate measurements remain in each finding. Read `final_assessment.status` for `still_present`, `resolved`, or `not_verified`. Findings with confirmed final clipping appear first. The final check tests the same clipping endpoint on corresponding pixels that newly clipped at the attributed operation. It accepts matching grids and integer crops that retain the complete region. Other remapping, partially removed regions, insufficient opaque samples, and findings with no equivalent final-image check are labeled `not_verified`. Use `--profile`, `--icc` or `--gamut-compression` to match the output color conversion. The check uses the native final render before export resizing, watermarks, quantization and codec compression.
+
 ```sh
 openretouch --project session.orp review batch --json
 openretouch --project session.orp review batch --photo PHOTO_A,PHOTO_B --limit 20 \
@@ -739,6 +781,35 @@ Use `review batch --include-operation` with artifact output to retrieve the edit
   "strength": 0.5
 }
 ```
+
+### Recover stale retouch dependencies
+
+A guarded `op apply` or review acceptance that changes the input to an active repair or reshape rejects the candidate and retains the current revision. Inspect `error.context.affected_operations` for the affected IDs, their authored and candidate input stage keys and transforms, and the recovery actions. The list follows graph order.
+
+For an upstream glare strength change, save this as `recover.json` with the current photo and operation IDs.
+
+```json
+{
+  "photo": "PHOTO_ID",
+  "expected_revision": "CURRENT_REVISION_UUID",
+  "edits": [{"action": "update", "id": "GLARE_OPERATION_UUID", "strength": 0.45}]
+}
+```
+
+```sh
+openretouch --json --project session.orp review trial-edits recover.json \
+  --compare-roi 200,300,320,240 --artifacts-dir recovery-evidence
+```
+
+The proposal can reuse existing parameters on a changed prefix when the transform is unchanged. The returned `preview_reanchors` lists the operations rendered with provisional anchors. Re-run the trial with a native ROI for each important area and inspect the new contours or donors. If the current revision is already stale, the trial compares with the nearest dependency-valid ancestor and reports its ID as `comparison_revision_id`.
+
+Add a `reanchor` array to the request with the operation UUIDs whose parameters you want to keep against the new input. To revise a retouch or its masks, add an `update` with a replacement `adjustment` after the upstream edit. Use `enabled:false` to set aside a downstream operation. Refresh any stale selections and revise operations whose coordinate grid changed. An omitted re-anchor remains subject to the dependency guard during acceptance.
+
+```sh
+openretouch --json --project session.orp review accept-edits recover.json --request-id recover-1
+```
+
+Acceptance verifies the candidate render and the expected revision before committing one new revision. The previous revision remains available in history.
 
 ### Recover an unresolved region
 

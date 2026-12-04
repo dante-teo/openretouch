@@ -4,7 +4,11 @@ pub(crate) use detection::texture_amplitude;
 pub use diagnosis::*;
 mod correction;
 mod evidence;
+mod final_image;
+mod revision_trial;
 pub use correction::*;
+pub use final_image::*;
+pub use revision_trial::*;
 
 use std::{
     collections::{BTreeMap, HashSet},
@@ -190,6 +194,8 @@ pub struct ReviewOptions {
     pub min_priority: ReviewPriority,
     pub limit: usize,
     pub output: Option<ReviewOutput>,
+    pub final_profile: ExportProfile,
+    pub final_gamut_mapping: GamutMapping,
 }
 
 #[derive(Clone, Debug, JsonSchema, Serialize)]
@@ -222,6 +228,8 @@ pub struct ReviewFinding {
     pub corrections: Vec<ReviewCorrection>,
     pub recovery: Option<ReviewRecovery>,
     pub evidence: ReviewMeasurement,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub final_assessment: Option<FinalFindingAssessment>,
     pub reason: String,
     pub artifact: Option<ReviewArtifact>,
     pub evidence_error: Option<Error>,
@@ -301,6 +309,8 @@ pub struct ReviewReport {
     pub photos: Vec<ReviewedPhoto>,
     pub findings: Vec<ReviewFinding>,
     pub matching_findings: usize,
+    pub final_profile: ProfileInfo,
+    pub final_gamut_mapping: GamutMapping,
     pub contact_sheet: Option<ReviewArtifact>,
     pub contact_sheet_error: Option<Error>,
     pub elapsed_ms: u64,
@@ -545,8 +555,8 @@ fn operation_mask_ids(op: &Operation) -> Vec<Uuid> {
         ..
     } = &op.adjustment
     {
-        if let Some(SkinReference::Region { mask }) = correction.reference() {
-            ids.push(*mask);
+        if let Some(mask) = correction.region_reference() {
+            ids.push(mask);
         }
         if let Some(settings) = correction.harmonization() {
             ids.extend(settings.reference_masks().flat_map(LocalMask::ids));
@@ -746,6 +756,7 @@ fn finding(
         corrections,
         recovery: diagnosis::recovery(review, source_region),
         evidence: candidate.measurement,
+        final_assessment: None,
         reason: reason.into(),
         artifact: None,
         evidence_error: None,
@@ -754,9 +765,16 @@ fn finding(
 }
 
 fn rank_findings(findings: &mut [(ReviewFinding, f64)]) {
+    let final_rank =
+        |finding: &ReviewFinding| match finding.final_assessment.as_ref().map(|f| f.status) {
+            Some(FinalFindingStatus::StillPresent) => 2,
+            Some(FinalFindingStatus::Resolved) => 0,
+            _ => 1,
+        };
     findings.sort_by(|(a, left), (b, right)| {
-        b.priority
-            .cmp(&a.priority)
+        final_rank(b)
+            .cmp(&final_rank(a))
+            .then(b.priority.cmp(&a.priority))
             .then(b.assessment.cmp(&a.assessment))
             .then_with(|| right.total_cmp(left))
             .then(a.id.cmp(&b.id))
@@ -923,16 +941,51 @@ impl Project {
         if let Some(output) = &options.output {
             validate_output(output)?;
         }
+        let final_profile = options.final_profile.info()?;
+        if matches!(options.final_profile, ExportProfile::Custom { .. })
+            && options.final_gamut_mapping == GamutMapping::Compress
+        {
+            return Err(invalid(
+                "gamut compression requires a built-in output profile",
+            ));
+        }
         let ReviewScan { photos, ranked } = self.scan_review(&options.scope, &options.revision)?;
-        let mut selected = ranked
+        let mut selected: Vec<_> = ranked
             .into_iter()
-            .map(|(finding, _)| finding)
-            .filter(|finding| {
+            .filter(|(finding, _)| {
                 finding.priority >= options.min_priority
                     && (options.issues.is_empty() || options.issues.contains(&finding.issue))
+            })
+            .collect();
+        let mut revisions = BTreeMap::new();
+        for (finding, _) in &mut selected {
+            let target = revisions
+                .entry((finding.photo_id, finding.revision_id))
+                .or_insert_with(|| {
+                    let photo = self.photo(&finding.photo_id.to_string())?;
+                    let revision =
+                        visible_revision_in(&self.db, finding.photo_id, finding.revision_id)?;
+                    Ok::<_, Error>((photo, revision))
+                });
+            finding.final_assessment = Some(match target {
+                Ok((photo, revision)) => final_image::assess(
+                    self,
+                    photo,
+                    revision,
+                    finding,
+                    &options.final_profile,
+                    options.final_gamut_mapping,
+                ),
+                Err(error) => FinalFindingAssessment::unverified(error.message.clone()),
             });
-        let mut findings: Vec<_> = selected.by_ref().take(options.limit).collect();
-        let matching_findings = findings.len() + selected.count();
+        }
+        rank_findings(&mut selected);
+        let matching_findings = selected.len();
+        let mut findings: Vec<_> = selected
+            .into_iter()
+            .take(options.limit)
+            .map(|(finding, _)| finding)
+            .collect();
         let (mut contact_sheet, mut contact_sheet_error) = (None, None);
         if let Some(output) = &options.output {
             let mut groups = BTreeMap::<_, Vec<usize>>::new();
@@ -965,6 +1018,8 @@ impl Project {
             photos,
             findings,
             matching_findings,
+            final_profile,
+            final_gamut_mapping: options.final_gamut_mapping,
             contact_sheet,
             contact_sheet_error,
             elapsed_ms: start.elapsed().as_millis() as u64,

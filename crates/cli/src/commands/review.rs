@@ -5,7 +5,10 @@ use std::path::PathBuf;
 use uuid::Uuid;
 
 use super::Context;
-use super::{delivery::Target, parse_roi};
+use super::{
+    delivery::{ProfileArg, Target, select_profile},
+    parse_roi,
+};
 use crate::protocol::{Response, read_json};
 use crate::receipts;
 
@@ -60,6 +63,15 @@ pub(super) enum ReviewCommand {
         /// Issue category, repeatable or comma-separated. Use the JSON issue names.
         #[arg(long = "issue", value_delimiter = ',', value_parser = parse_review_issue)]
         issues: Vec<ReviewIssue>,
+        /// Output RGB profile for final-image clipping. Defaults to sRGB.
+        #[arg(long, value_enum)]
+        profile: Option<ProfileArg>,
+        /// Custom output ICC profile for final-image clipping.
+        #[arg(long, conflicts_with = "profile")]
+        icc: Option<PathBuf>,
+        /// Apply the same built-in profile gamut compression as export.
+        #[arg(long, conflicts_with = "icc")]
+        gamut_compression: bool,
         /// Lowest included priority, one of low, medium or high.
         #[arg(long, default_value = "low", value_parser = parse_review_priority)]
         min_priority: ReviewPriority,
@@ -124,6 +136,21 @@ pub(super) enum ReviewCommand {
         findings: Vec<String>,
         #[command(flatten)]
         filters: ReviewFilters,
+    },
+    /// Preview ordered edits and compatible downstream re-anchors without committing.
+    TrialEdits {
+        /// JSON file using the revision-trial-request schema, or - for stdin.
+        definition: PathBuf,
+        #[arg(long)]
+        artifacts_dir: Option<PathBuf>,
+        /// Native ROI on the final revision grid.
+        #[arg(long, value_parser = parse_roi)]
+        compare_roi: Option<PixelRegion>,
+    },
+    /// Commit explicitly reviewed edits and re-anchors against the expected revision.
+    AcceptEdits {
+        /// JSON file using the revision-trial-request schema, or - for stdin.
+        definition: PathBuf,
     },
     /// Regenerate evidence for one finding from its pinned photo and revision.
     Inspect {
@@ -215,6 +242,12 @@ pub(super) fn review(context: &Context<'_>, command: ReviewCommand) -> Result<Re
         }
         return Ok(Response::Revision(revision));
     }
+    if let ReviewCommand::AcceptEdits { definition } = command {
+        let definition = read_json(&definition)?;
+        return Ok(Response::Revision(
+            context.open()?.accept_trial_edits(&definition, request)?,
+        ));
+    }
     let project = Project::open_for_review(context.path()?)?;
     match command {
         ReviewCommand::Batch {
@@ -223,6 +256,9 @@ pub(super) fn review(context: &Context<'_>, command: ReviewCommand) -> Result<Re
             revision,
             filters,
             issues,
+            profile,
+            icc,
+            gamut_compression,
             min_priority,
             limit,
             artifacts_dir,
@@ -259,6 +295,12 @@ pub(super) fn review(context: &Context<'_>, command: ReviewCommand) -> Result<Re
                 min_priority,
                 limit: limit as usize,
                 output,
+                final_profile: select_profile(profile.unwrap_or_default(), icc)?,
+                final_gamut_mapping: if gamut_compression {
+                    GamutMapping::Compress
+                } else {
+                    GamutMapping::Clip
+                },
             })?;
             if include_operation {
                 for finding in report
@@ -313,7 +355,25 @@ pub(super) fn review(context: &Context<'_>, command: ReviewCommand) -> Result<Re
                 compare_roi,
             )?))
         }
-        ReviewCommand::Accept { .. } => unreachable!("accept opens an editable project"),
+        ReviewCommand::TrialEdits {
+            definition,
+            artifacts_dir,
+            compare_roi,
+        } => {
+            let definition = read_json(&definition)?;
+            let directory = match artifacts_dir {
+                Some(directory) => project.retained_review_directory(&directory)?,
+                None => project.review_artifact_directory(),
+            };
+            Ok(Response::RevisionTrial(project.trial_edits(
+                &definition,
+                &directory,
+                compare_roi,
+            )?))
+        }
+        ReviewCommand::Accept { .. } | ReviewCommand::AcceptEdits { .. } => {
+            unreachable!("accept opens an editable project")
+        }
         ReviewCommand::Inspect {
             target,
             finding,

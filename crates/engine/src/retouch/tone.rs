@@ -69,6 +69,12 @@ pub enum SkinCorrection {
         #[serde(default = "chroma_limit")]
         limit: f32,
     },
+    /// Compress localized specular highlights while retaining skin color and detail.
+    GlareReduce {
+        /// Reviewed coverage of nearby skin under the same light, clear of reflections.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reference_mask: Option<Uuid>,
+    },
     RednessReduce {
         #[serde(default = "redness_threshold")]
         threshold: f32,
@@ -97,6 +103,7 @@ impl SkinCorrection {
         }
         let valid = match self {
             Self::Harmonize { settings } => return settings.validate(),
+            Self::GlareReduce { .. } => true,
             Self::ChromaMatch { reference, limit } => {
                 (0.0..=0.15).contains(limit)
                     && match reference {
@@ -134,6 +141,27 @@ impl SkinCorrection {
             Self::ChromaMatch { reference, .. } => Some(reference),
             _ => None,
         }
+    }
+
+    pub(crate) fn region_reference(&self) -> Option<Uuid> {
+        match self {
+            Self::GlareReduce { reference_mask } => *reference_mask,
+            Self::ChromaMatch {
+                reference: SkinReference::Region { mask },
+                ..
+            } => Some(*mask),
+            _ => None,
+        }
+    }
+}
+
+pub(super) fn reference_mask(target: Uuid) -> LocalMask {
+    LocalMask {
+        target,
+        exclusions: vec![],
+        protections: vec![],
+        use_frozen: false,
+        accept_review: false,
     }
 }
 
@@ -251,13 +279,7 @@ fn match_delta(
             let area = record
                 .bounds
                 .ok_or_else(|| review("skin reference region is empty"))?;
-            let mask = LocalMask {
-                target: *mask,
-                exclusions: vec![],
-                protections: vec![],
-                use_frozen: false,
-                accept_review: false,
-            };
+            let mask = reference_mask(*mask);
             let cov = weights(
                 project,
                 Some(&mask),
@@ -282,6 +304,9 @@ pub(super) fn skin(
 ) -> Result<()> {
     if let Some(settings) = correction.harmonization() {
         return super::harmonize::apply(input, patch, coverage, project, settings, strength);
+    }
+    if let SkinCorrection::GlareReduce { reference_mask } = correction {
+        return super::glare::apply(input, patch, coverage, project, *reference_mask, strength);
     }
     let delta = if let SkinCorrection::ChromaMatch { reference, limit } = correction {
         match_delta(input, coverage, reference, project, *limit)?

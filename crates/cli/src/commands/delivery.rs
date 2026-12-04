@@ -145,7 +145,10 @@ impl Output {
     }
 }
 
-fn select_profile(profile: ProfileArg, icc_file: Option<PathBuf>) -> Result<ExportProfile> {
+pub(super) fn select_profile(
+    profile: ProfileArg,
+    icc_file: Option<PathBuf>,
+) -> Result<ExportProfile> {
     let profile = if let Some(path) = icc_file {
         let file = std::fs::File::open(&path)?;
         if file.metadata()?.len() > 1024 * 1024 {

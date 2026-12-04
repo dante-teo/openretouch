@@ -384,6 +384,25 @@ struct ColorSamples {
     composite: bool,
 }
 
+pub(crate) fn clipping_samples(
+    pixels: &[Pixel],
+    profile: &ExportProfile,
+    gamut_mapping: GamutMapping,
+) -> Result<Vec<(bool, bool)>> {
+    let options = ExportOptions {
+        profile: profile.clone(),
+        gamut_mapping,
+        ..Default::default()
+    };
+    ColorSamples::new(&options, &profile.icc()?, false)?.convert(pixels, |rgb, _| {
+        // The sRGB transfer function represents white one float below 1.0.
+        (
+            rgb.iter().all(|&v| v <= 0.0),
+            rgb.iter().any(|&v| v >= 1.0 - f32::EPSILON),
+        )
+    })
+}
+
 impl ColorSamples {
     fn new(options: &ExportOptions, icc: &[u8], composite: bool) -> Result<Self> {
         Ok(Self {

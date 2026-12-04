@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 use crate::{
     Adjustment, BlemishSet, DonorSource, Error, ErrorCode, ExternalPreparation, FlyawaySet, Graph,
-    LocalMask, NamedSample, Photo, ResolvedMask, Result, Retouch, SkinReference, VisionAnalysis,
+    LocalMask, NamedSample, Photo, ResolvedMask, Result, Retouch, VisionAnalysis,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -92,8 +92,8 @@ impl Reachable {
                                     self.masks(masks);
                                 }
                             }
-                            if let Some(SkinReference::Region { mask }) = correction.reference() {
-                                self.add(Kind::Mask, *mask);
+                            if let Some(mask) = correction.region_reference() {
+                                self.add(Kind::Mask, mask);
                             }
                         }
                         _ => {}

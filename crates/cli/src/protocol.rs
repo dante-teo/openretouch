@@ -87,6 +87,8 @@ pub(crate) enum SchemaName {
     ReviewVerification,
     CorrectionTrialRequest,
     CorrectionTrial,
+    RevisionTrialRequest,
+    RevisionTrial,
     QualityInspection,
 }
 
@@ -171,6 +173,7 @@ pub(crate) enum Response {
     ReviewFinding(ReviewFinding),
     ReviewVerification(ReviewVerification),
     CorrectionTrial(CorrectionTrial),
+    RevisionTrial(RevisionTrial),
     CorrectionAcceptance(receipts::CorrectionAcceptance),
     QualityInspection(QualityInspection),
 }
@@ -260,6 +263,8 @@ pub(crate) fn schema(name: SchemaName, variant: Option<&str>) -> Result<Response
         SchemaName::ReviewVerification => schema_for!(ReviewVerification),
         SchemaName::CorrectionTrialRequest => schema_for!(CorrectionTrialRequest),
         SchemaName::CorrectionTrial => schema_for!(CorrectionTrial),
+        SchemaName::RevisionTrialRequest => schema_for!(RevisionTrialRequest),
+        SchemaName::RevisionTrial => schema_for!(RevisionTrial),
         SchemaName::QualityInspection => schema_for!(QualityInspection),
     })?;
     Ok(Response::Schema(match variant {

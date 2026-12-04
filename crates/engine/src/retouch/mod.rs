@@ -4,6 +4,7 @@ mod brush;
 mod contour;
 mod evidence;
 mod exposure_repair;
+mod glare;
 mod hair;
 pub(crate) mod harmonize;
 mod repair;
@@ -858,21 +859,11 @@ pub(crate) fn check_dependencies(
         }
     }
     if let Retouch::Skin { correction } = parameters {
-        match correction.reference() {
-            Some(tone::SkinReference::Region { mask }) => {
-                let reference = LocalMask {
-                    target: *mask,
-                    exclusions: vec![],
-                    protections: vec![],
-                    use_frozen: false,
-                    accept_review: false,
-                };
-                check_masks(&project.db, photo, &reference, stages)?;
-            }
-            Some(tone::SkinReference::NamedSample { id }) => {
-                project.named_sample(*id)?;
-            }
-            _ => {}
+        if let Some(mask) = correction.region_reference() {
+            check_masks(&project.db, photo, &tone::reference_mask(mask), stages)?;
+        }
+        if let Some(tone::SkinReference::NamedSample { id }) = correction.reference() {
+            project.named_sample(*id)?;
         }
     }
     if let Some(settings) = parameters.harmonization() {
@@ -979,25 +970,11 @@ pub(crate) fn validate_refs(
         }
     }
     if let Retouch::Skin { correction } = parameters {
-        match correction.reference() {
-            Some(tone::SkinReference::Region { mask }) => {
-                crate::selection::check_photo(&crate::selection::mask_in(db, *mask)?, photo)?;
-            }
-            Some(tone::SkinReference::NamedSample { id }) => {
-                db.query_row(
-                    "SELECT id FROM color_samples WHERE id=?1",
-                    [id.to_string()],
-                    |_| Ok(()),
-                )
-                .map_err(|error| match error {
-                    rusqlite::Error::QueryReturnedNoRows => Error::new(
-                        ErrorCode::NotFound,
-                        format!("named sample {id} was not found"),
-                    ),
-                    other => other.into(),
-                })?;
-            }
-            _ => {}
+        if let Some(mask) = correction.region_reference() {
+            crate::selection::check_photo(&crate::selection::mask_in(db, mask)?, photo)?;
+        }
+        if let Some(tone::SkinReference::NamedSample { id }) = correction.reference() {
+            crate::sampling::named_sample_in(db, *id)?;
         }
     }
     Ok(())

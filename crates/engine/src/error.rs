@@ -1,5 +1,6 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -80,6 +81,29 @@ pub struct ErrorContext {
     pub batch_id: Option<uuid::Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recovery: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub affected_operations: Vec<OperationDependency>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DependencyAction {
+    Reanchor,
+    Revise,
+    Disable,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
+pub struct OperationDependency {
+    pub operation: Uuid,
+    pub input_stage: usize,
+    pub code: ErrorCode,
+    pub detail: String,
+    pub authored_input_stage_key: Option<String>,
+    pub candidate_input_stage_key: String,
+    pub authored_transform_id: Option<String>,
+    pub candidate_transform_id: String,
+    pub actions: Vec<DependencyAction>,
 }
 
 impl Error {

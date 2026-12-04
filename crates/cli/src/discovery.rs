@@ -80,6 +80,8 @@ fn capabilities() -> Capabilities {
             "contact_sheet",
             "batch_visual_review",
             "correction_trials",
+            "revision_edit_trials",
+            "final_clipping_assessment",
             "incremental_review_verification",
             "history",
             "jobs",
@@ -98,6 +100,7 @@ fn capabilities() -> Capabilities {
             "classical_inpainting",
             "cloning",
             "skin_retouching",
+            "skin_glare_reduction",
             "spatial_skin_harmonization",
             "frequency_separation",
             "dodge_and_burn",
@@ -285,6 +288,8 @@ impl Category {
                     "review batch",
                     "review inspect",
                     "review trial",
+                    "review trial-edits",
+                    "review accept-edits",
                     "review verify",
                 ],
                 &[
@@ -293,6 +298,7 @@ impl Category {
                     "review-intent",
                     "review-finding",
                     "correction-trial-request",
+                    "revision-trial-request",
                 ],
                 json!({
                     "defaults": {"image_long_edge": 1600, "compare_long_edge": 1200, "review_artifacts": "opt in"},

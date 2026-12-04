@@ -45,7 +45,7 @@ pub use batch::*;
 pub use collection::*;
 pub use compound::*;
 pub use delivery::{ExportResample, ExportResize, ResizeMode};
-pub use error::{Error, ErrorCode, ErrorContext, Result};
+pub use error::{DependencyAction, Error, ErrorCode, ErrorContext, OperationDependency, Result};
 pub use export::{
     ExportOptions, ExportProfile, GamutMapping, JpegSubsampling, MetadataField, MetadataPolicy,
     PngCompression, ProfileInfo, TiffCompression,

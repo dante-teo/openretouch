@@ -681,24 +681,79 @@ impl Project {
 
     pub(crate) fn checked_stages(&self, photo: &Photo, revision: &Revision) -> Result<Vec<Stage>> {
         let stages = stages(photo, &revision.graph)?;
+        let mut first = None;
+        let mut affected = Vec::new();
         for (index, op) in revision.graph.operations.iter().enumerate() {
-            if stages[index].key != stages[index + 1].key {
-                self.check_operation_dependencies(photo, op, &stages[..=index])
-                    .map_err(|error| {
-                        let code = error.code;
-                        error.with_context(|context| {
-                        context.photo = Some(photo.short_id.clone());
-                        context.operation = Some(op.id);
-                        context.current_revision = Some(photo.current_revision);
-                        if context.recovery.is_none() {
-                            context.recovery = match code {
-                                ErrorCode::StaleMask | ErrorCode::MaskNeedsReview => Some("Inspect the operation and resolve its mask at the intended stage.".into()),
-                                ErrorCode::StaleRetouch | ErrorCode::RetouchNeedsReview => Some("Inspect the changed input stage and review or replace the operation before re-anchoring.".into()),
-                                _ => None,
-                            };
-                        }
-                    })})?;
+            if stages[index].key == stages[index + 1].key {
+                continue;
             }
+            if let Err(error) = self.check_operation_dependencies(photo, op, &stages[..=index]) {
+                if matches!(
+                    error.code,
+                    ErrorCode::StaleRetouch
+                        | ErrorCode::RetouchNeedsReview
+                        | ErrorCode::StaleMask
+                        | ErrorCode::MaskNeedsReview
+                ) {
+                    let input = &stages[index];
+                    let anchor = op.anchor.as_ref();
+                    let mut actions = vec![DependencyAction::Revise, DependencyAction::Disable];
+                    if error.code == ErrorCode::StaleRetouch
+                        && anchor.is_some_and(|anchor| anchor.transform_id == input.transform_id)
+                    {
+                        actions.insert(0, DependencyAction::Reanchor);
+                    }
+                    affected.push(OperationDependency {
+                        operation: op.id,
+                        input_stage: index,
+                        code: error.code,
+                        detail: error.message.clone(),
+                        authored_input_stage_key: anchor
+                            .and_then(|anchor| anchor.input_stage_key.clone()),
+                        candidate_input_stage_key: input.key.clone(),
+                        authored_transform_id: anchor.map(|anchor| anchor.transform_id.clone()),
+                        candidate_transform_id: input.transform_id.clone(),
+                        actions,
+                    });
+                }
+                if first.is_none() {
+                    first = Some((op.id, error));
+                }
+            }
+        }
+        if let Some((operation, mut error)) = first {
+            let code = error.code;
+            let stale_retouch = affected
+                .iter()
+                .any(|item| item.code == ErrorCode::StaleRetouch);
+            if stale_retouch {
+                error.message = format!(
+                    "{} Affected operations: {}. Use review trial-edits to preview recovery.",
+                    error.message,
+                    affected
+                        .iter()
+                        .map(|item| format!("{} ({:?})", item.operation, item.code))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            }
+            return Err(error.with_context(|context| {
+                context.photo = Some(photo.short_id.clone());
+                context.operation = Some(operation);
+                context.current_revision = Some(photo.current_revision);
+                if context.recovery.is_none() {
+                    context.recovery = if stale_retouch {
+                        Some("Use review trial-edits with the proposed edit, then confirm reviewed re-anchors or revised definitions with review accept-edits.".into())
+                    } else {
+                        match code {
+                            ErrorCode::StaleMask | ErrorCode::MaskNeedsReview => Some("Inspect the operation and resolve its mask at the intended stage.".into()),
+                            ErrorCode::RetouchNeedsReview => Some("Inspect the changed input stage and review or replace the operation before re-anchoring.".into()),
+                            _ => None,
+                        }
+                    };
+                }
+                context.affected_operations = affected;
+            }));
         }
         Ok(stages)
     }
