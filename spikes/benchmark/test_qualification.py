@@ -1,6 +1,7 @@
 """Tests for diagnostic comparison and required-suite failure."""
 
 from copy import deepcopy
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -32,6 +33,12 @@ def completed_core():
 
 
 class RequiredSuiteTests(unittest.TestCase):
+    def test_r7_baseline_bytes_are_immutable(self):
+        self.assertEqual(
+            hashlib.sha256((HERE / "baseline-v0.3.0.json").read_bytes()).hexdigest(),
+            "277c1e2ca8f87d4d4301299600cc976040f59ae85e6a22d3bef5c76342986e96",
+        )
+
     def test_current_recipes_preserve_historical_bounds_and_fingerprints(self):
         for name in ("skin-smooth", "makeup-protected-smoothing", "frequency", "boundary-flyaway"):
             with self.subTest(case=name):

@@ -59,7 +59,6 @@ jobs:
               test -f .agents/skills/photo-retoucher/SKILL.md
               test -f licenses/clap-*/LICENSE-MIT
               if [[ "$archive" == *-homebrew.tar.gz ]]; then
-                cmp .agents/skills/photo-retoucher/SKILL.md skills/photo-retoucher/SKILL.md
                 python3 -c 'import json; assert json.load(open("doctor.json"))["result"]["data"]["libheif"]'
                 test -f spikes/benchmark/baseline-v0.3.0.json
               fi

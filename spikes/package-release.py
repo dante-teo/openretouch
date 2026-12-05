@@ -12,7 +12,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 DISTRIBUTION_FILES = ("Cargo.lock", "LICENSE", "THIRD_PARTY_NOTICES.md")
-HOMEBREW_DIRS = ("docs", "examples", "skills", "spikes")
+HOMEBREW_DIRS = ("examples", "spikes")
 
 
 def collect_licenses(packages, destination):

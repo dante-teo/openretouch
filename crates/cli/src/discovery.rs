@@ -164,8 +164,8 @@ pub enum Category {
 #[derive(Serialize, JsonSchema)]
 pub struct CapabilityIndex {
     categories: Vec<String>,
-    category_query: &'static str,
-    schema_query: &'static str,
+    pub(crate) category_query: &'static str,
+    pub(crate) schema_query: &'static str,
 }
 
 impl CapabilityIndex {

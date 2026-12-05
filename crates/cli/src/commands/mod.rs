@@ -73,7 +73,7 @@ enum Command {
         #[arg(long)]
         variant: Option<String>,
     },
-    /// Install the bundled Photo Retoucher skill for a project.
+    /// Install Photo Retoucher CLI discovery for a project.
     Skill {
         #[command(subcommand)]
         command: skill::SkillCommand,

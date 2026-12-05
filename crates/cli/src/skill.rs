@@ -4,11 +4,35 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use clap::{Subcommand, ValueEnum};
+use clap::{CommandFactory, Subcommand, ValueEnum};
 use openretouch_engine::{Error, ErrorCode, Result};
 use tempfile::NamedTempFile;
 
-const PHOTO_RETOUCHER: &[u8] = include_bytes!("../../../skills/photo-retoucher/SKILL.md");
+use crate::{commands::Cli, discovery::CapabilityIndex};
+
+fn photo_retoucher() -> String {
+    let command = Cli::command();
+    let name = command.get_name();
+    let index = CapabilityIndex::new();
+    format!(
+        concat!(
+            "---\n",
+            "name: photo-retoucher\n",
+            "description: Discover OpenRetouch photo editing commands and typed inputs.\n",
+            "---\n\n",
+            "# Photo Retoucher\n\n",
+            "```sh\n",
+            "{name} --help\n",
+            "{name} capabilities\n",
+            "{name} {category}\n",
+            "{name} {schema}\n",
+            "```\n",
+        ),
+        name = name,
+        category = index.category_query,
+        schema = index.schema_query,
+    )
+}
 
 #[derive(Subcommand)]
 pub enum SkillCommand {
@@ -17,7 +41,7 @@ pub enum SkillCommand {
         /// Agent that will discover the project-local skill.
         #[arg(long, value_enum, default_value = "codex")]
         agent: Agent,
-        /// Replace an existing SKILL.md with the bundled version.
+        /// Replace an existing SKILL.md with the generated version.
         #[arg(long)]
         force: bool,
     },
@@ -54,12 +78,13 @@ pub fn install(agent: Agent, force: bool) -> Result<PathBuf> {
     }
 
     let path = directory.join("SKILL.md");
-    if already_installed(&path, force)? {
+    let content = photo_retoucher();
+    if already_installed(&path, content.as_bytes(), force)? {
         return Ok(path);
     }
 
     let mut staged = NamedTempFile::new_in(directory)?;
-    staged.write_all(PHOTO_RETOUCHER)?;
+    staged.write_all(content.as_bytes())?;
     if force {
         staged.persist(&path).map_err(|error| error.error)?;
     } else {
@@ -67,14 +92,14 @@ pub fn install(agent: Agent, force: bool) -> Result<PathBuf> {
             Ok(_) => {}
             Err(error)
                 if error.error.kind() == ErrorKind::AlreadyExists
-                    && already_installed(&path, false)? => {}
+                    && already_installed(&path, content.as_bytes(), false)? => {}
             Err(error) => return Err(error.error.into()),
         }
     }
     Ok(path)
 }
 
-fn already_installed(path: &Path, force: bool) -> Result<bool> {
+fn already_installed(path: &Path, content: &[u8], force: bool) -> Result<bool> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
@@ -86,7 +111,7 @@ fn already_installed(path: &Path, force: bool) -> Result<bool> {
             format!("{} must be a regular file", path.display()),
         ));
     }
-    if fs::read(path)? == PHOTO_RETOUCHER {
+    if fs::read(path)? == content {
         return Ok(true);
     }
     if force {

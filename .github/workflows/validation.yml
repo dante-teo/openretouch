@@ -29,4 +29,5 @@ jobs:
       - run: cargo test --workspace --locked
       - run: python3 -m unittest discover -s spikes/benchmark -p 'test_*.py'
       - run: python3 spikes/check-doc-links.py
+      - run: python3 spikes/check-examples.py target/debug/openretouch
       - run: git diff --check

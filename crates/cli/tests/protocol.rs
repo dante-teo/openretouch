@@ -5,13 +5,14 @@ use serde_json::json;
 use std::fs;
 
 #[test]
-fn skill_install_writes_the_bundled_skill_in_the_current_directory() {
+fn skill_install_writes_discovery_in_the_current_directory() {
     let folder = tempfile::tempdir().unwrap();
     let root = folder.path().canonicalize().unwrap();
     let project = root.join("working folder");
     fs::create_dir(&project).unwrap();
     let destination = project.join(".agents/skills/photo-retoucher/SKILL.md");
-    let bundle = include_str!("../../../skills/photo-retoucher/SKILL.md");
+    let index = ok(&project.join("unused.orp"), &["capabilities"]);
+    let mut first_install = None;
 
     for _ in 0..2 {
         let response = decode(
@@ -24,7 +25,20 @@ fn skill_install_writes_the_bundled_skill_in_the_current_directory() {
         );
         assert_eq!(response["result"]["kind"], "saved_path");
         assert_eq!(response["result"]["data"], as_path(&destination));
-        assert_eq!(fs::read_to_string(&destination).unwrap(), bundle);
+        let contents = fs::read_to_string(&destination).unwrap();
+        assert!(contents.starts_with("---\nname: photo-retoucher\ndescription: "));
+        assert!(contents.contains("\n# Photo Retoucher\n\n```sh\nopenretouch --help\n"));
+        assert!(contents.ends_with("\n```\n"));
+        for shortcut in ["category_query", "schema_query"] {
+            let query = index[shortcut].as_str().unwrap();
+            assert!(
+                contents
+                    .lines()
+                    .any(|line| line == format!("openretouch {query}"))
+            );
+        }
+        let first = first_install.get_or_insert_with(|| contents.clone());
+        assert_eq!(&contents, first);
     }
     assert!(!root.join(".agents").exists());
 }
@@ -41,7 +55,7 @@ fn skill_install_for_claude_preserves_a_custom_skill_until_forced() {
         .args(["--json", "skill", "install", "--agent", "claude"]);
 
     decode(install.output().unwrap(), 0);
-    assert!(destination.is_file());
+    let generated = fs::read_to_string(&destination).unwrap();
     assert!(!folder.path().join(".agents").exists());
     fs::write(&destination, "custom skill").unwrap();
 
@@ -50,10 +64,7 @@ fn skill_install_for_claude_preserves_a_custom_skill_until_forced() {
     assert_eq!(fs::read_to_string(&destination).unwrap(), "custom skill");
 
     decode(install.arg("--force").output().unwrap(), 0);
-    assert_eq!(
-        fs::read_to_string(&destination).unwrap(),
-        include_str!("../../../skills/photo-retoucher/SKILL.md")
-    );
+    assert_eq!(fs::read_to_string(&destination).unwrap(), generated);
 }
 
 #[cfg(unix)]
@@ -122,6 +133,35 @@ fn json_help_version_and_parse_errors_use_one_envelope() {
     assert_eq!(literal.status.code(), Some(2));
     assert!(literal.stdout.is_empty());
     assert!(String::from_utf8_lossy(&literal.stderr).contains("provide --project"));
+}
+
+#[test]
+fn capability_categories_advertise_working_commands_and_schemas() {
+    let directory = tempfile::tempdir().unwrap();
+    let project = directory.path().join("unused.orp");
+    let index = ok(&project, &["capabilities"]);
+    for category in index["categories"].as_array().unwrap() {
+        let category = category.as_str().unwrap();
+        let report = ok(&project, &["capabilities", "--category", category]);
+        assert_eq!(report["category"], category);
+
+        for workflow in report["workflows"].as_array().unwrap() {
+            let workflow = workflow.as_str().unwrap();
+            let help = cli()
+                .args(workflow.split_whitespace())
+                .args(["--help", "--json"])
+                .output()
+                .unwrap();
+            let envelope = decode(help, 0);
+            assert_eq!(envelope["result"]["kind"], "help", "{workflow}");
+        }
+
+        for contract in report["schemas"].as_array().unwrap() {
+            let contract = contract.as_str().unwrap();
+            let schema = ok(&project, &["schema", contract]);
+            assert!(schema["$schema"].is_string(), "{contract}");
+        }
+    }
 }
 
 #[test]
