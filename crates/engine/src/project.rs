@@ -272,7 +272,10 @@ fn project_path(path: &Path) -> Result<PathBuf> {
 }
 
 fn workspace() -> Result<tempfile::TempDir> {
-    let directory = tempfile::Builder::new().prefix("openretouch-").tempdir()?;
+    let temporary_root = std::env::temp_dir().canonicalize()?;
+    let directory = tempfile::Builder::new()
+        .prefix("openretouch-")
+        .tempdir_in(temporary_root)?;
     fs::create_dir(directory.path().join("originals"))?;
     Ok(directory)
 }
