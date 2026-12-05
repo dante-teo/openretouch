@@ -159,6 +159,13 @@ class CLI:
         entry["status"] = "evaluated"
         return envelope["result"]["data"]
 
+    def extract_asset(self, asset):
+        target = self.directory / "extracted" / asset
+        if not target.exists():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            self.run("extract-asset", "project", "extract-asset", asset, target)
+        return target
+
     def request(self, phase, args, data, *options, **kwargs):
         path = save(self.directory / f"{len(self.events)+1:03d}-{phase}-input.json", data)
         return self.run(phase, *args, path, *options, **kwargs)

@@ -11,7 +11,7 @@ fn skill_install_writes_discovery_in_the_current_directory() {
     let project = root.join("working folder");
     fs::create_dir(&project).unwrap();
     let destination = project.join(".agents/skills/photo-retoucher/SKILL.md");
-    let index = ok(&project.join("unused.orp"), &["capabilities"]);
+    let index = ok(&project.join("unused.json"), &["capabilities"]);
     let mut first_install = None;
 
     for _ in 0..2 {
@@ -28,7 +28,8 @@ fn skill_install_writes_discovery_in_the_current_directory() {
         let contents = fs::read_to_string(&destination).unwrap();
         assert!(contents.starts_with("---\nname: photo-retoucher\ndescription: "));
         assert!(contents.contains("\n# Photo Retoucher\n\n```sh\nopenretouch --help\n"));
-        assert!(contents.ends_with("\n```\n"));
+        assert!(contents.contains("\n```\n\n## Projects\n"));
+        assert!(contents.contains("## Migrating a legacy .orp folder"));
         for shortcut in ["category_query", "schema_query"] {
             let query = index[shortcut].as_str().unwrap();
             assert!(
@@ -89,7 +90,7 @@ fn skill_install_rejects_a_symlinked_agent_directory() {
 #[test]
 fn scoped_schema_keeps_reachable_definitions_and_omits_unrequested_variants() {
     let dir = tempfile::tempdir().unwrap();
-    let project = dir.path().join("unused.orp");
+    let project = dir.path().join("unused.json");
     let full = ok(&project, &["schema", "photographic"]);
     let single = ok(&project, &["schema", "photographic", "--variant", "curve"]);
     assert_eq!(single["oneOf"].as_array().unwrap().len(), 1);
@@ -138,7 +139,7 @@ fn json_help_version_and_parse_errors_use_one_envelope() {
 #[test]
 fn capability_categories_advertise_working_commands_and_schemas() {
     let directory = tempfile::tempdir().unwrap();
-    let project = directory.path().join("unused.orp");
+    let project = directory.path().join("unused.json");
     let index = ok(&project, &["capabilities"]);
     for category in index["categories"].as_array().unwrap() {
         let category = category.as_str().unwrap();

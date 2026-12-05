@@ -588,7 +588,7 @@ fn read_cache<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
 fn write_cache(project: &Project, path: &Path, data: &impl Serialize) -> Result<()> {
     let data = serde_json::to_vec(data)?;
     if data.len() + blake3::OUT_LEN <= 32 * 1024 * 1024 {
-        crate::cache::write(project, path, blake3::hash(&data).as_bytes(), &data)?;
+        let _ = crate::cache::write(project, path, blake3::hash(&data).as_bytes(), &data);
     }
     Ok(())
 }
@@ -866,7 +866,7 @@ impl Project {
                 let masks = review.mask_ids(intent);
                 item.selection_problems = diagnosis::selection_problems(&review, &masks)?;
                 let cache = self
-                    .root
+                    .cache_root()
                     .join(CACHE_DIRECTORY)
                     .join(review.dependency_key(&masks)?);
                 let scan = if let Some(scan) = read_cache::<Scan>(&cache) {
@@ -1063,7 +1063,7 @@ impl Project {
     }
 
     pub fn review_artifact_directory(&self) -> PathBuf {
-        self.root.join(crate::storage::INSPECTION)
+        self.cache_root().join(crate::storage::INSPECTION)
     }
 
     pub fn retained_review_directory(&self, path: &Path) -> Result<PathBuf> {
@@ -1072,14 +1072,14 @@ impl Project {
             if let Ok(canonical) = ancestor.canonicalize()
                 && canonical
                     .join(path.strip_prefix(ancestor).expect("ancestor"))
-                    .starts_with(self.review_artifact_directory())
+                    .starts_with(self.cache_root())
             {
                 return Err(invalid(
                     "choose a retained evidence directory outside automatic inspection storage",
                 ));
             }
         }
-        if path.starts_with(self.review_artifact_directory()) {
+        if path.starts_with(self.cache_root()) {
             return Err(invalid(
                 "choose a retained evidence directory outside automatic inspection storage",
             ));

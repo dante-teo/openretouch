@@ -101,7 +101,7 @@ def patch_case(cli, source, name, output):
     prepared = cli.request(f"{name}-prepare", ("external", "prepare"), {
         "photo": photo, "crop": rect(box),
     })
-    pinned = cli.project / prepared["manifest"]["image"]["path"]
+    pinned = cli.extract_asset(prepared["manifest"]["image"]["path"])
     alternative = output / f"{name}-candidate.png"
     subprocess.run(["magick", str(pinned), *operation, str(alternative)], check=True)
     candidate = cli.request(f"{name}-import", ("external", "import"), {
@@ -241,7 +241,7 @@ def main():
     output.mkdir(parents=True)
     runtime = os.environ | {"RAYON_NUM_THREADS": "10", "OPENRETOUCH_MEMORY_MIB": "4096",
                             "OPENRETOUCH_CACHE_MIB": "4096", "MAGICK_THREAD_LIMIT": "1"}
-    cli = CLI(args.cli.resolve(), output / "review.orp", runtime)
+    cli = CLI(args.cli.resolve(), output / "review.json", runtime)
     cli.run("create", "project", "create")
     workload = {
         "shoulder-leak": SHOULDER, "excess-feather": SHOULDER, "shoulder-clean": SHOULDER,
@@ -251,7 +251,7 @@ def main():
     paths = {name: verify_fixture(args.fixtures, name, False).resolve() for name in set(workload.values())}
     cases, intents = {}, []
     for name, fixture in workload.items():
-        source, = cli.run(f"import-{name}", "import", "--reference", paths[fixture])
+        source, = cli.run(f"import-{name}", "import", paths[fixture])
         if fixture == HAIR:
             revision, truth, intent = patch_case(cli, source, name, output)
         else:

@@ -806,7 +806,7 @@ impl Project {
         };
         let mut source = self.open_verified_source(photo)?;
         self.check_render_cancellation()?;
-        let cache = self.root.join(crate::storage::RENDER_CACHE);
+        let cache = self.cache_root().join(crate::storage::RENDER_CACHE);
         let passes = render_passes(&revision.graph.operations, &stages);
         if let Some(roi) = roi {
             self.check_render_pixels(roi.width, roi.height, 20)?;

@@ -192,21 +192,6 @@ impl ExternalPatch {
         )
     }
 
-    pub(crate) fn migration_changes_resampling(&self, db: &Connection) -> Result<bool> {
-        let prepared = store::preparation_in(db, self.preparation)?;
-        let candidate = store::candidate(&prepared, self.candidate)?;
-        let placement = self.placement.unwrap_or(candidate.placement);
-        self.check_resampling(candidate.content, placement)?;
-        // The original resize can differ on scaled returns. Registration also now
-        // leaves unsupported samples transparent instead of writing a gray fill.
-        Ok((candidate.content.width, candidate.content.height)
-            != (placement.width, placement.height)
-            || self
-                .blend
-                .alignment
-                .is_some_and(|matrix| matrix != transform::PatchTransform::IDENTITY))
-    }
-
     pub(super) fn check_resampling(
         &self,
         content: PixelRegion,
@@ -1497,7 +1482,7 @@ mod tests {
     #[test]
     fn external_application_rejects_invalid_blend_before_loading_dependencies() {
         let temporary = tempfile::tempdir().unwrap();
-        let path = temporary.path().join("test.orp");
+        let path = temporary.path().join("test.json");
         Project::create(&path, None).unwrap();
         let mut project = Project::open(&path).unwrap();
         let error = project
@@ -1527,7 +1512,7 @@ mod tests {
     #[test]
     fn saved_out_of_range_blend_keeps_its_value_but_new_edits_reject_it() {
         let temporary = tempfile::tempdir().unwrap();
-        let path = temporary.path().join("test.orp");
+        let path = temporary.path().join("test.json");
         let input = temporary.path().join("source.png");
         image::RgbImage::from_pixel(4, 3, image::Rgb([128, 96, 54]))
             .save(&input)

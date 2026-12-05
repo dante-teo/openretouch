@@ -562,7 +562,7 @@ impl Project {
         let mask = &selection.mask;
         let exact_compressed_match = compressed.is_some_and(|expected| {
             let path = std::path::Path::new("masks-v1").join(&mask.asset_blake3);
-            crate::package::open_regular(&self.root, &path)
+            crate::assets::open_regular(&self.root, &path)
                 .ok()
                 .and_then(|mut file| hash_file(&mut file).ok())
                 .is_some_and(|digest| expected.to_hex().as_str() == digest)
@@ -713,7 +713,7 @@ mod tests {
     #[test]
     fn prepared_shape_rechecks_the_published_bytes() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("project.orp");
+        let root = dir.path().join("project.json");
         Project::create(&root, None).unwrap();
         let mut project = Project::open(&root).unwrap();
         let path = dir.path().join("source.png");
@@ -734,7 +734,8 @@ mod tests {
             .remove(&(photo.id, 0))
             .unwrap();
         assert!(shape.compressed.is_some());
-        let asset = root
+        let asset = project
+            .root
             .join("masks-v1")
             .join(&shape.selection.mask.asset_blake3);
         std::fs::write(asset, b"corrupt compressed mask data").unwrap();

@@ -11,7 +11,7 @@ raw=$2
 display=$3
 reference=$4
 mkdir "$work"
-project="$work/correction.orp"
+project="$work/correction.json"
 run() { openretouch --json --project "$project" "$@"; }
 id() { jq -er "$1"; }
 

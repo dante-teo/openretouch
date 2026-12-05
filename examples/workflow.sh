@@ -4,7 +4,7 @@ set -euo pipefail
 source_photo=${1:?usage: workflow.sh PHOTO NEW_DIRECTORY}
 work=${2:?usage: workflow.sh PHOTO NEW_DIRECTORY}
 mkdir "$work"
-project="$work/session.orp"
+project="$work/session.json"
 run() { openretouch --json --project "$project" "$@"; }
 
 run project create

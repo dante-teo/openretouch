@@ -9,7 +9,7 @@ test "$#" -gt 0
 mkdir "$work"
 work=$(cd "$work" && pwd)
 mkdir "$work/outputs"
-project="$work/delivery.orp"
+project="$work/delivery.json"
 
 run() { openretouch --json --project "$project" "$@"; }
 run project create > /dev/null
@@ -52,6 +52,5 @@ jq -e '.result.data.status == "completed"' "$work/result.json" > /dev/null
 jq -r '.result.data.photos[].export_jobs[]' "$work/result.json" | while IFS= read -r job; do
     run jobs verify "$job" > /dev/null
 done
-run project package "$work/portable" > /dev/null
-run project validate-package "$work/portable" > /dev/null
-openretouch --json --project "$work/restored.orp" project restore "$work/portable"
+cp "$project" "$work/reopened.json"
+openretouch --json --project "$work/reopened.json" project validate

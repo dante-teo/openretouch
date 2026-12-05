@@ -13,9 +13,7 @@ pub(crate) use regions::{
     subject_laterality, subject_silhouette, validate_role,
 };
 pub use runtime::{ModelManifest, RuntimeManifest, VisionCapabilities};
-pub(crate) use runtime::{
-    analysis_in, frozen_grid_size, subject_in, subject_role, validate_evidence,
-};
+pub(crate) use runtime::{analysis_in, subject_in, subject_role, validate_evidence};
 
 #[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]

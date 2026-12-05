@@ -1226,7 +1226,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("source.png");
         image::RgbImage::new(16, 8).save(&source).unwrap();
-        let root = dir.path().join("test.orp");
+        let root = dir.path().join("test.json");
         Project::create(&root, None).unwrap();
         let mut project = Project::open(&root).unwrap();
         let photo = project

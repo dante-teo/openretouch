@@ -1,4 +1,3 @@
 target/
-*.orp/
 __pycache__/
 .DS_Store

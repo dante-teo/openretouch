@@ -64,7 +64,7 @@ def main():
     args = parser.parse_args()
     root = args.output.resolve()
     root.mkdir()
-    command = [str(args.cli.resolve()), "--json", "--project", str(root / "validation.orp")]
+    command = [str(args.cli.resolve()), "--json", "--project", str(root / "validation.json")]
 
     def run(*words, ok=True, env=None):
         start = perf_counter()

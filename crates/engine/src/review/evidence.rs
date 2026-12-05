@@ -208,20 +208,26 @@ fn panel_raster(area: PixelRegion, pixel: impl Fn(u32, u32) -> color::Pixel) -> 
 fn cache_record(project: &Project, directory: &Path, key: &str) -> Result<PathBuf> {
     let key = serde_json::to_vec(&(VERSION, directory, key))?;
     Ok(project
-        .root
+        .cache_root()
         .join(CACHE_DIRECTORY)
         .join(format!("artifact-{}", blake3::hash(&key))))
 }
 
 fn cached_artifact(path: &Path, revision: Option<Uuid>) -> Option<ReviewArtifact> {
     let mut artifact: ReviewArtifact = read_cache(path)?;
-    if hash_path(&artifact.path).ok()? != artifact.blake3 {
-        return None;
-    }
-    if let Some(mask) = &artifact.region_mask
-        && hash_path(&mask.path).ok()? != mask.blake3
-    {
-        return None;
+    let inspection = path.parent()?.parent()?.join(crate::storage::INSPECTION);
+    let verify = |path: &Path, expected: &str| {
+        if path.parent() == Some(inspection.as_path()) {
+            let mut file = crate::cache::read(path)?;
+            (crate::project::hash_file(&mut file).ok()? == expected)
+                .then(|| crate::cache::used(&file))
+        } else {
+            (hash_path(path).ok()? == expected).then_some(())
+        }
+    };
+    verify(&artifact.path, &artifact.blake3)?;
+    if let Some(mask) = &artifact.region_mask {
+        verify(&mask.path, &mask.blake3)?;
     }
     if let Some(id) = revision {
         if let Some(mapping) = artifact

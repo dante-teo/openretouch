@@ -715,7 +715,7 @@ mod tests {
         use rusqlite::params;
 
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("face.orp");
+        let root = dir.path().join("face.json");
         Project::create(&root, None).unwrap();
         let mut project = Project::open(&root).unwrap();
         let image = dir.path().join("face.png");
@@ -750,7 +750,7 @@ mod tests {
             })
             .collect::<Vec<_>>();
         let blake3 = blake3::hash(&logits).to_string();
-        let evidence = root.join("vision-v1");
+        let evidence = project.root.join("vision-v1");
         std::fs::create_dir_all(&evidence).unwrap();
         std::fs::write(evidence.join(&blake3), logits).unwrap();
         subject.mask_logits = EvidenceGrid {
@@ -826,27 +826,10 @@ mod tests {
                 ],
             )
             .unwrap();
-
-        #[cfg(any(target_vendor = "apple", target_os = "linux"))]
-        let mut project = {
-            drop(project);
-            let options = crate::CleanupOptions {
-                categories: std::collections::BTreeSet::from([crate::StorageCategory::Orphans]),
-                ..Default::default()
-            };
-            let plan = Project::plan_cleanup(&root, &options).unwrap();
-            assert_eq!(
-                plan.storage.categories[&crate::StorageCategory::SemanticAnalysis]
-                    .usage
-                    .files,
-                1
-            );
-            assert_eq!(plan.storage.eligible.files, 0);
-            let result =
-                Project::clean_storage(&root, &options, plan.plan_id.as_deref().unwrap()).unwrap();
-            assert!(result.integrity.is_some());
-            Project::open(&root).unwrap()
-        };
+        let tx = project.write_transaction().unwrap();
+        project.commit(tx).unwrap();
+        drop(project);
+        let mut project = Project::open(&root).unwrap();
 
         let proposals = project
             .propose_contour(

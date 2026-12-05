@@ -89,8 +89,10 @@ class Source:
     def __init__(self, root, name, cli, env, vision):
         directory = root / "sources" / Path(name).stem
         directory.mkdir(parents=True)
-        self.cli = CLI(cli, directory / "source.orp", env)
-        self.cache = self.cli.project / "cache-v1"
+        cache_root = directory / "cache"
+        self.cli = CLI(cli, directory / "source.json",
+                       env | {"OPENRETOUCH_CACHE_DIR": str(cache_root.resolve())})
+        self.cache = cache_root / "cache-v1"
         self.vision = vision
         self.analysis = None
         self.analysis_events = []
@@ -103,7 +105,7 @@ class Source:
 
     def import_photo(self, path):
         self.cli.run("create", "project", "create")
-        self.imported, = self.cli.run("import", "import", "--reference", path)
+        self.imported, = self.cli.run("import", "import", path)
         self.photo = self.imported["short_id"]
         self.before = self.imported["initial_revision"]
 
@@ -360,7 +362,7 @@ def edit(source, case, directory, result):
         prepared = cmd.request("external-prepare", ("external", "prepare"),
                                {"photo": source.photo, "crop": rect(case["patch"]), "masks": local})
         path = directory / "candidate.png"
-        original = cmd.project / prepared["manifest"]["image"]["path"]
+        original = cmd.extract_asset(prepared["manifest"]["image"]["path"])
         subprocess.run(["magick", str(original), *case["candidate"], str(path)], check=True)
         candidate = cmd.request("external-import", ("external", "import"),
                                 {"preparation": prepared["id"], "path": str(path), "label": "Fixed local correction"})

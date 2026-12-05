@@ -41,8 +41,8 @@ pub(crate) struct Cli {
     /// Emit one JSON response on stdout, including on errors.
     #[arg(long, global = true)]
     json: bool,
-    /// Path to an existing .orp project, except when creating one.
-    #[arg(long, global = true, value_name = "DIRECTORY")]
+    /// Path to a .json project file.
+    #[arg(long, global = true, value_name = "FILE")]
     project: Option<PathBuf>,
     /// Idempotency key for project mutations and render jobs.
     #[arg(long, global = true, value_name = "ID")]
@@ -87,9 +87,9 @@ enum Command {
     Import {
         #[arg(required = true)]
         paths: Vec<PathBuf>,
-        /// Keep absolute references instead of copying source bytes into the project.
+        /// Embed a copy of each original in the project file.
         #[arg(long)]
-        reference: bool,
+        copy: bool,
     },
     /// List, describe or tag imported photos.
     Photos {
@@ -276,7 +276,7 @@ struct Context<'a> {
 impl Context<'_> {
     fn path(&self) -> Result<&Path> {
         self.project
-            .ok_or_else(|| Error::new(ErrorCode::InvalidArgument, "provide --project PATH.orp"))
+            .ok_or_else(|| Error::new(ErrorCode::InvalidArgument, "provide --project PATH.json"))
     }
 
     fn open(&self) -> Result<Project> {
@@ -311,7 +311,7 @@ pub(crate) fn run(cli: Cli) -> Result<Response> {
         Command::Vision { command } => retouch::vision(&context, command),
         Command::Subjects { command } => retouch::subjects(&context, command),
         Command::Project { command } => catalog::project(&context, command),
-        Command::Import { paths, reference } => catalog::import(&context, paths, reference),
+        Command::Import { paths, copy } => catalog::import(&context, paths, copy),
         Command::Photos { command } => catalog::photos(&context, command),
         Command::Review { command } => review::review(&context, command),
         Command::Inspect { command } => delivery::inspect(&context, command),

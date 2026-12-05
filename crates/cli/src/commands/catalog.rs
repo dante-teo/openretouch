@@ -1,6 +1,5 @@
 use clap::{Args, Subcommand, ValueEnum};
 use openretouch_engine::*;
-use serde_json::Value;
 use std::path::PathBuf;
 
 use super::Context;
@@ -8,60 +7,14 @@ use crate::protocol::{Response, read_json};
 
 #[derive(Subcommand)]
 pub(super) enum ProjectCommand {
-    /// Create a new project. Its parent directory must exist.
+    /// Create a new JSON project. Its parent directory must exist.
     Create,
-    /// Open a project and report its database version and photo count.
+    /// Report the project format version and photo count.
     Info,
-    /// Preview saved operation changes for a historical project.
-    MigrateOperations {
-        /// Commit the conversion and accept that some edited pixels may render differently.
-        #[arg(long)]
-        accept_rendering_changes: bool,
-    },
-    /// Check SQLite, revision graphs and the hash of every imported original.
+    /// Check saved edit history and the contents of imported photos.
     Validate,
-    /// Report project-owned file sizes and safely reclaimable storage.
-    Size {
-        /// Include individual paths and retention reasons.
-        #[arg(long)]
-        details: bool,
-    },
-    /// Plan storage cleanup, or apply a previously reviewed plan.
-    Clean {
-        /// Inspect the cleanup plan without removing files (the default).
-        #[arg(long, conflicts_with = "apply")]
-        dry_run: bool,
-        /// Confirm a plan ID from a dry-run with the same selection.
-        #[arg(long, value_name = "PLAN_ID")]
-        apply: Option<String>,
-        /// Select render_cache, review_cache, inspection, temporary or orphans.
-        #[arg(long = "category", value_delimiter = ',', value_parser = parse_storage_category)]
-        categories: Vec<StorageCategory>,
-        /// Preserve every file in these storage categories.
-        #[arg(long = "preserve-category", value_delimiter = ',', value_parser = parse_storage_category)]
-        preserve_categories: Vec<StorageCategory>,
-        /// Preserve a project-relative file or directory. Repeat as needed.
-        #[arg(long = "preserve")]
-        preserve: Vec<PathBuf>,
-        /// Include individual paths and retention reasons.
-        #[arg(long)]
-        details: bool,
-    },
-    /// Write a verified portable project directory.
-    Package {
-        destination: PathBuf,
-        /// Keep the active edits, original baselines and required dependencies.
-        #[arg(long)]
-        current_revision_only: bool,
-    },
-    /// Validate a portable directory and its dependencies.
-    ValidatePackage { package: PathBuf },
-    /// Restore a portable directory to a new --project PATH.orp.
-    Restore { package: PathBuf },
-}
-
-fn parse_storage_category(value: &str) -> std::result::Result<StorageCategory, String> {
-    serde_json::from_value(Value::String(value.to_owned())).map_err(|error| error.to_string())
+    /// Write one embedded asset to an explicit destination.
+    ExtractAsset { asset: PathBuf, output: PathBuf },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -154,6 +107,8 @@ pub(super) enum PhotosCommand {
     },
     /// Show source metadata and revision IDs for a photo.
     Show { photo: String },
+    /// Update the path to a moved original with the same contents.
+    Relink { photo: String, path: PathBuf },
     /// Assign an absolute rating (0–5), flag or both.
     Tag {
         photo: String,
@@ -172,78 +127,21 @@ pub(super) fn project(context: &Context<'_>, command: ProjectCommand) -> Result<
             request,
         )?)),
         ProjectCommand::Info => Ok(Response::Project(context.open()?.info()?)),
-        ProjectCommand::MigrateOperations {
-            accept_rendering_changes,
-        } => {
-            let report = Project::migrate_operations(context.path()?, accept_rendering_changes)?;
-            Ok(Response::OperationMigration(report))
-        }
         ProjectCommand::Validate => Ok(Response::Validation(context.open()?.validate()?)),
-        ProjectCommand::Size { details } => Ok(Response::ProjectStorage(Project::storage_size(
-            context.path()?,
-            details,
-        )?)),
-        ProjectCommand::Clean {
-            dry_run: _,
-            apply,
-            categories,
-            preserve_categories,
-            preserve,
-            details,
-        } => {
-            let options = CleanupOptions {
-                categories: categories.into_iter().collect(),
-                preserve_categories: preserve_categories.into_iter().collect(),
-                preserve: preserve.into_iter().collect(),
-                details,
-            };
-            match apply {
-                Some(token) => Ok(Response::CleanupResult(Project::clean_storage(
-                    context.path()?,
-                    &options,
-                    &token,
-                )?)),
-                None => Ok(Response::CleanupPlan(Project::plan_cleanup(
-                    context.path()?,
-                    &options,
-                )?)),
-            }
-        }
-        ProjectCommand::Package {
-            destination,
-            current_revision_only,
-        } => {
-            let scope = if current_revision_only {
-                PackageScope::CurrentRevisionOnly
-            } else {
-                PackageScope::FullHistory
-            };
-            Ok(Response::PackageManifest(
-                context.open()?.package_with_scope(&destination, scope)?,
-            ))
-        }
-        ProjectCommand::ValidatePackage { package } => Ok(Response::PackageManifest(
-            Project::validate_package(&package)?,
+        ProjectCommand::ExtractAsset { asset, output } => Ok(Response::SavedPath(
+            context.open()?.extract_asset(&asset, &output)?,
         )),
-        ProjectCommand::Restore { package } => Ok(Response::Project(Project::restore_package(
-            &package,
-            context.path()?,
-        )?)),
     }
 }
 
-pub(super) fn import(
-    context: &Context<'_>,
-    paths: Vec<PathBuf>,
-    reference: bool,
-) -> Result<Response> {
+pub(super) fn import(context: &Context<'_>, paths: Vec<PathBuf>, copy: bool) -> Result<Response> {
     let request = context.request;
     Ok(Response::Imported(context.open()?.import(
         &paths,
-        if reference {
-            ImportMode::Reference
-        } else {
+        if copy {
             ImportMode::Copy
+        } else {
+            ImportMode::Reference
         },
         request,
     )?))
@@ -309,6 +207,9 @@ pub(super) fn photos(context: &Context<'_>, command: PhotosCommand) -> Result<Re
                 offset: page.offset,
             }))
         }
+        PhotosCommand::Relink { photo, path } => Ok(Response::Photo(
+            context.open()?.relink(&photo, &path, request)?,
+        )),
         PhotosCommand::Show { photo } => Ok(Response::Photo(context.open()?.photo(&photo)?)),
         PhotosCommand::Tag {
             photo,

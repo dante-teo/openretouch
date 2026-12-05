@@ -71,10 +71,6 @@ pub(crate) enum SchemaName {
     PatchApplication,
     ExternalAlignmentRequest,
     ExternalAlignment,
-    PackageManifest,
-    ProjectStorage,
-    CleanupPlan,
-    CleanupResult,
     ExportPreset,
     ExportOptions,
     Watermark,
@@ -105,12 +101,7 @@ pub(crate) enum Response {
     Supported(String),
     Schema(Value),
     Project(ProjectInfo),
-    OperationMigration(OperationMigration),
     Validation(Validation),
-    PackageManifest(PackageManifest),
-    ProjectStorage(StorageReport),
-    CleanupPlan(CleanupPlan),
-    CleanupResult(CleanupResult),
     ExportPreset(ExportPreset),
     ExportPresets(Vec<ExportPreset>),
     WatermarkAsset(String),
@@ -247,10 +238,6 @@ pub(crate) fn schema(name: SchemaName, variant: Option<&str>) -> Result<Response
         SchemaName::PatchApplication => schema_for!(PatchApplication),
         SchemaName::ExternalAlignmentRequest => schema_for!(ExternalAlignmentRequest),
         SchemaName::ExternalAlignment => schema_for!(ExternalAlignment),
-        SchemaName::PackageManifest => schema_for!(PackageManifest),
-        SchemaName::ProjectStorage => schema_for!(StorageReport),
-        SchemaName::CleanupPlan => schema_for!(CleanupPlan),
-        SchemaName::CleanupResult => schema_for!(CleanupResult),
         SchemaName::ExportPreset => schema_for!(ExportPreset),
         SchemaName::ExportOptions => schema_for!(ExportOptions),
         SchemaName::Watermark => schema_for!(Watermark),
@@ -311,24 +298,6 @@ fn human(response: &Response, output: &mut impl Write) -> io::Result<()> {
             project.photos,
             project.schema_version
         ),
-        Response::OperationMigration(data) => {
-            writeln!(
-                output,
-                "{} {} records, {} edits or exports may render differently, {} stale stage references",
-                if data.applied {
-                    "Migrated"
-                } else {
-                    "Migration would update"
-                },
-                data.changed_records,
-                data.changed_rendering,
-                data.unresolved_stage_dependencies,
-            )?;
-            for item in &data.incompatible_records {
-                writeln!(output, "{item}")?;
-            }
-            Ok(())
-        }
         Response::Validation(data) => writeln!(
             output,
             "Validated {} originals and {} revisions in {}",

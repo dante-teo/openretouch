@@ -8,7 +8,7 @@ fi
 source_photo=$1
 output=$2
 mkdir "$output"
-project="$output/external.orp"
+project="$output/external.json"
 IFS=, read -r x y width height <<< "$3"
 cli() { "${OPENRETOUCH:-openretouch}" --project "$project" --json "$@"; }
 
@@ -22,7 +22,8 @@ cli external prepare "$output/prepare.json" --request-id prepare > "$output/prep
 preparation=$(jq -er '.result.data.id' "$output/prepared.json")
 input=$(jq -er '.result.data.manifest.image.path' "$output/prepared.json")
 
-magick "$project/$input" -unsharp 0x1+0.4+0 "$output/alternative.png"
+cli project extract-asset "$input" "$output/input.png" > /dev/null
+magick "$output/input.png" -unsharp 0x1+0.4+0 "$output/alternative.png"
 
 jq -n --arg preparation "$preparation" --arg path "$output/alternative.png" \
   '{$preparation,$path,label:"Local sharpening"}' > "$output/import.json"

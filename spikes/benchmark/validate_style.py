@@ -74,11 +74,13 @@ def main():
     args = parser.parse_args()
     root = args.output.resolve()
     root.mkdir(parents=True)
-    project = root / "collection.orp"
+    project = root / "collection.json"
+    cache_root = root / "cache"
     cli = args.cli.resolve()
     environment = os.environ | {
         "OPENRETOUCH_MEMORY_MIB": "4096", "OPENRETOUCH_CACHE_MIB": "0",
         "RAYON_NUM_THREADS": "10", "MAGICK_THREAD_LIMIT": "1",
+        "OPENRETOUCH_CACHE_DIR": str(cache_root),
     }
 
     def run(*command, cache="0"):
@@ -107,7 +109,7 @@ def main():
     installation, _ = run("vision", "install", write("vision", config))
     analyze = write("analysis-input", {"installation": installation["id"]})
     sources = [verify_fixture(args.fixtures, name, False).resolve() for name in PORTRAITS]
-    photos, _ = run("import", "--reference", *sources)
+    photos, _ = run("import", *sources)
     short_ids = [photo["short_id"] for photo in photos]
     collection = ",".join(short_ids)
     baselines, photo_data = {}, {}
@@ -205,7 +207,7 @@ def main():
     native, native_seconds = compare("style-native", first, "--roi", photo_data[first]["roi"], cache="1400")
     warm, warm_seconds = compare("style-native-warm", first, "--roi", photo_data[first]["roi"], cache="1400")
     assert native["artifact"]["blake3"] == warm["artifact"]["blake3"]
-    shutil.rmtree(project / "cache-v1")
+    shutil.rmtree(cache_root / "cache-v1")
     photo_data[first]["native_artifact"] = native["artifact"]["path"]
     photo_data[first]["native_mean_difference"] = strength_distances(list(panel_pixels(native)))
     for photo in short_ids[1:]:

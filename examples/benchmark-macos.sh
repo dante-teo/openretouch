@@ -11,7 +11,7 @@ mkdir "$work"
 openretouch doctor
 for source in "$@"; do
   name=$(basename "$source" .jpg)
-  project="$work/$name.orp"
+  project="$work/$name.json"
   output="$work/$name"
   run() { openretouch --json --project "$project" "$@"; }
   measured() { /usr/bin/time -l openretouch --json --project "$project" "$@"; }

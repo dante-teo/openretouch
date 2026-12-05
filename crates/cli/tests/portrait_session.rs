@@ -38,7 +38,7 @@ fn glare(target: &Value, reference: &Value) -> Value {
 fn skin_glare_trial_preserves_color_texture_sheen_and_protected_pixels() {
     let folder = tempfile::tempdir().unwrap();
     let root = folder.path();
-    let project = root.join("glare.orp");
+    let project = root.join("glare.json");
     let source = root.join("synthetic-skin.png");
     let srgb = |v: f32| ((1.055 * v.powf(1.0 / 2.4) - 0.055) * 65535.0).round() as u16;
     let image = ImageBuffer::from_fn(192, 88, |x, y| {
@@ -131,7 +131,7 @@ fn skin_glare_trial_preserves_color_texture_sheen_and_protected_pixels() {
 fn review_reports_final_clipping_by_output_profile_and_preserves_attribution() {
     let folder = tempfile::tempdir().unwrap();
     let root = folder.path();
-    let project = root.join("clipping.orp");
+    let project = root.join("clipping.json");
     let source = root.join("synthetic-lighting.png");
     image::RgbImage::from_fn(224, 72, |x, _| {
         image::Rgb(match x {
@@ -223,7 +223,7 @@ fn review_reports_final_clipping_by_output_profile_and_preserves_attribution() {
 fn guarded_revision_trial_reanchors_two_retouches_without_advancing_history() {
     let folder = tempfile::tempdir().unwrap();
     let root = folder.path();
-    let project = root.join("recovery.orp");
+    let project = root.join("recovery.json");
     let source = root.join("synthetic-contours.png");
     image::RgbImage::from_fn(120, 96, |x, y| {
         if x.abs_diff(60).pow(2) + y.abs_diff(48).pow(2) < 39 * 39 {

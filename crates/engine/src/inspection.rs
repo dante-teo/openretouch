@@ -12,7 +12,7 @@ use crate::{
 
 pub(crate) fn directory(project: &Project, directory: &Path) -> Result<PathBuf> {
     if directory == project.review_artifact_directory() {
-        crate::cache::real_directory(directory)?;
+        crate::cache::prepare(directory)?;
         return Ok(directory.to_owned());
     }
     let directory = project.retained_review_directory(directory)?;
@@ -61,12 +61,18 @@ pub(crate) fn persist_png(
             Ok(_) => return Ok((path, hash)),
             Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
                 let existing = if managed {
-                    crate::package::open_regular(
-                        &project.root,
-                        path.strip_prefix(&project.root).expect("managed path"),
+                    crate::assets::open_regular(
+                        directory,
+                        Path::new(path.file_name().expect("managed filename")),
                     )
                     .map_err(Error::from)
-                    .and_then(|mut file| crate::project::hash_file(&mut file))
+                    .and_then(|mut file| {
+                        let digest = crate::project::hash_file(&mut file)?;
+                        if digest == hash {
+                            crate::cache::used(&file);
+                        }
+                        Ok(digest)
+                    })
                 } else {
                     hash_path(&path)
                 };
@@ -104,8 +110,7 @@ pub(crate) fn external_evidence(
         Some(8),
     )?;
     Ok(ExternalAsset {
-        path: PathBuf::from(crate::storage::INSPECTION)
-            .join(path.file_name().expect("evidence filename")),
+        path: path.clone(),
         blake3,
         width: raster.width,
         height: raster.height,

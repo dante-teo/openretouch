@@ -4,7 +4,7 @@ use std::{
     time::Instant,
 };
 
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -673,9 +673,7 @@ impl Project {
     }
 
     pub fn cancel_batch(&mut self, id: Uuid) -> Result<Batch> {
-        let tx = self
-            .db
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.write_transaction()?;
         let mut batch = batch_in(&tx, id)?;
         if matches!(batch.status, BatchStatus::Running | BatchStatus::Pending) {
             tx.execute(
@@ -685,15 +683,13 @@ impl Project {
             batch.status = BatchStatus::Cancelled;
             store(&tx, &mut batch)?;
         }
-        tx.commit()?;
+        self.commit(tx)?;
         Ok(batch)
     }
 
     pub fn run_batch(&mut self, id: Uuid, only: Option<Uuid>, resume: bool) -> Result<Batch> {
         let _worker = self.lifecycle_lock(id)?;
-        let tx = self
-            .db
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.write_transaction()?;
         let mut batch = batch_in(&tx, id)?;
         if let Some(photo) = only
             && !batch.photos.iter().any(|item| item.photo == photo)
@@ -715,7 +711,7 @@ impl Project {
         )?;
         batch.status = BatchStatus::Running;
         store(&tx, &mut batch)?;
-        tx.commit()?;
+        self.commit(tx)?;
         let mut target_paths = HashMap::new();
         for item in &batch.photos {
             for output in &item.outputs {
@@ -725,6 +721,7 @@ impl Project {
             }
         }
         for index in 0..batch.photos.len() {
+            self.refresh()?;
             if cancelled(&self.db, id)? {
                 break;
             }
@@ -732,7 +729,9 @@ impl Project {
                 continue;
             }
             batch.photos[index].status = BatchStatus::Running;
-            store_photo(&self.db, id, index, &batch.photos[index])?;
+            let tx = self.write_transaction()?;
+            store_photo(&tx, id, index, &batch.photos[index])?;
+            self.commit(tx)?;
             let mut item = batch.photos[index].clone();
             let started = Instant::now();
             item.error = None;
@@ -752,12 +751,12 @@ impl Project {
                 item.error = Some(error);
             }
             item.elapsed_ms = Some(started.elapsed().as_millis().try_into().unwrap_or(u64::MAX));
-            store_photo(&self.db, id, index, &item)?;
+            let tx = self.write_transaction()?;
+            store_photo(&tx, id, index, &item)?;
+            self.commit(tx)?;
             batch.photos[index] = item;
         }
-        let tx = self
-            .db
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.write_transaction()?;
         batch.status = if cancelled(&tx, id)? {
             BatchStatus::Cancelled
         } else if batch
@@ -795,7 +794,7 @@ impl Project {
             BatchStatus::Failed
         };
         store(&tx, &mut batch)?;
-        tx.commit()?;
+        self.commit(tx)?;
         Ok(batch)
     }
 
@@ -910,6 +909,7 @@ impl Project {
         let mut upstream = BatchRaster::default();
         let reuse = item.outputs.len() > 1;
         for index in 0..item.outputs.len() {
+            self.refresh()?;
             if cancelled(&self.db, id)? {
                 item.status = BatchStatus::PartiallyCompleted;
                 return Ok(());

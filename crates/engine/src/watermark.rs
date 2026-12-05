@@ -301,6 +301,12 @@ impl Project {
             }
             Err(e) => return Err(e.error.into()),
         }
+        let tx = self.write_transaction()?;
+        tx.execute(
+            "INSERT OR IGNORE INTO watermarks(digest) VALUES (?1)",
+            [&digest],
+        )?;
+        self.commit(tx)?;
         Ok(digest)
     }
 }

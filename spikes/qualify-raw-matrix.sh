@@ -13,7 +13,7 @@ mkdir "$work"
 mkdir -p "$fixtures"
 fixtures=$(cd "$fixtures" && pwd)
 work=$(cd "$work" && pwd)
-project="$work/matrix.orp"
+project="$work/matrix.json"
 run() { openretouch --json --project "$project" "$@"; }
 run project create > "$work/project.json"
 printf '%s\n' '{"exposure_ev":0.4,"highlight_recovery":true,"hot_pixel_filter":true}' > "$work/settings.json"
@@ -30,7 +30,7 @@ while read -r hash width height name; do
     mv "$file.partial" "$file"
   fi
   printf '%s  %s\n' "$hash" "$file" | shasum -a 256 -c >&2
-  run import --reference "$file" --request-id "import-$name" > "$work/$name-import.json"
+  run import "$file" --request-id "import-$name" > "$work/$name-import.json"
   id=$(jq -er --argjson w "$width" --argjson h "$height" '
     .result.data[0]
     | select(.source.width == $w and .source.height == $h and .source.bits_per_sample == 32

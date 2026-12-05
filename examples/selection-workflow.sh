@@ -8,7 +8,7 @@ case "$out" in
   *) out="$PWD/$out" ;;
 esac
 mkdir -- "$out"
-project="$out/selection.orp"
+project="$out/selection.json"
 cli() { openretouch --json --project "$project" "$@"; }
 
 cli project create --request-id create > "$out/project.json"

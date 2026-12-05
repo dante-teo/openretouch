@@ -1,6 +1,6 @@
 mod common;
 
-use common::{as_path, as_str, command, decode, invoke, json_file, ok};
+use common::{as_path, as_str, command, decode, extract_asset, invoke, json_file, ok, set_asset};
 use image::{DynamicImage, ImageBuffer, Rgba};
 use serde_json::Value;
 use std::{fs, path::Path};
@@ -11,7 +11,7 @@ fn review_batch_pins_revisions_reuses_unchanged_scans_and_inspects_native_eviden
 
     let folder = tempfile::tempdir().unwrap();
     let root = folder.path();
-    let project = root.join("review.orp");
+    let project = root.join("review.json");
     let input = root.join("input.png");
     let control = root.join("control.png");
     let image = ImageBuffer::from_fn(256, 192, |x, y| {
@@ -80,8 +80,7 @@ fn review_batch_pins_revisions_reuses_unchanged_scans_and_inspects_native_eviden
             {"operation":other_operation,"expected":control_mask}
         ]),
     );
-    let database = project.join("project.sqlite3");
-    let pinned_database = fs::read(&database).unwrap();
+    let pinned_project = fs::read(&project).unwrap();
     let artifacts = root.join("artifacts");
     let scope = [
         "review",
@@ -135,16 +134,12 @@ fn review_batch_pins_revisions_reuses_unchanged_scans_and_inspects_native_eviden
     assert_eq!(second["findings"][0]["id"], first["findings"][0]["id"]);
     assert_eq!(second["findings"][0]["artifact"]["reused"], true);
     assert_eq!(second["contact_sheet"]["reused"], true);
-    assert_eq!(fs::read(&database).unwrap(), pinned_database);
+    assert_eq!(fs::read(&project).unwrap(), pinned_project);
     assert_eq!(ok(&project, &["jobs", "list"])["total"], 0);
 
-    // SQLite still records the same digest when the on-disk intent mask is lost.
     let wall_mask = ok(&project, &["masks", "show", &wall]);
-    let asset = project
-        .join("masks-v1")
-        .join(as_str(&wall_mask["mask"]["asset_blake3"]));
-    let backup = root.join("wall-mask.backup");
-    fs::rename(&asset, &backup).unwrap();
+    let asset = format!("masks-v1/{}", as_str(&wall_mask["mask"]["asset_blake3"]));
+    let backup = set_asset(&project, &asset, None).unwrap();
     let missing = ok(&project, &scope);
     assert_eq!(missing["matching_findings"], 0, "{missing}");
     assert_eq!(
@@ -153,13 +148,13 @@ fn review_batch_pins_revisions_reuses_unchanged_scans_and_inspects_native_eviden
     );
     assert_eq!(missing["photos"][1]["operations"][0]["reused"], true);
     assert_eq!(missing["photos"][0]["operations"][0]["reused"], false);
-    fs::write(&asset, b"ORMASK01invalid").unwrap();
+    set_asset(&project, &asset, Some(Value::from("T1JNQVNLMDFpbnZhbGlk")));
     let corrupt = ok(&project, &scope);
     assert_eq!(
         corrupt["photos"][0]["operations"][0]["error"]["code"],
         "invalid_project"
     );
-    fs::rename(&backup, &asset).unwrap();
+    set_asset(&project, &asset, Some(backup));
 
     let inspected = ok(
         &project,
@@ -506,7 +501,7 @@ fn review_reports_a_shifted_patch_and_accepts_a_matching_patch_control() {
 
     let folder = tempfile::tempdir().unwrap();
     let root = folder.path();
-    let project = root.join("patch-review.orp");
+    let project = root.join("patch-review.json");
     let source = root.join("texture.png");
     let control = root.join("control.png");
     DynamicImage::ImageRgba16(ImageBuffer::from_fn(220, 168, |x, y| {
@@ -528,7 +523,7 @@ fn review_reports_a_shifted_patch_and_accepts_a_matching_patch_control() {
             json!({"photo":photo["short_id"],"crop":{"x":30,"y":28,"width":150,"height":108}}),
         );
         let prepared = ok(&project, &["external", "prepare", as_path(&request)]);
-        let pinned = project.join(as_str(&prepared["manifest"]["image"]["path"]));
+        let pinned = extract_asset(&project, as_str(&prepared["manifest"]["image"]["path"]));
         let image = image::open(pinned).unwrap().into_rgba16();
         let candidate = root.join(format!("patch-{index}.png"));
         if index == 0 {
@@ -541,7 +536,7 @@ fn review_reports_a_shifted_patch_and_accepts_a_matching_patch_control() {
             .unwrap();
         } else {
             fs::copy(
-                project.join(as_str(&prepared["manifest"]["image"]["path"])),
+                extract_asset(&project, as_str(&prepared["manifest"]["image"]["path"])),
                 &candidate,
             )
             .unwrap();
@@ -588,7 +583,7 @@ fn review_reports_a_shifted_patch_and_accepts_a_matching_patch_control() {
         }),
     );
     let prepared = ok(&project, &["external", "prepare", as_path(&request)]);
-    let candidate = project.join(as_str(&prepared["manifest"]["image"]["path"]));
+    let candidate = extract_asset(&project, as_str(&prepared["manifest"]["image"]["path"]));
     json_file(
         &request,
         json!({"preparation":prepared["id"],"path":candidate}),
@@ -617,9 +612,8 @@ fn review_reports_a_shifted_patch_and_accepts_a_matching_patch_control() {
     );
     let cached = ok(&project, &inspect);
     assert_eq!(cached["artifact"]["reused"], true);
-    let later_asset = project.join(as_str(&saved["asset"]["path"]));
-    let backup = root.join("later-patch.backup");
-    fs::rename(&later_asset, &backup).unwrap();
+    let later_asset = as_str(&saved["asset"]["path"]);
+    let backup = set_asset(&project, later_asset, None).unwrap();
     let partial = ok(&project, &inspect);
     assert_eq!(partial["artifact"]["reused"], false);
     assert!(
@@ -633,7 +627,7 @@ fn review_reports_a_shifted_patch_and_accepts_a_matching_patch_control() {
             .iter()
             .any(|text| as_str(text).contains("Final output could not be aligned"))
     );
-    fs::rename(&backup, &later_asset).unwrap();
+    set_asset(&project, later_asset, Some(backup));
     let restored = ok(&project, &inspect);
     assert_eq!(
         restored["artifact"]["blake3"],
@@ -648,7 +642,7 @@ fn review_masked_detail_budgets_the_input_output_and_blur() {
 
     let folder = tempfile::tempdir().unwrap();
     let root = folder.path();
-    let project = root.join("review-detail.orp");
+    let project = root.join("review-detail.json");
     let source = root.join("detail.png");
     image::RgbImage::new(1400, 1000).save(&source).unwrap();
     ok(&project, &["project", "create"]);
@@ -717,7 +711,7 @@ fn cached_review_rechecks_harmonization_reference_mask_assets() {
 
     let folder = tempfile::tempdir().unwrap();
     let root = folder.path();
-    let project = root.join("skin-review.orp");
+    let project = root.join("skin-review.json");
     let source = root.join("input.png");
     image::RgbImage::from_fn(110, 64, |x, _| {
         if x < 64 {
@@ -772,16 +766,15 @@ fn cached_review_rechecks_harmonization_reference_mask_assets() {
     assert_eq!(review()["reused"], true);
 
     for mask in [reference, exclusion, protection] {
-        let path = project.join("masks-v1").join(as_str(&mask["asset_blake3"]));
-        let original = fs::read(&path).unwrap();
-        fs::remove_file(&path).unwrap();
+        let asset = format!("masks-v1/{}", as_str(&mask["asset_blake3"]));
+        let original = set_asset(&project, &asset, None).unwrap();
         let missing = review();
         assert_eq!(missing["reused"], false, "{missing}");
         assert_eq!(missing["error"]["code"], "invalid_project", "{missing}");
-        fs::write(&path, b"ORMASK01invalid").unwrap();
+        set_asset(&project, &asset, Some(Value::from("T1JNQVNLMDFpbnZhbGlk")));
         let corrupt = review();
         assert_eq!(corrupt["error"]["code"], "invalid_project", "{corrupt}");
-        fs::write(&path, original).unwrap();
+        set_asset(&project, &asset, Some(original));
         assert_eq!(review()["reused"], true);
     }
 }
@@ -792,7 +785,7 @@ fn review_locates_skipped_patch_repairs() {
 
     let folder = tempfile::tempdir().unwrap();
     let root = folder.path();
-    let project = root.join("review.orp");
+    let project = root.join("review.json");
     let source = root.join("source.png");
     ImageBuffer::from_fn(80, 80, |x, y| {
         Rgba([(x * 2) as u8, (y * 2) as u8, 100, 255])
@@ -877,7 +870,7 @@ fn correction_trial_preserves_history_and_rechecks_changed_operations() {
 
     let folder = tempfile::tempdir().unwrap();
     let root = folder.path();
-    let project = root.join("correction.orp");
+    let project = root.join("correction.json");
     let source = root.join("portrait.png");
     image::RgbImage::from_fn(96, 64, |x, _| {
         if x < 48 {
@@ -922,8 +915,7 @@ fn correction_trial_preserves_history_and_rechecks_changed_operations() {
         "--compare-roi",
         "42,12,40,32",
     ];
-    let database = project.join("project.sqlite3");
-    let accepted = fs::read(&database).unwrap();
+    let accepted = fs::read(&project).unwrap();
     let trial = ok(&project, &compare);
     assert_eq!(trial["accepted_revision_id"], revision);
     assert_ne!(trial["proposed_revision_id"], revision);
@@ -991,14 +983,14 @@ fn correction_trial_preserves_history_and_rechecks_changed_operations() {
         disabled["verification"]["verification"][0]["status"],
         "superseded"
     );
-    assert_eq!(fs::read(&database).unwrap(), accepted);
+    assert_eq!(fs::read(&project).unwrap(), accepted);
 
     let mut failed = request.clone();
     failed["strength"] = json!(3.0);
     json_file(&definition, failed);
     let failure = invoke(&project, &compare, 2);
     assert!(failure["error"].is_object());
-    assert_eq!(fs::read(&database).unwrap(), accepted);
+    assert_eq!(fs::read(&project).unwrap(), accepted);
 
     json_file(&definition, request);
     let corrected = ok(

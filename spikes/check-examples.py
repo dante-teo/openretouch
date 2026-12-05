@@ -21,7 +21,7 @@ def run(args, directory, env):
 def selection(directory, photo, binary, env):
     output = directory / "local selection"
     run([ROOT / "examples/selection-workflow.sh", photo, output], directory, env)
-    project = output / "selection.orp"
+    project = output / "selection.json"
     imported = json.loads((output / "photo.json").read_text())["result"]["data"][0]
 
     def render(revision, filename):
@@ -115,7 +115,7 @@ def delivery(directory, photo, binary, env):
     for path in outputs:
         with Image.open(path) as image:
             image.verify()
-    validated = run([binary, "--project", output / "restored.orp", "--json",
+    validated = run([binary, "--project", output / "reopened.json", "--json",
                      "project", "validate"], directory, env)
     assert json.loads(validated)["status"] == "ok"
 

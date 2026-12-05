@@ -1,15 +1,12 @@
 mod common;
-#[path = "common/texture.rs"]
-mod texture;
-use texture::{texture_regression_mask, texture_regression_project};
 #[path = "common/orientation.rs"]
 mod orientation;
 use orientation::png_orientation;
 
-use common::{as_path, as_str, cli, command, decode, invoke, json_file, ok};
+use common::{as_path, as_str, cache_dir, cli, command, decode, invoke, json_file, ok};
 use image::{DynamicImage, ImageBuffer, ImageDecoder, ImageReader, Rgba};
 use serde_json::{Value, json};
-use std::{fs, path::Path};
+use std::fs;
 
 #[test]
 fn style_strength_preserves_pixels_and_photo_overrides_across_revisions() {
@@ -17,7 +14,7 @@ fn style_strength_preserves_pixels_and_photo_overrides_across_revisions() {
 
     let folder = tempfile::tempdir().unwrap();
     let root = folder.path();
-    let project = root.join("style.orp");
+    let project = root.join("style.json");
     let source = root.join("input.png");
     image::RgbImage::from_fn(32, 24, |x, y| image::Rgb([50 + x as u8, 80 + y as u8, 100]))
         .save(&source)
@@ -335,7 +332,7 @@ fn style_capture_keeps_the_manual_mask_and_rejects_spatial_operators() {
 
     let folder = tempfile::tempdir().unwrap();
     let root = folder.path();
-    let project = root.join("local-style.orp");
+    let project = root.join("local-style.json");
     let source = root.join("input.png");
     image::RgbImage::from_pixel(16, 12, image::Rgb([52, 82, 102]))
         .save(&source)
@@ -520,7 +517,7 @@ fn style_activation_checks_the_latest_preset_edition_before_registering() {
 
     let folder = tempfile::tempdir().unwrap();
     let root = folder.path();
-    let project = root.join("edition.orp");
+    let project = root.join("edition.json");
     let source = root.join("input.png");
     image::RgbImage::new(16, 12).save(&source).unwrap();
     ok(&project, &["project", "create"]);
@@ -583,7 +580,7 @@ fn style_activation_checks_the_latest_preset_edition_before_registering() {
 fn style_comparison_keeps_strength_labels_in_each_small_tile() {
     let folder = tempfile::tempdir().unwrap();
     let root = folder.path();
-    let project = root.join("labels.orp");
+    let project = root.join("labels.json");
     let source = root.join("input.png");
     image::RgbImage::new(16, 12).save(&source).unwrap();
     ok(&project, &["project", "create"]);
@@ -645,7 +642,7 @@ fn style_comparison_keeps_strength_labels_in_each_small_tile() {
 fn import_edit_inspect_undo_reopen_export() {
     let folder = tempfile::tempdir().unwrap();
     let root = folder.path();
-    let project = root.join("session.orp");
+    let project = root.join("session.json");
     let photo_path = root.join("a.png");
     let jpg = root.join("b.jpg");
     let tif = root.join("c.tiff");
@@ -973,11 +970,11 @@ fn import_edit_inspect_undo_reopen_export() {
 #[test]
 fn modified_reference_and_competing_edit_are_reported() {
     let folder = tempfile::tempdir().unwrap();
-    let project = folder.path().join("lock.orp");
+    let project = folder.path().join("lock.json");
     let source = folder.path().join("ref.png");
     png_orientation(&source, 1);
     ok(&project, &["project", "create"]);
-    let photo = ok(&project, &["import", "--reference", as_path(&source)]);
+    let photo = ok(&project, &["import", as_path(&source)]);
     let id = as_str(&photo[0]["short_id"]);
     let initial = as_str(&photo[0]["current_revision"]);
     use std::process::Stdio;
@@ -1027,7 +1024,7 @@ fn modified_reference_and_competing_edit_are_reported() {
 fn references_preserve_named_masked_statistics_and_matching_after_reopen() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let project = root.join("references.orp");
+    let project = root.join("references.json");
     let source = root.join("subject.png");
     let ref_path = root.join("reference.png");
     ImageBuffer::from_fn(4, 2, |_, _| Rgba([82_u8, 82, 82, 255]))
@@ -1148,7 +1145,7 @@ fn references_preserve_named_masked_statistics_and_matching_after_reopen() {
 fn preset_editions_synchronize_atomically_and_respect_local_overrides() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let project = root.join("presets.orp");
+    let project = root.join("presets.json");
     let source = root.join("small.png");
     image::RgbImage::from_pixel(10, 8, image::Rgb([120, 91, 76]))
         .save(&source)
@@ -1295,7 +1292,7 @@ fn preset_editions_synchronize_atomically_and_respect_local_overrides() {
 #[test]
 fn preset_slot_category_cannot_change_after_an_edition_omits_it() {
     let dir = tempfile::tempdir().unwrap();
-    let project = dir.path().join("presets.orp");
+    let project = dir.path().join("presets.json");
     let file = dir.path().join("preset.json");
     let id = "e88768d1-9bf7-4177-a1e4-7fc84ac8edbd";
     ok(&project, &["project", "create"]);
@@ -1339,7 +1336,7 @@ fn preset_slot_category_cannot_change_after_an_edition_omits_it() {
 fn batch_selection_is_frozen_and_reports_partial_recipes_and_revision_conflicts() {
     let folder = tempfile::tempdir().unwrap();
     let root = folder.path();
-    let project = root.join("batch.orp");
+    let project = root.join("batch.openretouch.json");
     ok(&project, &["project", "create"]);
     let mut imported = Vec::new();
     for file in ["a.png", "b.png", "c.png"] {
@@ -1489,114 +1486,12 @@ fn batch_selection_is_frozen_and_reports_partial_recipes_and_revision_conflicts(
 }
 
 #[test]
-fn current_only_package_keeps_active_patch_inputs_and_prunes_abandoned_artifacts() {
-    use serde_json::json;
-
-    let folder = tempfile::tempdir().unwrap();
-    let root = folder.path();
-    let project = root.join("source.orp");
-    let input = root.join("source.png");
-    let replacement = root.join("replacement.png");
-    let definition = root.join("definition.json");
-    ImageBuffer::from_fn(48, 32, |x, y| Rgba([70 + x as u8, 80 + y as u8, 90, 255]))
-        .save(&input)
-        .unwrap();
-    ImageBuffer::from_pixel(16, 12, Rgba([180_u8, 130, 90, 255]))
-        .save(&replacement)
-        .unwrap();
-    let write = |value: Value| fs::write(&definition, serde_json::to_vec(&value).unwrap()).unwrap();
-    ok(&project, &["project", "create"]);
-    let imported = ok(&project, &["import", "--reference", as_path(&input)]);
-    let photo = as_str(&imported[0]["short_id"]);
-    let original = as_str(&imported[0]["initial_revision"]);
-    let base = ok(&project, &["op", "exposure", photo, "--ev", "0.25"]);
-    let base = as_str(&base["id"]);
-    let abandoned = ok(&project, &["op", "exposure", photo, "--ev", "-0.3"]);
-    let abandoned = as_str(&abandoned["id"]);
-    write(json!({"photo":photo,"crop":{"x":2,"y":2,"width":10,"height":9}}));
-    let orphan = ok(&project, &["external", "prepare", as_path(&definition)]);
-    let orphan_path = as_str(&orphan["manifest"]["image"]["path"]);
-    ok(&project, &["history", "undo", photo]);
-    write(json!({"definition":{"type":"rectangle","rect":{"x":8,"y":8,"width":16,"height":12}}}));
-    let target = ok(&project, &["masks", "resolve", photo, as_path(&definition)]);
-    write(
-        json!({"photo":photo,"crop":{"x":8,"y":8,"width":16,"height":12},
-        "masks":{"target":target["mask"]["id"]}}),
-    );
-    let prepared = ok(&project, &["external", "prepare", as_path(&definition)]);
-    assert_eq!(prepared["manifest"]["source_revision"], base);
-    write(json!({"preparation":prepared["id"],"path":replacement}));
-    let candidate = ok(&project, &["external", "import", as_path(&definition)]);
-    write(
-        json!({"preparation":prepared["id"],"candidate":candidate["id"],"expected_revision":base}),
-    );
-    let revision = ok(&project, &["external", "apply", as_path(&definition)]);
-    let active = as_str(&revision["id"]);
-    let before = root.join("original-export.png");
-    ok(&project, &["export", photo, "-o", as_path(&before)]);
-
-    let full = root.join("full");
-    let compact = root.join("compact");
-    let full_manifest = ok(&project, &["project", "package", as_path(&full)]);
-    let manifest = ok(
-        &project,
-        &[
-            "project",
-            "package",
-            as_path(&compact),
-            "--current-revision-only",
-        ],
-    );
-    assert_eq!(manifest["scope"], "current_revision_only");
-    assert_eq!(manifest["support_revisions"], 1);
-    assert!(full.join(orphan_path).is_file());
-    assert!(!compact.join(orphan_path).exists());
-    assert!(
-        manifest["files"].as_array().unwrap().len()
-            < full_manifest["files"].as_array().unwrap().len()
-    );
-    assert_eq!(ok(&project, &["history", "list", photo])["total"], 4);
-
-    fs::remove_file(input).unwrap();
-    fs::remove_file(replacement).unwrap();
-    ok(
-        &project,
-        &["project", "validate-package", as_path(&compact)],
-    );
-    let restored = root.join("restore.orp");
-    ok(&restored, &["project", "restore", as_path(&compact)]);
-    let history = ok(&restored, &["history", "list", photo]);
-    assert_eq!(history["total"], 2);
-    assert_eq!(history["items"][0]["id"], active);
-    assert_eq!(history["items"][0]["parent_id"], original);
-    assert_eq!(history["items"][1]["id"], original);
-    for revision in [base, abandoned] {
-        assert_eq!(
-            invoke(
-                &restored,
-                &["history", "show", photo, "--revision", revision],
-                3
-            )["error"]["code"],
-            "not_found"
-        );
-    }
-    let after = root.join("restored-export.png");
-    ok(
-        &restored,
-        &["export", photo, "--revision", active, "-o", as_path(&after)],
-    );
-    assert_eq!(fs::read(before).unwrap(), fs::read(after).unwrap());
-    assert_eq!(ok(&restored, &["history", "undo", photo])["id"], original);
-    assert_eq!(ok(&restored, &["history", "redo", photo])["id"], active);
-}
-
-#[test]
 fn collection_operation_types_filter_current_revisions_and_freeze_batch_selection() {
     use serde_json::json;
 
     let folder = tempfile::tempdir().unwrap();
     let root = folder.path();
-    let project = root.join("operation-types.orp");
+    let project = root.join("operation-types.json");
     let input = root.join("input.png");
     image::RgbImage::new(32, 24).save(&input).unwrap();
     ok(&project, &["project", "create"]);
@@ -1642,7 +1537,7 @@ fn batch_recipe_preserves_a_renderable_revision_when_an_update_would_stale_a_clo
 
     let folder = tempfile::tempdir().unwrap();
     let root = folder.path();
-    let project = root.join("retouch.orp");
+    let project = root.join("retouch.json");
     let input = root.join("input.png");
     ImageBuffer::from_fn(48, 32, |x, y| Rgba([60 + x as u8, 70 + y as u8, 90, 255]))
         .save(&input)
@@ -1754,224 +1649,49 @@ fn batch_recipe_preserves_a_renderable_revision_when_an_update_would_stale_a_clo
 
 #[cfg(any(target_vendor = "apple", target_os = "linux"))]
 #[test]
-fn storage_cleanup_preserves_history_deliverables_and_unknown_paths() {
-    use serde_json::json;
-    use std::os::unix::fs::symlink;
-
-    let folder = tempfile::tempdir().unwrap();
-    let root = folder.path().canonicalize().unwrap();
-    let (project, imported) = texture_regression_project(&root);
-    let photo = as_str(&imported["short_id"]);
-    let request = root.join("operation.json");
-    let mask = texture_regression_mask(&project, photo, &request, 8);
-    let mask_path = project.join("masks-v1").join(as_str(&mask["asset_blake3"]));
-    let mask_bytes = fs::read(&mask_path).unwrap();
-    json_file(
-        &request,
-        json!({"type":"retouch","masks":{"target":mask["id"]},
-            "parameters":{"tool":"dodge","ev":0.4,"strokes":[]}}),
-    );
-    let historical = ok(
-        &project,
-        &["op", "add", photo, "--parameters", as_path(&request)],
-    );
-    let revision = as_str(&historical["id"]);
-    let op = &historical["graph"]["operations"][0];
-    let run = |args: &[&str]| {
-        decode(
-            command(&project)
-                .env("OPENRETOUCH_CACHE_MIB", "32")
-                .env_remove("OPENRETOUCH_REVIEW_CACHE_MIB")
-                .args(args)
-                .output()
-                .unwrap(),
-            0,
-        )["result"]["data"]
-            .clone()
-    };
-    let before = root.join("retained.png");
-    run(&[
-        "inspect",
-        "image",
-        photo,
-        "--revision",
-        revision,
-        "-o",
-        as_path(&before),
-    ]);
-    json_file(
-        &request,
-        json!({"photo":photo,"operation":op["id"],"expected_revision":revision,"strength":0.5}),
-    );
-    let trial = run(&[
-        "review",
-        "trial",
-        as_path(&request),
-        "--compare-roi",
-        "8,8,30,30",
-    ]);
-    let disposable = std::path::PathBuf::from(as_str(&trial["comparison"]["path"]));
-    let preserved = std::path::PathBuf::from(as_str(&trial["context"]["path"]));
-    let preserve = as_path(preserved.strip_prefix(&project).unwrap());
-    assert!(disposable.is_file());
-    assert!(preserved.is_file());
-    let original = project.join(as_str(&imported["original_path"]));
-    let original_bytes = fs::read(&original).unwrap();
-    let cache = project.join("cache-v1");
-    let unexpected = cache.join("user.txt");
-    fs::write(&unexpected, "user data").unwrap();
-    let corrupt = cache.join("c".repeat(64));
-    fs::write(&corrupt, "broken cache").unwrap();
-    let abandoned = cache.join(".openretouch-stage-Ab12Xy");
-    fs::write(&abandoned, "interrupted").unwrap();
-    let foreign = root.join("foreign");
-    fs::create_dir(&foreign).unwrap();
-    let target = foreign.join("f".repeat(64));
-    fs::write(&target, "outside").unwrap();
-    symlink(&foreign, cache.join("directory")).unwrap();
-    let symlinked = cache.join("a".repeat(64));
-    symlink(&target, &symlinked).unwrap();
-    let hardlink = cache.join("d".repeat(64));
-    fs::hard_link(&original, &hardlink).unwrap();
-
-    let size = ok(&project, &["project", "size", "--details"]);
+fn json_project_relinks_originals_and_keeps_edits_after_cache_removal() {
+    let directory = tempfile::tempdir().unwrap();
+    let project = directory.path().join("session.json");
+    let original = directory.path().join("original.png");
+    let moved = directory.path().join("moved.png");
+    let other = directory.path().join("other.png");
+    let before = directory.path().join("before.png");
+    let after = directory.path().join("after.png");
+    image::RgbImage::from_pixel(24, 16, image::Rgb([64, 75, 86]))
+        .save(&original)
+        .unwrap();
+    image::RgbImage::new(24, 16).save(&other).unwrap();
+    ok(&project, &["project", "create"]);
+    let imported = ok(&project, &["import", as_path(&original), as_path(&other)]);
+    assert_eq!(imported.as_array().unwrap().len(), 2);
+    let photo = as_str(&imported[0]["short_id"]);
+    let revision = ok(&project, &["op", "exposure", photo, "--ev", "0.25"]);
+    let document: Value = serde_json::from_slice(&fs::read(&project).unwrap()).unwrap();
+    assert_eq!(document["version"], 1);
+    assert_eq!(document["tables"]["photos"].as_array().unwrap().len(), 2);
+    assert!(document["assets"].as_object().unwrap().is_empty());
+    assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 3);
+    ok(&project, &["render", photo, "-o", as_path(&before)]);
+    fs::remove_dir_all(cache_dir(&project)).unwrap();
+    fs::rename(&original, &moved).unwrap();
     assert_eq!(
-        size["categories"]["originals"]["usage"]["logical_bytes"],
-        original_bytes.len() as u64
+        invoke(&project, &["photos", "relink", photo, as_path(&other)], 6)["error"]["code"],
+        "source_modified"
     );
-    let schema = ok(&project, &["schema", "project-storage"]);
-    assert!(jsonschema::is_valid(&schema, &size));
-    let project_link = root.join("linked.orp");
-    symlink(&project, &project_link).unwrap();
+    ok(&project, &["photos", "relink", photo, as_path(&moved)]);
     assert_eq!(
-        invoke(&project_link, &["project", "clean", "--dry-run"], 2)["error"]["code"],
-        "invalid_argument"
+        ok(&project, &["history", "show", photo])["id"],
+        revision["id"]
     );
-    let detail = |path: &Path| {
-        let path = as_path(path.strip_prefix(&project).unwrap());
-        size["files"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|file| file["path"] == path)
-            .unwrap()
-    };
-    assert_eq!(detail(&symlinked)["retention"], "unknown");
-    assert_eq!(detail(&hardlink)["eligible"], false);
-    assert_eq!(detail(&unexpected)["retention"], "unknown");
-    assert_eq!(detail(&corrupt)["eligible"], true);
-    assert_eq!(detail(&abandoned)["category"], "temporary");
-
-    let database = project.join("project.sqlite3");
-    let accepted = fs::read(&database).unwrap();
-    let stale = ok(&project, &["project", "clean", "--dry-run"]);
-    assert_eq!(fs::read(&database).unwrap(), accepted);
-    assert!(corrupt.is_file());
-    let undone = ok(&project, &["history", "undo", photo]);
-    assert_eq!(
-        invoke(
-            &project,
-            &["project", "clean", "--apply", as_str(&stale["plan_id"])],
-            4
-        )["error"]["code"],
-        "revision_conflict"
-    );
-    assert!(corrupt.is_file());
-    assert_eq!(
-        invoke(
-            &project,
-            &["project", "clean", "--preserve", "../foreign"],
-            2
-        )["error"]["code"],
-        "invalid_argument"
-    );
-    let reader = openretouch_engine::Project::open_for_review(&project).unwrap();
-    let blocked = ok(&project, &["project", "clean", "--dry-run"]);
-    assert!(blocked["plan_id"].is_null());
-    assert!(!blocked["conflicts"].as_array().unwrap().is_empty());
-    assert_eq!(
-        invoke(
-            &project,
-            &["project", "clean", "--apply", as_str(&stale["plan_id"])],
-            4
-        )["error"]["code"],
-        "job_conflict"
-    );
-    drop(reader);
-
-    let plan = ok(
-        &project,
-        &[
-            "project",
-            "clean",
-            "--dry-run",
-            "--preserve",
-            preserve,
-            "--details",
-        ],
-    );
-    let cleaned = ok(
-        &project,
-        &[
-            "project",
-            "clean",
-            "--apply",
-            as_str(&plan["plan_id"]),
-            "--preserve",
-            preserve,
-        ],
-    );
-    assert_eq!(cleaned["reclaimed"], plan["eligible"]);
-    assert_eq!(cleaned["integrity"]["checked_revisions"], 2);
-    assert_eq!(fs::read(&original).unwrap(), original_bytes);
-    assert_eq!(fs::read(&mask_path).unwrap(), mask_bytes);
-    assert!(!corrupt.exists() && !abandoned.exists() && !disposable.exists());
-    assert!(preserved.is_file() && unexpected.is_file() && hardlink.is_file());
-    assert_eq!(fs::read(&symlinked).unwrap(), b"outside");
-    assert_eq!(fs::read(&target).unwrap(), b"outside");
-    assert_eq!(
-        ok(
-            &project,
-            &[
-                "history",
-                "redo",
-                photo,
-                "--expect-revision",
-                as_str(&undone["id"])
-            ]
-        )["id"],
-        revision
-    );
-    let after = root.join("recreated.png");
-    run(&[
-        "inspect",
-        "image",
-        photo,
-        "--revision",
-        revision,
-        "-o",
-        as_path(&after),
-    ]);
+    ok(&project, &["render", photo, "-o", as_path(&after)]);
     assert_eq!(fs::read(before).unwrap(), fs::read(after).unwrap());
-    let regenerated = run(&[
-        "review",
-        "trial",
-        as_path(&request),
-        "--compare-roi",
-        "8,8,30,30",
-    ]);
-    assert_eq!(
-        trial["comparison"]["blake3"],
-        regenerated["comparison"]["blake3"]
-    );
-    assert!(disposable.is_file());
 }
 
 #[test]
 fn compound_guarded_edits_resolve_steps_and_keep_independent_operations() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let project = root.join("compound.orp");
+    let project = root.join("compound.json");
     ok(&project, &["project", "create"]);
     let input = root.join("source.png");
     image::RgbImage::from_pixel(32, 24, image::Rgb([80, 110, 130]))
@@ -2098,7 +1818,7 @@ fn compound_guarded_edits_resolve_steps_and_keep_independent_operations() {
 #[test]
 fn concurrent_compound_shape_preparation_commits_one_receipt() {
     let dir = tempfile::tempdir().unwrap();
-    let project = dir.path().join("project.orp");
+    let project = dir.path().join("project.json");
     let source = dir.path().join("source.png");
     image::RgbImage::from_pixel(240, 200, image::Rgb([60, 90, 130]))
         .save(&source)
@@ -2144,7 +1864,7 @@ fn concurrent_compound_shape_preparation_commits_one_receipt() {
 fn compound_rolls_back_across_photos_and_retains_only_successful_partial_steps() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let project = root.join("rollback.orp");
+    let project = root.join("rollback.json");
     ok(&project, &["project", "create"]);
     let inputs = [root.join("one.png"), root.join("two.png")];
     for (i, path) in inputs.iter().enumerate() {

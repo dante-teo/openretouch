@@ -3,7 +3,7 @@ use serde_json::Value;
 use std::path::Path;
 
 pub fn texture_regression_project(root: &Path) -> (std::path::PathBuf, Value) {
-    let project = root.join("texture.orp");
+    let project = root.join("texture.json");
     let source = root.join("portrait.png");
     image::RgbImage::from_fn(96, 72, |x, y| {
         let spot = 28 * i32::from(x.abs_diff(46) < 5 && y.abs_diff(34) < 5);

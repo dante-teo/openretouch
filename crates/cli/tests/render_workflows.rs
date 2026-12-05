@@ -3,7 +3,7 @@ mod common;
 mod orientation;
 use orientation::png_orientation;
 
-use common::{as_path, as_str, command, decode, invoke, json_file, ok};
+use common::{as_path, as_str, cache_dir, command, decode, invoke, json_file, ok};
 use image::{DynamicImage, ImageBuffer, ImageEncoder, Rgba, codecs::png::PngEncoder};
 use serde_json::Value;
 use std::{fs, path::Path};
@@ -12,7 +12,7 @@ use std::{fs, path::Path};
 fn crop_from_mapped_preview_can_touch_the_upstream_edges() {
     let folder = tempfile::tempdir().unwrap();
     let root = folder.path();
-    let project = root.join("session.orp");
+    let project = root.join("session.json");
     let source = root.join("source.png");
     let preview = root.join("preview.png");
     let output = root.join("output.png");
@@ -80,7 +80,7 @@ fn crop_from_mapped_preview_can_touch_the_upstream_edges() {
 #[test]
 fn all_exif_orientations_render_expected_pixels() {
     let folder = tempfile::tempdir().unwrap();
-    let project = folder.path().join("orientation.orp");
+    let project = folder.path().join("orientation.json");
     ok(&project, &["project", "create"]);
     let cases = [
         ([12, 28, 42, 88, 101, 241], 3, 2),
@@ -122,7 +122,7 @@ fn all_exif_orientations_render_expected_pixels() {
 fn photographic_neutrals_are_exact_and_projective_roi_matches_full_render() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let project = root.join("geometry.orp");
+    let project = root.join("geometry.json");
     let source = root.join("gradient.png");
     DynamicImage::ImageRgba16(ImageBuffer::from_fn(53, 37, |x, y| {
         Rgba([
@@ -309,7 +309,7 @@ fn photographic_neutrals_are_exact_and_projective_roi_matches_full_render() {
 fn explicit_contact_sheet_import_sort_uses_project_order_in_both_directions() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let project = root.join("contact.orp");
+    let project = root.join("contact.json");
     let source = root.join("photo.png");
     image::RgbImage::from_pixel(6, 4, image::Rgb([120, 91, 76]))
         .save(&source)
@@ -353,7 +353,7 @@ fn explicit_contact_sheet_import_sort_uses_project_order_in_both_directions() {
 fn contact_sheet_orders_capture_times_and_pins_its_photo_ids() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let project = root.join("contact.orp");
+    let project = root.join("contact.json");
     let encode = |name: &str, date: &[u8; 19], gray| {
         let path = root.join(name);
         let mut exif = vec![
@@ -410,7 +410,7 @@ fn hdr_png_signaling_cannot_enter_the_sdr_pipeline() {
     ];
     png.splice(33..33, cicp);
     fs::write(&target, png).unwrap();
-    let project = dir.path().join("hdr.orp");
+    let project = dir.path().join("hdr.json");
     ok(&project, &["project", "create"]);
     let rejected = invoke(&project, &["import", as_path(&target)], 5);
     assert_eq!(rejected["error"]["code"], "unsupported");
@@ -422,7 +422,7 @@ fn calibrated_lens_mapping_survives_composition_reopening_and_native_roi() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let source = root.join("grid.png");
-    let project = root.join("lens.orp");
+    let project = root.join("lens.openretouch.json");
     let params = root.join("lens.json");
     image::RgbImage::from_fn(85, 61, |x, y| {
         image::Rgb([x as u8 * 3, y as u8 * 4, ((x + y) % 8 * 30) as u8])
@@ -541,17 +541,17 @@ fn calibrated_lens_mapping_survives_composition_reopening_and_native_roi() {
 }
 
 #[test]
-fn separate_master_and_svg_delivery_verify_and_restore_with_historical_pixels() {
+fn separate_master_and_svg_delivery_verify_and_reopen_with_historical_pixels() {
     let folder = tempfile::tempdir().unwrap();
     let root = folder.path();
-    let project = root.join("delivery.orp");
+    let project = root.join("delivery.json");
     ok(&project, &["project", "create"]);
     let source = root.join("photo.png");
     image::RgbImage::from_pixel(60, 40, image::Rgb([30, 40, 50]))
         .save(&source)
         .unwrap();
     let original = fs::read(&source).unwrap();
-    let photo = &ok(&project, &["import", "--reference", as_path(&source)])[0];
+    let photo = &ok(&project, &["import", "--copy", as_path(&source)])[0];
     let short = as_str(&photo["short_id"]);
     let baseline = as_str(&photo["current_revision"]);
     let saved = ok(&project, &["op", "exposure", short, "--ev", "0.45"]);
@@ -627,19 +627,10 @@ fn separate_master_and_svg_delivery_verify_and_restore_with_historical_pixels() 
             &master_id,
         ],
     );
-    let package = root.join("package");
-    ok(&project, &["project", "package", as_path(&package)]);
-    assert_eq!(
-        ok(
-            &project,
-            &["project", "validate-package", as_path(&package)]
-        )["project_id"],
-        ok(&project, &["project", "info"])["id"]
-    );
     assert_eq!(fs::read(&source).unwrap(), original);
     fs::remove_file(&source).unwrap();
-    let restored = root.join("restored.orp");
-    ok(&restored, &["project", "restore", as_path(&package)]);
+    let restored = root.join("restored.json");
+    fs::copy(&project, &restored).unwrap();
     assert_eq!(
         ok(&restored, &["photos", "show", short])["current_revision"],
         accepted
@@ -684,43 +675,20 @@ fn separate_master_and_svg_delivery_verify_and_restore_with_historical_pixels() 
         "source_modified"
     );
 
-    #[cfg(unix)]
-    {
-        let link = package.join("originals").join(as_str(&photo["asset_hash"]));
-        let asset = root.join("outside-original.png");
-        fs::rename(&link, &asset).unwrap();
-        std::os::unix::fs::symlink(&asset, &link).unwrap();
-        let unsafe_restore = root.join("symlink.orp");
-        assert_eq!(
-            invoke(
-                &unsafe_restore,
-                &["project", "restore", as_path(&package)],
-                6
-            )["error"]["code"],
-            "invalid_project"
-        );
-        assert!(!unsafe_restore.exists());
-        fs::remove_file(&link).unwrap();
-        fs::rename(asset, link).unwrap();
-    }
-
-    let manifest_path = package.join("openretouch-package.json");
-    let mut manifest: Value = serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
-    manifest["files"][0]["path"] = "../outside".into();
-    fs::write(manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
-    let target = root.join("traversal.orp");
+    let mut document: Value = serde_json::from_slice(&fs::read(&restored).unwrap()).unwrap();
+    document["assets"]["../outside"] = "AA==".into();
+    json_file(&restored, document);
     assert_eq!(
-        invoke(&target, &["project", "restore", as_path(&package)], 6)["error"]["code"],
+        invoke(&restored, &["project", "info"], 6)["error"]["code"],
         "invalid_project"
     );
-    assert!(!target.exists());
 }
 
 #[test]
 fn per_photo_delivery_override_uses_png_alpha_and_explicit_jpeg_sampling() {
     let folder = tempfile::tempdir().unwrap();
     let root = folder.path();
-    let project = root.join("override.orp");
+    let project = root.join("override.json");
     ok(&project, &["project", "create"]);
     let source = root.join("original.png");
     image::RgbImage::from_pixel(48, 48, image::Rgb([20, 40, 80]))
@@ -804,7 +772,7 @@ fn photographic_defaults_limit_edge_overshoot_and_preserve_export_options() {
 
     let folder = tempfile::tempdir().unwrap();
     let root = folder.path();
-    let project = root.join("photographic.orp");
+    let project = root.join("photographic.json");
     let source = root.join("edge.png");
     image::RgbImage::from_fn(48, 36, |x, _| {
         image::Rgb([if x < 24 { 76 } else { 182 }; 3])
@@ -901,7 +869,7 @@ fn photographic_defaults_limit_edge_overshoot_and_preserve_export_options() {
 fn render_cache_evicts_older_entries_and_can_be_bypassed() {
     let folder = tempfile::tempdir().unwrap();
     let root = folder.path();
-    let project = root.join("budget.orp");
+    let project = root.join("budget.json");
     let source = root.join("source.png");
     image::RgbImage::from_pixel(240, 200, image::Rgb([100, 80, 90]))
         .save(&source)
@@ -924,22 +892,23 @@ fn render_cache_evicts_older_entries_and_can_be_bypassed() {
     render("source-preview.png", "1");
     ok(&project, &["op", "exposure", photo, "--ev", "0.3"]);
     let warm = render("warm.png", "1");
-    let size = ok(&project, &["project", "size"]);
-    let cache = &size["categories"]["render_cache"]["eligible"];
-    assert_eq!(cache["files"], 1);
-    assert_eq!(cache["logical_bytes"], 240 * 200 * 16 + 8 + 32);
+    let cache = cache_dir(&project).join("cache-v1");
+    let files = || {
+        fs::read_dir(&cache)
+            .unwrap()
+            .map(|entry| entry.unwrap().metadata().unwrap().len())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(files(), [240 * 200 * 16 + 8 + 32]);
     assert_eq!(render("uncached.png", "0"), warm);
-    assert_eq!(
-        ok(&project, &["project", "size"])["categories"]["render_cache"]["eligible"],
-        *cache
-    );
+    assert_eq!(files(), [240 * 200 * 16 + 8 + 32]);
 }
 
 #[test]
 fn inspection_preview_uses_area_filter_and_profiles_on_stderr() {
     let folder = tempfile::tempdir().unwrap();
     let root = folder.path();
-    let project = root.join("preview.orp");
+    let project = root.join("preview.json");
     let input = root.join("stripes.png");
     let output = root.join("inspection.png");
     image::RgbImage::from_fn(120, 60, |x, _| {

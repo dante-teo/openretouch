@@ -2,22 +2,24 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek},
     path::{Path, PathBuf},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
-use rusqlite::{
-    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
-};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Serialize, de::DeserializeOwned};
 use uuid::Uuid;
 
-use crate::{color, model::stages, *};
+use crate::{
+    color,
+    model::stages,
+    project_file::{ProjectFile, WriteTransaction},
+    *,
+};
 
-pub(crate) const APPLICATION_ID: u32 = 0x4f52_4554;
-pub(crate) const SCHEMA_VERSION: u32 = 13;
+pub(crate) const SCHEMA_VERSION: u32 = 1;
 pub(crate) const PHOTO_COLUMNS: &str = "id, short_id, name, source_path, mode, asset_hash, rating, flag, source_json, initial, current, raw_json";
 
-const MIGRATIONS: &[&str] = &[
+const SCHEMA: &[&str] = &[
     "CREATE TABLE project (id TEXT NOT NULL PRIMARY KEY);
      CREATE TABLE photos (
         seq INTEGER PRIMARY KEY, id TEXT UNIQUE NOT NULL, short_id TEXT UNIQUE NOT NULL,
@@ -60,6 +62,7 @@ const MIGRATIONS: &[&str] = &[
          label TEXT NOT NULL, PRIMARY KEY(photo_id, kind, label));
      CREATE INDEX photo_labels_lookup ON photo_labels(kind, label, photo_id);
      CREATE TABLE photo_reviews (photo_id TEXT PRIMARY KEY REFERENCES photos(id), status TEXT NOT NULL);
+     CREATE TABLE watermarks (digest TEXT PRIMARY KEY);
      CREATE TABLE batches (seq INTEGER PRIMARY KEY, id TEXT UNIQUE NOT NULL, cancel_requested INTEGER NOT NULL DEFAULT 0, record TEXT NOT NULL);
      CREATE TABLE batch_photos (batch_id TEXT NOT NULL REFERENCES batches(id) ON DELETE CASCADE, position INTEGER NOT NULL,
          completed INTEGER NOT NULL DEFAULT 0, record TEXT NOT NULL, PRIMARY KEY(batch_id, position));",
@@ -68,13 +71,13 @@ const MIGRATIONS: &[&str] = &[
          PRIMARY KEY(id, generation));",
     "CREATE TABLE flyaway_sets (id TEXT PRIMARY KEY, photo_id TEXT NOT NULL REFERENCES photos(id), revision_id TEXT NOT NULL REFERENCES revisions(id), record TEXT NOT NULL);
      CREATE INDEX flyaway_sets_revision ON flyaway_sets(photo_id,revision_id);",
-    "-- Marks the consolidated editing-operation format.",
 ];
 
 pub struct Project {
     pub(crate) root: PathBuf,
     pub(crate) db: Connection,
-    pub(crate) _access: Option<File>,
+    pub(crate) file: ProjectFile,
+    _workspace: tempfile::TempDir,
     pub(crate) render_execution: std::cell::Cell<Option<crate::render::RenderExecution>>,
     pub(crate) render_mask: std::cell::RefCell<Option<crate::selection::MaskSnapshot>>,
 }
@@ -243,60 +246,35 @@ pub(crate) fn prepare_edit(
     Ok(())
 }
 
-fn connect(path: &Path, create: bool) -> Result<Connection> {
-    let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-    if create {
-        flags |= OpenFlags::SQLITE_OPEN_CREATE;
+fn new_database() -> Result<Connection> {
+    let db = Connection::open_in_memory()?;
+    db.execute_batch("PRAGMA foreign_keys=ON")?;
+    for sql in SCHEMA {
+        db.execute_batch(sql)?;
     }
-    let db = Connection::open_with_flags(path, flags)?;
-    db.busy_timeout(Duration::from_secs(20))?;
-    db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA fullfsync=ON;")?;
     Ok(db)
 }
 
-fn migrate(db: &mut Connection, create: Option<Uuid>) -> Result<()> {
-    let version: u32 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    let application: u32 = db.pragma_query_value(None, "application_id", |row| row.get(0))?;
-    if create.is_none() && (application != APPLICATION_ID || version == 0) {
-        return Err(Error::new(
-            ErrorCode::InvalidProject,
-            "database is missing its OpenRetouch signature",
-        ));
-    }
-    if version == SCHEMA_VERSION {
-        return Ok(());
-    }
-    if version > SCHEMA_VERSION {
-        return Err(Error::new(
-            ErrorCode::Unsupported,
-            format!("project schema {version} is newer than supported schema {SCHEMA_VERSION}"),
-        ));
-    }
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let version: u32 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if create.is_none() && version < SCHEMA_VERSION {
-        crate::operation_migration::require_current(&tx)?;
-    }
-    for (index, sql) in MIGRATIONS.iter().enumerate().skip(version as usize) {
-        tx.execute_batch(sql)?;
-        tx.pragma_update(None, "user_version", index as u32 + 1)?;
-    }
-    if let Some(id) = create {
-        tx.pragma_update(None, "application_id", APPLICATION_ID)?;
-        tx.execute("INSERT INTO project(id) VALUES (?1)", [id.to_string()])?;
-    }
-    tx.commit()?;
-    Ok(())
-}
-
-pub(crate) fn check_suffix(path: &Path) -> Result<()> {
-    if path.extension().and_then(|e| e.to_str()) != Some("orp") {
+fn project_path(path: &Path) -> Result<PathBuf> {
+    if path.extension().and_then(|extension| extension.to_str()) != Some("json") {
         return Err(Error::new(
             ErrorCode::InvalidArgument,
-            "project directory must end in .orp",
+            "project file must end in .json",
         ));
     }
-    Ok(())
+    path_text(path)?;
+    let absolute = std::path::absolute(path)?;
+    let parent = absolute
+        .parent()
+        .expect("absolute project path")
+        .canonicalize()?;
+    Ok(parent.join(absolute.file_name().expect("project has a file name")))
+}
+
+fn workspace() -> Result<tempfile::TempDir> {
+    let directory = tempfile::Builder::new().prefix("openretouch-").tempdir()?;
+    fs::create_dir(directory.path().join("originals"))?;
+    Ok(directory)
 }
 
 pub(crate) fn sync_dir(path: &Path) -> Result<()> {
@@ -319,20 +297,6 @@ pub(crate) fn hash_path(path: &Path) -> Result<String> {
 pub(crate) fn path_text(path: &Path) -> Result<&str> {
     path.to_str()
         .ok_or_else(|| Error::new(ErrorCode::InvalidArgument, "paths must use valid UTF-8"))
-}
-
-#[cfg(any(target_vendor = "apple", target_os = "linux"))]
-pub(crate) fn publish_project(from: &Path, to: &Path) -> io::Result<()> {
-    use rustix::fs::{CWD, RenameFlags, renameat_with};
-    renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE).map_err(Into::into)
-}
-
-#[cfg(not(any(target_vendor = "apple", target_os = "linux")))]
-pub(crate) fn publish_project(_from: &Path, _to: &Path) -> io::Result<()> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "atomic directory creation requires macOS or Linux",
-    ))
 }
 
 fn flag_text(flag: Flag) -> &'static str {
@@ -365,7 +329,7 @@ fn source_paths(input: &Path) -> Result<Vec<PathBuf>> {
                 .and_then(|e| e.to_str())
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            if kind.is_dir() && extension != "orp" {
+            if kind.is_dir() {
                 walk(&path, paths)?;
             }
             if kind.is_file()
@@ -515,55 +479,37 @@ pub(crate) fn check_expected(photo: &Photo, expected: Option<Uuid>) -> Result<()
 
 impl Project {
     pub fn create(path: &Path, request: Option<&str>) -> Result<ProjectInfo> {
-        check_suffix(path)?;
-        path_text(path)?;
-        let absolute = std::path::absolute(path)?;
-        let parent = absolute
-            .parent()
-            .expect("a .orp path has a parent")
-            .canonicalize()?;
-        let root = parent.join(absolute.file_name().expect("a .orp path has a file name"));
+        let path = project_path(path)?;
         let key = signature("project create", &())?;
         validate_request(request)?;
-        let reopen = || -> Result<ProjectInfo> {
+        let db = new_database()?;
+        let workspace = workspace()?;
+        let id = Uuid::new_v4();
+        db.execute("INSERT INTO project(id) VALUES (?1)", [id.to_string()])?;
+        save_receipt(&db, request, &key, &id)?;
+        if let Err(error) = ProjectFile::create(&path, &db, workspace.path()) {
+            if error.code != ErrorCode::AlreadyExists {
+                return Err(error);
+            }
             if request.is_some()
-                && let Ok(project) = Self::open(&root)
+                && let Ok(project) = Self::open(&path)
                 && let Some(id) = receipt(&project.db, request, &key)?
             {
                 return Ok(ProjectInfo {
                     id,
-                    path: root.clone(),
+                    path,
                     schema_version: SCHEMA_VERSION,
                     photos: 0,
                 });
             }
-            Err(Error::new(
+            return Err(Error::new(
                 ErrorCode::AlreadyExists,
-                format!("{} already exists", root.display()),
-            ))
-        };
-        if root.symlink_metadata().is_ok() {
-            return reopen();
+                format!("{} already exists", path.display()),
+            ));
         }
-        let stage = tempfile::Builder::new()
-            .prefix(".openretouch-project-")
-            .tempdir_in(&parent)?;
-        fs::create_dir(stage.path().join("originals"))?;
-        let mut db = connect(&stage.path().join("project.sqlite3"), true)?;
-        let id = Uuid::new_v4();
-        migrate(&mut db, Some(id))?;
-        save_receipt(&db, request, &key, &id)?;
-        drop(db);
-        sync_dir(stage.path())?;
-        match publish_project(stage.path(), &root) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return reopen(),
-            Err(error) => return Err(error.into()),
-        }
-        sync_dir(&parent)?;
         Ok(ProjectInfo {
             id,
-            path: root,
+            path,
             schema_version: SCHEMA_VERSION,
             photos: 0,
         })
@@ -573,123 +519,40 @@ impl Project {
         Self::open_with_access(path, false)
     }
 
-    /// Open without migrating the database or permitting editing transactions.
+    /// Open a snapshot for review without allowing edits.
     pub fn open_for_review(path: &Path) -> Result<Self> {
         Self::open_with_access(path, true)
     }
 
-    fn locate(path: &Path) -> Result<(PathBuf, PathBuf)> {
-        check_suffix(path)?;
-        let root = path.canonicalize().map_err(|e| {
-            if e.kind() == io::ErrorKind::NotFound {
-                Error::new(
-                    ErrorCode::NotFound,
-                    format!("project {} does not exist", path.display()),
-                )
-            } else {
-                e.into()
-            }
-        })?;
-        let database = root.join("project.sqlite3");
-        if !database.symlink_metadata().is_ok_and(|m| m.is_file())
-            || !root
-                .join("originals")
-                .symlink_metadata()
-                .is_ok_and(|m| m.is_dir())
-        {
-            return Err(Error::new(
-                ErrorCode::InvalidProject,
-                "project database or originals directory is missing",
-            ));
-        }
-        Ok((root, database))
-    }
-
-    /// Inspect or explicitly apply the saved operation conversion in one transaction.
-    pub fn migrate_operations(path: &Path, apply: bool) -> Result<OperationMigration> {
-        let (root, database) = Self::locate(path)?;
-        let _access = Self::lock_access(&root, false)?;
-        let mut db = if apply {
-            connect(&database, false)?
-        } else {
-            Connection::open_with_flags(
-                database,
-                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-            )?
-        };
-        db.busy_timeout(Duration::from_secs(20))?;
-        let tx = db.transaction_with_behavior(if apply {
-            TransactionBehavior::Immediate
-        } else {
-            TransactionBehavior::Deferred
-        })?;
-        let application: u32 = tx.pragma_query_value(None, "application_id", |row| row.get(0))?;
-        let version: u32 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        if application != APPLICATION_ID || version == 0 {
-            return Err(Error::new(
-                ErrorCode::InvalidProject,
-                "missing OpenRetouch database signature",
-            ));
-        }
-        if version > SCHEMA_VERSION {
-            return Err(Error::new(
-                ErrorCode::Unsupported,
-                "project schema is newer than supported",
-            ));
-        }
-        if version == SCHEMA_VERSION {
-            return Ok(OperationMigration::default());
-        }
-        let report = crate::operation_migration::migrate_records(&tx, apply)?;
-        if report.applied {
-            for (index, sql) in MIGRATIONS.iter().enumerate().skip(version as usize) {
-                tx.execute_batch(sql)?;
-                tx.pragma_update(None, "user_version", index as u32 + 1)?;
-            }
-            tx.commit()?;
-        }
-        Ok(report)
-    }
-
     fn open_with_access(path: &Path, read_only: bool) -> Result<Self> {
-        let (root, database) = Self::locate(path)?;
-        let access = Self::lock_access(&root, false)?;
-        Self::open_located(root, database, read_only, access)
+        let path = project_path(path)?;
+        let db = new_database()?;
+        let workspace = workspace()?;
+        let root = workspace.path().to_owned();
+        let file = ProjectFile::open(path, &db, &root, read_only)?;
+        if read_only {
+            db.pragma_update(None, "query_only", true)?;
+        }
+        Ok(Self {
+            root,
+            db,
+            file,
+            _workspace: workspace,
+            render_execution: Default::default(),
+            render_mask: Default::default(),
+        })
     }
 
-    pub(crate) fn lock_access(root: &Path, exclusive: bool) -> Result<Option<File>> {
-        #[cfg(any(target_vendor = "apple", target_os = "linux"))]
-        {
-            let file = Self::read_directory(root)?;
-            let lock = if exclusive {
-                file.try_lock()
-            } else {
-                file.try_lock_shared()
-            };
-            lock.map_err(|error| match error {
-                std::fs::TryLockError::WouldBlock => Error::new(
-                    ErrorCode::JobConflict,
-                    if exclusive {
-                        "project is open in another process or operation"
-                    } else {
-                        "project cleanup or storage planning is active"
-                    },
-                ),
-                std::fs::TryLockError::Error(error) => error.into(),
-            })?;
-            Ok(Some(file))
-        }
-        #[cfg(not(any(target_vendor = "apple", target_os = "linux")))]
-        {
-            let _ = root;
-            if exclusive {
-                return Err(Error::new(
-                    ErrorCode::Unsupported,
-                    "safe cleanup requires macOS or Linux",
-                ));
-            }
-            Ok(None)
-        }
+    pub(crate) fn refresh(&self) -> Result<()> {
+        self.file.refresh(&self.db, &self.root)
+    }
+
+    pub(crate) fn write_transaction(&self) -> Result<WriteTransaction<'_>> {
+        self.file.begin_write(&self.db, &self.root)
+    }
+
+    pub(crate) fn commit(&self, tx: WriteTransaction<'_>) -> Result<()> {
+        self.file.commit(tx, &self.root)
     }
 
     #[cfg(any(target_vendor = "apple", target_os = "linux"))]
@@ -702,82 +565,61 @@ impl Project {
         )?))
     }
 
-    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
-    pub(crate) fn storage_handle(&self) -> Result<File> {
-        Ok(match &self._access {
-            Some(file) => file.try_clone()?,
-            None => Self::read_directory(&self.root)?,
-        })
+    pub(crate) fn cache_root(&self) -> PathBuf {
+        #[cfg(test)]
+        return self.file.path.parent().unwrap().join("cache");
+        #[cfg(not(test))]
+        return crate::cache::root();
     }
 
-    pub(crate) fn open_storage(path: &Path, require_idle: bool) -> Result<(Self, Option<String>)> {
-        if let Some(name) = path.file_name()
-            && path
-                .with_file_name(name)
-                .symlink_metadata()
-                .is_ok_and(|m| m.is_symlink())
-        {
+    /// Export a file embedded in the project to an explicit destination.
+    pub fn extract_asset(&self, asset: &Path, output: &Path) -> Result<PathBuf> {
+        if !crate::assets::asset_path_allowed(asset) {
             return Err(Error::new(
                 ErrorCode::InvalidArgument,
-                "storage commands require the project directory itself",
+                "invalid project asset path",
             ));
         }
-        let (root, database) = Self::locate(path)?;
-        let (access, conflict) = match Self::lock_access(&root, true) {
-            Ok(access) => (access, None),
-            Err(error) if error.code == ErrorCode::JobConflict && !require_idle => {
-                (None, Some(error.message))
+        let mut source = crate::assets::open_regular(&self.root, asset).map_err(|error| {
+            if error.kind() == io::ErrorKind::NotFound {
+                Error::new(
+                    ErrorCode::NotFound,
+                    format!("project asset {} does not exist", asset.display()),
+                )
+            } else {
+                error.into()
             }
-            Err(error) => return Err(error),
-        };
-        Ok((Self::open_located(root, database, true, access)?, conflict))
-    }
-
-    fn open_located(
-        root: PathBuf,
-        database: PathBuf,
-        read_only: bool,
-        access: Option<File>,
-    ) -> Result<Self> {
-        let db = if read_only {
-            let db = Connection::open_with_flags(
-                database,
-                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-            )?;
-            db.busy_timeout(Duration::from_secs(20))?;
-            let application: u32 =
-                db.pragma_query_value(None, "application_id", |row| row.get(0))?;
-            let version: u32 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
-            if application != APPLICATION_ID || version == 0 {
-                return Err(Error::new(
-                    ErrorCode::InvalidProject,
-                    "database is missing its OpenRetouch signature",
-                ));
+        })?;
+        let absolute = std::path::absolute(output)?;
+        let parent = absolute
+            .parent()
+            .ok_or_else(|| Error::new(ErrorCode::InvalidArgument, "provide a file destination"))?
+            .canonicalize()?;
+        if parent.starts_with(self.cache_root()) {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                "choose an output outside the application cache",
+            ));
+        }
+        let destination =
+            parent.join(absolute.file_name().ok_or_else(|| {
+                Error::new(ErrorCode::InvalidArgument, "provide a file destination")
+            })?);
+        let mut staged = tempfile::NamedTempFile::new_in(&parent)?;
+        io::copy(&mut source, staged.as_file_mut())?;
+        staged.as_file().sync_all()?;
+        staged.persist_noclobber(&destination).map_err(|error| {
+            if error.error.kind() == io::ErrorKind::AlreadyExists {
+                Error::new(
+                    ErrorCode::OutputCollision,
+                    format!("{} already exists", destination.display()),
+                )
+            } else {
+                error.error.into()
             }
-            if version < SCHEMA_VERSION {
-                crate::operation_migration::require_current(&db)?;
-            }
-            if !(10..=SCHEMA_VERSION).contains(&version) {
-                return Err(Error::new(
-                    ErrorCode::Unsupported,
-                    format!(
-                        "read-only review requires project schema 10 through {SCHEMA_VERSION}; found {version}"
-                    ),
-                ));
-            }
-            db
-        } else {
-            let mut db = connect(&database, false)?;
-            migrate(&mut db, None)?;
-            db
-        };
-        Ok(Self {
-            root,
-            db,
-            _access: access,
-            render_execution: Default::default(),
-            render_mask: Default::default(),
-        })
+        })?;
+        sync_dir(&parent)?;
+        Ok(destination)
     }
 
     pub fn info(&self) -> Result<ProjectInfo> {
@@ -785,10 +627,8 @@ impl Project {
             id: self
                 .db
                 .query_row("SELECT id FROM project", [], |row| row_uuid(row, 0))?,
-            path: self.root.clone(),
-            schema_version: self
-                .db
-                .pragma_query_value(None, "user_version", |row| row.get(0))?,
+            path: self.file.path.clone(),
+            schema_version: SCHEMA_VERSION,
             photos: self
                 .db
                 .query_row("SELECT COUNT(*) FROM photos", [], |row| {
@@ -920,9 +760,7 @@ impl Project {
             .flatten()
             .map(|path| self.prepare_import(path, mode))
             .collect::<Result<Vec<_>>>()?;
-        let tx = self
-            .db
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.write_transaction()?;
         if let Some(photos) = receipt(&tx, request, &key)? {
             return Ok(photos);
         }
@@ -946,19 +784,44 @@ impl Project {
             )?;
         }
         save_receipt(&tx, request, &key, &photos)?;
-        tx.commit()?;
+        self.commit(tx)?;
         Ok(photos)
+    }
+
+    pub fn relink(&mut self, id: &str, source: &Path, request: Option<&str>) -> Result<Photo> {
+        let source = source.canonicalize()?;
+        if source.starts_with(self.cache_root()) || !source.is_file() {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                "choose a retained original file",
+            ));
+        }
+        let key = signature("photos relink", &(id, &source))?;
+        self.mutation(request, &key, |tx| {
+            let photo = photo_in(tx, id)?;
+            if photo.mode != ImportMode::Reference {
+                return Err(Error::new(
+                    ErrorCode::InvalidArgument,
+                    "embedded originals have no source path to relink",
+                ));
+            }
+            if hash_path(&source)? != photo.asset_hash {
+                return Err(Error::new(
+                    ErrorCode::SourceModified,
+                    "replacement contents differ from the imported original",
+                ));
+            }
+            tx.execute(
+                "UPDATE photos SET source_path=?1 WHERE id=?2",
+                params![path_text(&source)?, photo.id.to_string()],
+            )?;
+            photo_in(tx, id)
+        })
     }
 
     pub(crate) fn prepare_import(&self, source: PathBuf, mode: ImportMode) -> Result<Photo> {
         if mode == ImportMode::Reference
-            && [
-                crate::storage::RENDER_CACHE,
-                crate::storage::REVIEW_CACHE,
-                crate::storage::INSPECTION,
-            ]
-            .iter()
-            .any(|dir| source.starts_with(self.root.join(dir)))
+            && (source.starts_with(&self.root) || source.starts_with(self.cache_root()))
         {
             return Err(Error::new(
                 ErrorCode::InvalidArgument,
@@ -1194,13 +1057,13 @@ impl Project {
         key: &str,
         apply: impl FnOnce(&Transaction<'_>) -> Result<T>,
     ) -> Result<T> {
-        let tx = rusqlite::Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+        let tx = self.write_transaction()?;
         if let Some(response) = receipt(&tx, request, key)? {
             return Ok(response);
         }
         let response = apply(&tx)?;
         save_receipt(&tx, request, key, &response)?;
-        tx.commit()?;
+        self.commit(tx)?;
         Ok(response)
     }
 
@@ -1411,9 +1274,10 @@ impl Project {
     }
 
     pub(crate) fn lifecycle_lock(&self, id: Uuid) -> Result<File> {
-        let directory = self.root.join("job-locks");
-        fs::create_dir_all(&directory)?;
-        let path = directory.join(id.to_string());
+        let directory = self.cache_root().join("job-locks");
+        crate::cache::prepare(&directory)?;
+        let hash = blake3::hash(id.as_bytes()).to_hex();
+        let path = directory.join(&hash[..4]);
         let file = OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -1438,7 +1302,7 @@ mod tests {
     #[test]
     fn reference_mutation_during_a_read_is_detected_through_a_writable_alias() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("alias.orp");
+        let root = dir.path().join("alias.json");
         Project::create(&root, None).unwrap();
         let mut project = Project::open(&root).unwrap();
         let source = dir.path().join("source.png");
@@ -1465,9 +1329,9 @@ mod tests {
     }
 
     #[test]
-    fn migrates_v1_and_reopens_after_move() {
+    fn json_project_reopens_after_move() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("old.orp");
+        let root = dir.path().join("old.json");
         let created = Project::create(&root, Some("create")).unwrap();
         let mut project = Project::open(&root).unwrap();
         let input = dir.path().join("input.png");
@@ -1483,47 +1347,15 @@ mod tests {
             Project::create(&root, None).unwrap_err().code,
             ErrorCode::AlreadyExists
         );
-        project
-            .db
-            .execute_batch("DROP TABLE style_defaults; PRAGMA user_version=10;")
-            .unwrap();
         let review = Project::open_for_review(&root).unwrap();
-        assert_eq!(review.info().unwrap().schema_version, 10);
+        assert_eq!(review.info().unwrap().schema_version, SCHEMA_VERSION);
         assert_eq!(
             review.photo(id).unwrap().current_revision,
             photos[0].initial_revision
         );
         drop(review);
-        project
-            .db
-            .execute_batch(
-                "DROP TABLE snapshot_revisions;
-                 DROP TABLE batch_photos;
-                 DROP TABLE batches;
-                 DROP TABLE photo_reviews;
-                 DROP TABLE photo_labels;
-                 DROP TABLE export_presets;
-                 DROP TABLE external_preparations;
-                 DROP TABLE flyaway_sets;
-                 DROP TABLE blemish_sets;
-                 DROP TABLE subject_roles;
-                 DROP TABLE subject_regions;
-                 DROP TABLE subject_laterality;
-                 DROP TABLE vision_subjects;
-                 DROP TABLE vision_analyses;
-                 DROP TABLE vision_installations;
-                 DROP TABLE resolved_masks;
-                 DROP TABLE selection_recipes;
-                 DROP TABLE jobs;
-                 DROP TABLE reference_images;
-                 DROP TABLE color_samples;
-                 DROP TABLE presets;
-                 ALTER TABLE photos DROP COLUMN raw_json;
-                 PRAGMA user_version=1;",
-            )
-            .unwrap();
         drop(project);
-        let moved = dir.path().join("new.orp");
+        let moved = dir.path().join("new.json");
         fs::rename(root, &moved).unwrap();
         let reopened = Project::open(&moved).unwrap();
         assert_eq!(reopened.info().unwrap().id, created.id);
@@ -1539,14 +1371,14 @@ mod tests {
     #[test]
     fn failed_import_and_partial_publication_never_commit_references() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("photos.orp");
+        let root = dir.path().join("photos.json");
         Project::create(&root, None).unwrap();
         let mut project = Project::open(&root).unwrap();
         let valid = dir.path().join("a.png");
         let invalid = dir.path().join("b.png");
         image::RgbImage::new(8, 9).save(&valid).unwrap();
         fs::write(&invalid, b"incomplete").unwrap();
-        let orphan = root.join("originals/orphaned-temporary-file");
+        let orphan = project.root.join("originals/orphaned-temporary-file");
         fs::write(&orphan, b"interrupted incoming bytes").unwrap();
         assert!(
             project
@@ -1559,9 +1391,9 @@ mod tests {
         let result = reopened
             .import(&[valid], ImportMode::Copy, Some("import"))
             .unwrap();
-        assert!(orphan.exists());
+        assert!(!orphan.exists());
         assert_eq!(
-            hash_path(&root.join(&result[0].original_path)).unwrap(),
+            hash_path(&reopened.root.join(&result[0].original_path)).unwrap(),
             result[0].asset_hash
         );
         assert_eq!(reopened.validate().unwrap().checked_sources, 1);

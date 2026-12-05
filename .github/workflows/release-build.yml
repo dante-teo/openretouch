@@ -53,8 +53,8 @@ jobs:
               cd "$stage"
               test "$(./openretouch --version)" = "openretouch $version"
               ./openretouch --json doctor > doctor.json
-              ./openretouch --project verify.orp project create
-              ./openretouch --project verify.orp project validate
+              ./openretouch --project verify.json project create
+              ./openretouch --project verify.json project validate
               ./openretouch skill install
               test -f .agents/skills/photo-retoucher/SKILL.md
               test -f licenses/clap-*/LICENSE-MIT

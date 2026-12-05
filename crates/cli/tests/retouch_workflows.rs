@@ -3,7 +3,9 @@ mod common;
 mod texture;
 use texture::{texture_regression_mask, texture_regression_project};
 
-use common::{as_path, as_str, command, decode, invoke, json_file, ok};
+use common::{
+    as_path, as_str, cache_dir, command, decode, extract_asset, invoke, json_file, ok, set_asset,
+};
 use image::{DynamicImage, ImageBuffer, Rgba};
 use serde_json::Value;
 use std::{fs, path::Path};
@@ -14,7 +16,7 @@ fn localized_masks_keep_hard_protected_pixels_and_reopen_with_exact_coverage() {
 
     let folder = tempfile::tempdir().unwrap();
     let root = folder.path();
-    let project = root.join("masks.orp");
+    let project = root.join("masks.json");
     let source = root.join("input.png");
     let before = root.join("before.png");
     let after = root.join("after.png");
@@ -200,7 +202,7 @@ fn selection_history_keeps_old_mask_assets_and_detects_color_dependency_changes(
 
     let folder = tempfile::tempdir().unwrap();
     let root = folder.path();
-    let project = root.join("history.orp");
+    let project = root.join("history.json");
     let source = root.join("photo.png");
     image::RgbImage::from_fn(16, 12, |x, _| image::Rgb([64 + x as u8, 64, 64]))
         .save(&source)
@@ -278,7 +280,7 @@ fn source_oriented_mask_reprojects_through_a_mirrored_revision() {
     use serde_json::json;
     let folder = tempfile::tempdir().unwrap();
     let root = folder.path();
-    let project = root.join("mapping.orp");
+    let project = root.join("mapping.json");
     let source = root.join("source.png");
     image::RgbImage::from_pixel(8, 6, image::Rgb([64, 64, 64]))
         .save(&source)
@@ -342,7 +344,7 @@ fn source_oriented_mask_reprojects_through_a_mirrored_revision() {
 fn retouch_clone_is_revisioned_subpixel_local_and_independently_editable() {
     let folder = tempfile::tempdir().unwrap();
     let root = folder.path();
-    let project = root.join("portrait.orp");
+    let project = root.join("portrait.json");
     let source = root.join("source.png");
     ImageBuffer::from_fn(56, 44, |x, y| {
         Rgba([3000 + x as u16 * 700, 9000 + y as u16 * 500, 16000, 65535])
@@ -510,7 +512,7 @@ fn retouch_clone_is_revisioned_subpixel_local_and_independently_editable() {
 fn retouch_blemishes_require_selection_and_warp_bounds_unsafe_fields() {
     let folder = tempfile::tempdir().unwrap();
     let root = folder.path();
-    let project = root.join("portrait.orp");
+    let project = root.join("portrait.json");
     let source = root.join("source.png");
     ImageBuffer::from_fn(96, 96, |x: u32, y: u32| {
         let grad = 24000 + 70 * x as u16 + 30 * y as u16;
@@ -699,7 +701,7 @@ fn external_regional_candidates_preserve_protection_and_render_after_file_remova
 
     let folder = tempfile::tempdir().unwrap();
     let root = folder.path();
-    let project = root.join("external.orp");
+    let project = root.join("external.json");
     let source = root.join("original.png");
     let alternative = root.join("external-result.png");
     let definition = root.join("definition.json");
@@ -770,7 +772,7 @@ fn external_regional_candidates_preserve_protection_and_render_after_file_remova
         json!({"x":8.0,"y":6.0,"width":14.0,"height":13.0})
     );
     assert_eq!(manifest["references"][0]["width"], 40);
-    let mask_file = project.join(as_str(&manifest["effective_mask"]["path"]));
+    let mask_file = extract_asset(&project, as_str(&manifest["effective_mask"]["path"]));
     let weights = image::open(mask_file).unwrap().to_luma16();
     assert_eq!(weights.get_pixel(4, 2).0[0], 0);
     assert_eq!(weights.get_pixel(2, 2).0[0], u16::MAX);
@@ -778,7 +780,7 @@ fn external_regional_candidates_preserve_protection_and_render_after_file_remova
     assert_eq!(manifest["masks"][2]["role"], "hard_protection");
     assert_eq!(
         serde_json::from_slice::<Value>(
-            &fs::read(project.join(as_str(&manifest["manifest_path"]))).unwrap()
+            &fs::read(extract_asset(&project, as_str(&manifest["manifest_path"]))).unwrap()
         )
         .unwrap(),
         *manifest
@@ -972,7 +974,7 @@ fn external_regional_candidates_preserve_protection_and_render_after_file_remova
         "safely_remappable"
     );
 
-    let moved = root.join("moved.orp");
+    let moved = root.join("moved.json");
     fs::rename(project, &moved).unwrap();
     let historical = root.join("historical.png");
     ok(
@@ -995,7 +997,7 @@ fn external_full_frame_import_uses_oriented_alpha_and_independent_opacity() {
     use serde_json::json;
 
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().join("full.orp");
+    let root = dir.path().join("full.json");
     let base = dir.path().join("base.png");
     let candidate = dir.path().join("alpha.png");
     let result = dir.path().join("result.png");
@@ -1058,7 +1060,7 @@ fn boundary_refinement_keeps_native_mask_patches_and_painted_corrections() {
 
     let folder = tempfile::tempdir().unwrap();
     let root = folder.path();
-    let project = root.join("masks.orp");
+    let project = root.join("masks.json");
     let source = root.join("input.png");
     let photo = ImageBuffer::from_fn(24, 12, |x, _| {
         if x < 12 {
@@ -1219,7 +1221,7 @@ fn boundary_memory_budget_counts_resident_masks_and_tile_scratch() {
 
     let folder = tempfile::tempdir().unwrap();
     let root = folder.path();
-    let project = root.join("masks.orp");
+    let project = root.join("masks.json");
     let source = root.join("input.png");
     image::RgbImage::new(2048, 1024).save(&source).unwrap();
     ok(&project, &["project", "create"]);
@@ -1293,7 +1295,7 @@ fn harmonization_preserves_light_mask_protection_and_saved_reference_provenance(
 
     let folder = tempfile::tempdir().unwrap();
     let root = folder.path();
-    let project = root.join("skin.orp");
+    let project = root.join("skin.json");
     let source = root.join("input.png");
     image::RgbImage::from_fn(208, 112, |x, y| {
         let light = (y / 5) as u8;
@@ -1488,7 +1490,7 @@ fn narrow_masked_skin_swatch_is_saved_between_full_image_grid_columns() {
 
     let folder = tempfile::tempdir().unwrap();
     let root = folder.path();
-    let project = root.join("skin.orp");
+    let project = root.join("skin.json");
     let source = root.join("wide.png");
     image::RgbImage::from_pixel(3_840, 96, image::Rgb([175, 129, 102]))
         .save(&source)
@@ -1530,12 +1532,12 @@ fn narrow_masked_skin_swatch_is_saved_between_full_image_grid_columns() {
 }
 
 #[test]
-fn adaptive_texture_exports_proposals_and_keeps_pinned_recovery_in_a_current_package() {
+fn adaptive_texture_exports_proposals_and_keeps_pinned_recovery_in_the_project() {
     use serde_json::json;
 
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let project = root.join("texture.orp");
+    let project = root.join("texture.json");
     let source = root.join("portrait.png");
     image::RgbImage::from_fn(116, 88, |x, y| {
         let spot = ((x as f32 - 58.0).hypot(y as f32 - 44.0) / 10.0).powi(2);
@@ -1641,18 +1643,8 @@ fn adaptive_texture_exports_proposals_and_keeps_pinned_recovery_in_a_current_pac
             < 0.003
     );
 
-    let local_package = root.join("portable");
-    ok(
-        &project,
-        &[
-            "project",
-            "package",
-            as_path(&local_package),
-            "--current-revision-only",
-        ],
-    );
-    let restored = root.join("restored.orp");
-    ok(&restored, &["project", "restore", as_path(&local_package)]);
+    let restored = root.join("restored.json");
+    fs::copy(&project, &restored).unwrap();
     assert_eq!(
         ok(&restored, &["retouch", "report", photo, recovery]),
         report_after
@@ -1790,7 +1782,7 @@ fn first_texture_review_checks_pinned_masks_even_when_the_donor_raster_is_cached
     );
     let operation = &pinned["graph"]["operations"][1]["id"];
     let report = run(&["retouch", "report", photo, as_str(operation)]);
-    let cached_stage = project
+    let cached_stage = cache_dir(&project)
         .join("cache-v1")
         .join(as_str(&report["input_stage_key"]));
     assert!(cached_stage.is_file());
@@ -1809,21 +1801,18 @@ fn first_texture_review_checks_pinned_masks_even_when_the_donor_raster_is_cached
         run(&["review", "batch", "--photo", photo, "--operation", recovery])
             ["photos"][0]["operations"][0].clone()
     };
-    let path = project
-        .join("masks-v1")
-        .join(as_str(&donor_mask["asset_blake3"]));
-    let original = fs::read(&path).unwrap();
-    fs::remove_file(&path).unwrap();
+    let asset = format!("masks-v1/{}", as_str(&donor_mask["asset_blake3"]));
+    let original = set_asset(&project, &asset, None).unwrap();
     let first = review();
     assert_eq!(first["reused"], false, "{first}");
     assert_eq!(first["error"]["code"], "invalid_project", "{first}");
 
-    fs::write(&path, original).unwrap();
+    set_asset(&project, &asset, Some(original));
     let first_valid = review();
     assert!(first_valid["error"].is_null(), "{first_valid}");
     assert_eq!(first_valid["reused"], false);
     assert_eq!(review()["reused"], true);
-    fs::remove_file(&path).unwrap();
+    set_asset(&project, &asset, None);
     let cached = review();
     assert_eq!(cached["reused"], false, "{cached}");
     assert_eq!(cached["error"]["code"], "invalid_project", "{cached}");
@@ -1899,7 +1888,7 @@ fn flyaway_paths_are_reviewed_and_repaired_independently_on_the_native_grid() {
 
     let folder = tempfile::tempdir().unwrap();
     let root = folder.path();
-    let project = root.join("hair.orp");
+    let project = root.join("hair.openretouch.json");
     let source = root.join("input.png");
     let clean = |x, y| 28400 + 30 * x as u16 + 26 * y as u16;
     let mask_x = |y| 39 + y / 18;
@@ -2145,20 +2134,7 @@ fn flyaway_paths_are_reviewed_and_repaired_independently_on_the_native_grid() {
     );
     assert_ne!(only_bright.get_pixel(74, 51), before.get_pixel(74, 51));
 
-    let package = root.join("hair-package");
-    ok(
-        &project,
-        &[
-            "project",
-            "package",
-            "--current-revision-only",
-            as_path(&package),
-        ],
-    );
-    ok(
-        &project,
-        &["project", "validate-package", as_path(&package)],
-    );
+    ok(&project, &["project", "validate"]);
 }
 
 #[test]
@@ -2167,7 +2143,7 @@ fn refined_liquify_reports_control_loss_to_batch_review_and_pins_the_line() {
 
     let folder = tempfile::tempdir().unwrap();
     let root = folder.path();
-    let project = root.join("liquify.orp");
+    let project = root.join("liquify.json");
     let source = root.join("input.png");
     ImageBuffer::from_fn(96, 72, |x, y| {
         let texture = if x % 7 < 2 || y % 9 < 2 { 23 } else { 0 };
@@ -2258,7 +2234,7 @@ fn external_registration_is_inspectable_and_reopens_without_the_return_file() {
 
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let project = root.join("align.orp");
+    let project = root.join("align.json");
     let source = root.join("source.png");
     let returned = root.join("returned.png");
     let definition = root.join("definition.json");

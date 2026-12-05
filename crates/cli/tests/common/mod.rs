@@ -3,7 +3,7 @@
 use serde_json::Value;
 use std::{
     fs,
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Output},
 };
 
@@ -13,6 +13,7 @@ pub fn cli() -> Command {
 
 pub fn command(project: &Path) -> Command {
     let mut command = cli();
+    command.env("OPENRETOUCH_CACHE_DIR", cache_dir(project));
     command.arg("--json").arg("--project").arg(project);
     command
 }
@@ -45,4 +46,31 @@ pub fn as_path(value: &Path) -> &str {
 
 pub fn json_file(path: &Path, value: Value) {
     fs::write(path, serde_json::to_vec(&value).unwrap()).unwrap();
+}
+
+pub fn cache_dir(project: &Path) -> PathBuf {
+    project.parent().unwrap().join(".openretouch-cache")
+}
+
+pub fn extract_asset(project: &Path, asset: &str) -> PathBuf {
+    let target = project.parent().unwrap().join("extracted").join(asset);
+    if !target.exists() {
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        ok(
+            project,
+            &["project", "extract-asset", asset, as_path(&target)],
+        );
+    }
+    target
+}
+
+pub fn set_asset(project: &Path, asset: &str, value: Option<Value>) -> Option<Value> {
+    let mut document: Value = serde_json::from_slice(&fs::read(project).unwrap()).unwrap();
+    let assets = document["assets"].as_object_mut().unwrap();
+    let original = match value {
+        Some(value) => assets.insert(asset.to_owned(), value),
+        None => assets.remove(asset),
+    };
+    json_file(project, document);
+    original
 }

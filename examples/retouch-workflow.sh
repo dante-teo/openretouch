@@ -8,7 +8,7 @@ y=${4:?provide the inspected target y coordinate}
 donor_x=${5:?provide the inspected donor x coordinate}
 donor_y=${6:?provide the inspected donor y coordinate}
 mkdir "$out"
-project="$out/portrait.orp"
+project="$out/portrait.json"
 cli() { openretouch --json --project "$project" "$@"; }
 
 cli project create --request-id create > "$out/project.json"

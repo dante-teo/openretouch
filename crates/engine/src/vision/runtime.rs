@@ -415,12 +415,6 @@ struct Proposal {
     decoder_ms: u64,
 }
 
-pub(crate) fn frozen_grid_size(bytes: u64) -> bool {
-    [1, 6]
-        .into_iter()
-        .any(|channels| bytes == (GRID * GRID * channels * size_of::<f32>()) as u64)
-}
-
 fn load_grid(file: &Path, len: usize) -> Result<(Vec<f32>, Vec<u8>)> {
     let file = File::open(file).map_err(|e| failure(format!("missing vision evidence: {e}")))?;
     let mut bytes = Vec::with_capacity(len * 4);
@@ -910,8 +904,11 @@ impl Project {
         resource::check_bytes(1536 * 1024 * 1024)?;
         let directory = self.root.join("vision-v1");
         fs::create_dir_all(&directory)?;
-        let _lock = active_lock(&directory)?;
-        let marker = ActiveMarker(directory.join(format!(
+        let control = self.vision_control_directory();
+        crate::cache::prepare(control.parent().unwrap())?;
+        crate::cache::real_directory(&control)?;
+        let _lock = active_lock(&control)?;
+        let marker = ActiveMarker(control.join(format!(
             "running-{}",
             command.cancel_id.unwrap_or_else(Uuid::new_v4)
         )));
@@ -1035,8 +1032,15 @@ impl Project {
         })
     }
 
+    fn vision_control_directory(&self) -> PathBuf {
+        let hash = blake3::hash(self.file.path.as_os_str().as_encoded_bytes()).to_hex();
+        self.cache_root().join("vision-control").join(hash.as_str())
+    }
+
     pub fn vision_cancel(&self, id: Uuid) -> Result<()> {
-        let path = self.root.join("vision-v1").join(format!("running-{id}"));
+        let path = self
+            .vision_control_directory()
+            .join(format!("running-{id}"));
         fs::remove_file(path).map_err(|e| {
             if e.kind() == io::ErrorKind::NotFound {
                 Error::new(

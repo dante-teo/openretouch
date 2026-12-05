@@ -118,7 +118,7 @@ fn capabilities() -> Capabilities {
             "semantic_retouch_presets",
             "external_patch_integration",
             "external_patch_registration",
-            "project_storage_management",
+            "single_file_projects",
         ],
         unsupported: vec!["generative_editing", "project_archive", "gui"],
     }
@@ -316,14 +316,12 @@ impl Category {
                     "batch photos",
                     "export",
                     "jobs verify",
-                    "project clean",
                 ],
                 &[
                     "collection-selection",
                     "batch-request",
                     "export-options",
                     "export-preset",
-                    "cleanup-plan",
                 ],
                 Value::Null,
             ),

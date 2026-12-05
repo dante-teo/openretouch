@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use uuid::Uuid;
 
 use crate::{
@@ -175,6 +175,7 @@ impl Project {
         if now < execution.next_poll {
             return Ok(());
         }
+        self.refresh()?;
         let job = job_in(&self.db, execution.job)?;
         if job.attempt != execution.attempt || !matches!(job.status, JobStatus::Running) {
             return Err(error(
@@ -710,10 +711,10 @@ impl Project {
             .canonicalize()?
             .join(name);
         path_text(&request.path)?;
-        if request.path.starts_with(&self.root) {
+        if request.path.starts_with(&self.root) || request.path.starts_with(self.cache_root()) {
             return Err(error(
                 ErrorCode::InvalidArgument,
-                "output must be outside the project directory",
+                "choose an output outside OpenRetouch working storage",
             ));
         }
         request.options.validate(request.format)?;
@@ -753,9 +754,7 @@ impl Project {
         drop(read);
         let id = Uuid::new_v4();
         let _lock = self.lifecycle_lock(id)?;
-        let tx = self
-            .db
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.write_transaction()?;
         if let Some(id) = receipt(&tx, request_id, &key)? {
             let job = job_in(&tx, id)?;
             drop(tx);
@@ -776,7 +775,7 @@ impl Project {
             params![id.to_string(), serde_json::to_string(&job)?],
         )?;
         save_receipt(&tx, request_id, &key, &id)?;
-        tx.commit()?;
+        self.commit(tx)?;
         self.run_job(job, reuse).map_err(|e| with_job(e, id))
     }
 
@@ -821,9 +820,7 @@ impl Project {
     }
 
     pub fn cancel_job(&mut self, id: Uuid, request_id: Option<&str>) -> Result<Job> {
-        let tx = self
-            .db
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.write_transaction()?;
         let key = signature("jobs cancel", &id)?;
         if let Some(saved) = receipt(&tx, request_id, &key)? {
             return Ok(saved);
@@ -845,7 +842,7 @@ impl Project {
             }
         }
         save_receipt(&tx, request_id, &key, &job)?;
-        tx.commit()?;
+        self.commit(tx)?;
         Ok(job)
     }
 
@@ -860,9 +857,7 @@ impl Project {
         reuse: Option<&mut BatchRaster>,
     ) -> Result<Job> {
         let _lock = self.lifecycle_lock(id)?;
-        let tx = self
-            .db
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.write_transaction()?;
         let mut job = job_in(&tx, id)?;
         let key = signature("jobs retry", &id)?;
         if let Some(attempt) = receipt::<u32>(&tx, request_id, &key)? {
@@ -913,7 +908,7 @@ impl Project {
             store_job(&tx, &job)?;
         }
         save_receipt(&tx, request_id, &key, &job.attempt)?;
-        tx.commit()?;
+        self.commit(tx)?;
         match job.status {
             JobStatus::Succeeded => Ok(job),
             JobStatus::Prepared => self.publish(job).map_err(|e| with_job(e, id)),
@@ -937,9 +932,7 @@ impl Project {
             self.render_execution.set(None);
             result
         });
-        let tx = self
-            .db
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.write_transaction()?;
         let mut current = job_in(&tx, job.id)?;
         if matches!(current.status, JobStatus::Canceled) {
             if result.is_ok() {
@@ -959,7 +952,7 @@ impl Project {
             }
         }
         store_job(&tx, &current)?;
-        tx.commit()?;
+        self.commit(tx)?;
         if matches!(current.status, JobStatus::Failed) {
             return Err(failed_job(&current));
         }
@@ -1190,6 +1183,7 @@ impl Project {
                 "prepared job is missing artifact metadata",
             )
         })?;
+        let tx = self.write_transaction()?;
         let dest = &job.plan.path;
         if hash_path(&stage).ok().as_ref() != Some(&artifact.blake3) {
             return Err(error(
@@ -1206,7 +1200,8 @@ impl Project {
                 job.updated_at = now();
                 job.artifact = None;
                 job.error = Some(output_collision(dest));
-                store_job(&self.db, &job)?;
+                store_job(&tx, &job)?;
+                self.commit(tx)?;
                 let _ = fs::remove_file(stage);
                 return Err(failed_job(&job));
             }
@@ -1215,7 +1210,8 @@ impl Project {
         verify_artifact(&job)?;
         job.status = JobStatus::Succeeded;
         job.updated_at = now();
-        store_job(&self.db, &job)?;
+        store_job(&tx, &job)?;
+        self.commit(tx)?;
         let _ = fs::remove_file(stage);
         Ok(job)
     }
@@ -1249,7 +1245,7 @@ mod tests {
 
     fn fixture() -> (TempDir, Project, Photo) {
         let dir = tempfile::tempdir().unwrap();
-        let project_path = dir.path().join("test.orp");
+        let project_path = dir.path().join("test.json");
         let source = dir.path().join("source.png");
         image::RgbImage::from_pixel(12, 8, image::Rgb([96, 79, 110]))
             .save(&source)
@@ -1301,13 +1297,13 @@ mod tests {
                 },
             },
         };
-        project
-            .db
-            .execute(
-                "INSERT INTO jobs(id, record) VALUES (?1,?2)",
-                params![job.id.to_string(), serde_json::to_string(&job).unwrap()],
-            )
-            .unwrap();
+        let tx = project.write_transaction().unwrap();
+        tx.execute(
+            "INSERT INTO jobs(id, record) VALUES (?1,?2)",
+            params![job.id.to_string(), serde_json::to_string(&job).unwrap()],
+        )
+        .unwrap();
+        project.commit(tx).unwrap();
         job
     }
 
@@ -1319,9 +1315,11 @@ mod tests {
         let mut pending = store_running(&project, &photo, dir.path().join("linked.png"));
         pending.artifact = Some(project.prepare_output(&pending, None).unwrap());
         pending.status = JobStatus::Prepared;
-        store_job(&project.db, &pending).unwrap();
+        let tx = project.write_transaction().unwrap();
+        store_job(&tx, &pending).unwrap();
+        project.commit(tx).unwrap();
         fs::hard_link(staging(&pending), &pending.plan.path).unwrap();
-        let root = project.root.clone();
+        let root = project.file.path.clone();
         drop(project);
         let mut reopened = Project::open(&root).unwrap();
         assert_eq!(
@@ -1405,7 +1403,7 @@ mod tests {
             next_poll: Instant::now(),
         }));
         project.check_render_cancellation().unwrap();
-        let mut canceler = Project::open(&project.root).unwrap();
+        let mut canceler = Project::open(&project.file.path).unwrap();
         canceler.cancel_job(job.id, None).unwrap();
         let mut execution = project.render_execution.get().unwrap();
         execution.next_poll = Instant::now();
@@ -1471,7 +1469,7 @@ mod tests {
         project
             .render_target(&target(&photo, initial.id), None, None)
             .unwrap();
-        let cache = project.root.join("cache-v1");
+        let cache = project.cache_root().join("cache-v1");
         assert!(
             old_stages
                 .iter()
@@ -1603,7 +1601,7 @@ mod tests {
             .unwrap();
         let requested = target(&photo, current.id);
         let full = project.render_target(&requested, None, None).unwrap().0;
-        fs::remove_dir_all(project.root.join(storage::RENDER_CACHE)).unwrap();
+        fs::remove_dir_all(project.cache_root().join(storage::RENDER_CACHE)).unwrap();
         let roi = PixelRegion {
             x: 0,
             y: 110,
@@ -1648,7 +1646,7 @@ mod tests {
             .edit(&photo.short_id, rotate(-11.0), Some(first.id), None)
             .unwrap();
         let stages = stages(&photo, &second.graph).unwrap();
-        let cache = project.root.join("cache-v1");
+        let cache = project.cache_root().join("cache-v1");
         assert!(cached(&cache, &stages[1]).is_some());
         let final_stage = &stages[2];
         let resampled_twice = geometry::warp(
@@ -1703,7 +1701,7 @@ mod tests {
                 None,
             )
             .unwrap();
-        let cache = project.root.join("cache-v1");
+        let cache = project.cache_root().join("cache-v1");
         let render = |revision| {
             project
                 .render_target(&target(&photo, revision), None, None)
