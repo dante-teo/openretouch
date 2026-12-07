@@ -728,6 +728,7 @@ impl Project {
                 ..
             }
         ) && (request.options.resize.is_some()
+            || request.options.upscale.is_some()
             || request.options.sharpening != 0.0
             || !request.options.watermarks.is_empty())
         {
@@ -1011,9 +1012,15 @@ impl Project {
         mappings: &mut [Mapping],
     ) -> Result<Cow<'a, Raster>> {
         let options = &job.plan.options;
-        if let Some(settings) = &options.resize {
+        if options.resize.is_some() || options.upscale.is_some() {
             raster = crate::render_profile::measure("delivery_resize", || {
-                crate::delivery::resize(self, raster, settings, &mut mappings[0])
+                crate::delivery::resize(
+                    self,
+                    raster,
+                    options.resize.as_ref(),
+                    options.upscale,
+                    &mut mappings[0],
+                )
             })?;
         }
         if options.sharpening != 0.0 || !options.watermarks.is_empty() {

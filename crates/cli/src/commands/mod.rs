@@ -197,6 +197,9 @@ enum Command {
         /// Reuse a saved export preset. The output extension must match its format.
         #[arg(long, conflicts_with_all=["quality", "profile", "icc", "bits", "metadata", "metadata_fields", "metadata_tags", "gamut_compression"])]
         preset: Option<Uuid>,
+        /// Apply NMKD Superscale 8× with a 7,680-pixel longest-edge limit.
+        #[arg(long, value_parser = ["nmkd-superscale-8x"])]
+        upscale: Option<String>,
     },
     /// Plan, inspect and run persistent recipe and delivery batches.
     Batch {
@@ -331,7 +334,15 @@ pub(crate) fn run(cli: Cli) -> Result<Response> {
             output,
             settings,
             preset,
-        } => delivery::export(&context, target, output, settings, preset),
+            upscale,
+        } => delivery::export(
+            &context,
+            target,
+            output,
+            settings,
+            preset,
+            upscale.is_some(),
+        ),
         Command::ExportPresets { command } => delivery::export_presets(&context, command),
         Command::Watermarks { command } => delivery::watermarks(&context, command),
         Command::Batch { command } => delivery::batch(&context, command),

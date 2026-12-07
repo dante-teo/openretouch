@@ -28,6 +28,17 @@ pub enum ExportResample {
     Nearest,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExportUpscale {
+    /// NMKD Superscale 8× with a maximum output edge of 7,680 pixels.
+    #[serde(rename = "nmkd_superscale_8x")]
+    NmkdSuperscale8x,
+}
+
+const UPSCALE_MAX_EDGE: u32 = 7_680;
+const UPSCALE_NATIVE_SCALE: f64 = 8.0;
+
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ExportResize {
@@ -217,11 +228,15 @@ fn update_mapping(mapping: &mut Mapping, prior: Rect, window: Rect, panel: Rect)
 pub(crate) fn resize<'a>(
     project: &Project,
     raster: Cow<'a, Raster>,
-    settings: &ExportResize,
+    settings: Option<&ExportResize>,
+    upscale: Option<ExportUpscale>,
     mapping: &mut Mapping,
 ) -> Result<Cow<'a, Raster>> {
+    let defaults = ExportResize::default();
+    let settings = settings.unwrap_or(&defaults);
     let mut window = Rect::image(raster.width, raster.height);
     let original = window;
+    let allow_upscale = settings.allow_upscale || upscale.is_some();
     let mut scale = if settings.width.is_some() || settings.height.is_some() {
         let horizontal = settings
             .width
@@ -234,16 +249,18 @@ pub(crate) fn resize<'a>(
         } else {
             horizontal.min(vertical)
         }
+    } else if upscale.is_some() {
+        UPSCALE_NATIVE_SCALE
     } else {
         1.0
     };
-    if settings.mode == ResizeMode::Crop && scale > 1.0 && !settings.allow_upscale {
+    if settings.mode == ResizeMode::Crop && scale > 1.0 && !allow_upscale {
         return Err(Error::new(
             ErrorCode::InvalidArgument,
             "cropping to the requested dimensions requires allow_upscale",
         ));
     }
-    if !settings.allow_upscale {
+    if !allow_upscale {
         scale = scale.min(1.0);
     }
     if let Some(edge) = settings.max_long_edge {
@@ -251,6 +268,11 @@ pub(crate) fn resize<'a>(
     }
     if let Some(edge) = settings.max_short_edge {
         scale = scale.min(f64::from(edge) / original.width.min(original.height));
+    }
+    if upscale.is_some() {
+        scale = scale
+            .min(UPSCALE_NATIVE_SCALE)
+            .min(f64::from(UPSCALE_MAX_EDGE) / original.width.max(original.height));
     }
     let target = if settings.mode == ResizeMode::Crop {
         let width = settings.width.expect("validated crop width");
@@ -269,6 +291,8 @@ pub(crate) fn resize<'a>(
     pipeline::check_size(target.0, target.1)?;
     let scaled = if target == (raster.width, raster.height) && window == original {
         raster
+    } else if upscale.is_some() && (target.0 > raster.width || target.1 > raster.height) {
+        Cow::Owned(crate::upscale::run(project, raster, target)?)
     } else {
         Cow::Owned(resample(project, raster, window, target, settings.filter)?)
     };

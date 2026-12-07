@@ -9,6 +9,35 @@ use serde_json::Value;
 use std::{fs, path::Path};
 
 #[test]
+fn nmkd_caps_existing_large_exports_and_leaves_standard_export_size_alone() {
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path();
+    let project = root.join("session.json");
+    let source = root.join("source.png");
+    let standard = root.join("standard.png");
+    let capped = root.join("capped.png");
+    image::RgbImage::new(8_000, 100).save(&source).unwrap();
+    ok(&project, &["project", "create"]);
+    let photos = ok(&project, &["import", as_path(&source)]);
+    let photo = as_str(&photos[0]["short_id"]);
+    let original = ok(&project, &["export", photo, "-o", as_path(&standard)]);
+    assert_eq!(original["artifact"]["width"], 8_000);
+    let job = ok(
+        &project,
+        &[
+            "export",
+            photo,
+            "--upscale",
+            "nmkd-superscale-8x",
+            "-o",
+            as_path(&capped),
+        ],
+    );
+    assert_eq!(job["artifact"]["width"], 7_680);
+    assert_eq!(job["artifact"]["height"], 96);
+}
+
+#[test]
 fn crop_from_mapped_preview_can_touch_the_upstream_edges() {
     let folder = tempfile::tempdir().unwrap();
     let root = folder.path();

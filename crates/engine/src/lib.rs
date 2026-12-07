@@ -34,6 +34,7 @@ mod sampling;
 mod selection;
 mod storage;
 mod style;
+mod upscale;
 mod vision;
 mod watermark;
 
@@ -43,7 +44,7 @@ pub use adjustment::{
 pub use batch::*;
 pub use collection::*;
 pub use compound::*;
-pub use delivery::{ExportResample, ExportResize, ResizeMode};
+pub use delivery::{ExportResample, ExportResize, ExportUpscale, ResizeMode};
 pub use error::{DependencyAction, Error, ErrorCode, ErrorContext, OperationDependency, Result};
 pub use export::{
     ExportOptions, ExportProfile, GamutMapping, JpegSubsampling, MetadataField, MetadataPolicy,

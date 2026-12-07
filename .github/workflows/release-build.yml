@@ -16,7 +16,7 @@ jobs:
         include:
           - os: ubuntu-22.04
             platform: linux-x86_64
-          - os: macos-26
+          - os: macos-15
             platform: macos-arm64
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
@@ -31,14 +31,20 @@ jobs:
         run: |
           rustup default stable
           cargo build --release --workspace --locked
+          cargo build --release --locked --manifest-path crates/vision/Cargo.toml --no-default-features --bin openretouch-upscale
+          worker=crates/vision/target/release/openretouch-upscale
           if [[ "$RUNNER_OS" == macOS ]]; then
             strip -x target/release/openretouch
+            strip -x "$worker"
             codesign --force --sign - target/release/openretouch
+            codesign --force --sign - "$worker"
             codesign --verify --strict target/release/openretouch
+            codesign --verify --strict "$worker"
           else
             strip target/release/openretouch
+            strip "$worker"
           fi
-          python3 spikes/package-release.py --binary target/release/openretouch --output target/dist
+          python3 spikes/package-release.py --binary target/release/openretouch --upscale-worker "$worker" --output target/dist
       - name: Verify native archives
         shell: bash
         run: |
@@ -51,6 +57,9 @@ jobs:
             tar -xzf "$archive" -C "$stage"
             (
               cd "$stage"
+              test -x ./openretouch-upscale
+              test -f examples/nmkd-upscale.md
+              test -f spikes/vision/convert-nmkd.py
               test "$(./openretouch --version)" = "openretouch $version"
               ./openretouch --json doctor > doctor.json
               ./openretouch --project verify.json project create
