@@ -27,6 +27,9 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo build --workspace --locked
       - run: cargo test --workspace --locked
+      - run: cargo fmt --manifest-path crates/vision/Cargo.toml --all --check
+      - run: cargo clippy --manifest-path crates/vision/Cargo.toml --no-default-features --bin openretouch-upscale --all-targets --locked -- -D warnings
+      - run: cargo test --manifest-path crates/vision/Cargo.toml --no-default-features --bin openretouch-upscale --locked
       - run: python3 -m unittest discover -s spikes/benchmark -p 'test_*.py'
       - run: python3 spikes/check-doc-links.py
       - run: python3 spikes/check-examples.py target/debug/openretouch

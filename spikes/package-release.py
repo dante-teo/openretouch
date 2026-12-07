@@ -13,6 +13,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 DISTRIBUTION_FILES = ("Cargo.lock", "LICENSE", "THIRD_PARTY_NOTICES.md")
 HOMEBREW_DIRS = ("examples", "spikes")
+UPSCALE_FILES = ("examples/nmkd-upscale.md", "spikes/vision/convert-nmkd.py")
 
 
 def collect_licenses(packages, destination):
@@ -37,6 +38,7 @@ def collect_licenses(packages, destination):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True)
+    parser.add_argument("--upscale-worker", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     system = {
@@ -47,6 +49,10 @@ def main():
         parser.error("expected an Apple Silicon or Linux x86-64 host")
     metadata = json.loads(subprocess.check_output(
         ["cargo", "metadata", "--locked", "--format-version", "1"], cwd=ROOT
+    ))
+    worker_metadata = json.loads(subprocess.check_output(
+        ["cargo", "metadata", "--locked", "--format-version", "1", "--no-default-features",
+         "--manifest-path", "crates/vision/Cargo.toml"], cwd=ROOT
     ))
     cli, = [p for p in metadata["packages"] if p["name"] == "openretouch" and p["source"] is None]
     version = cli["version"]
@@ -59,13 +65,20 @@ def main():
     with tempfile.TemporaryDirectory() as temp:
         staging = Path(temp)
         shutil.copy2(binary, staging / "openretouch")
+        shutil.copy2(args.upscale_worker.resolve(strict=True), staging / "openretouch-upscale")
+        for name in UPSCALE_FILES:
+            destination = staging / name
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / name, destination)
         for name in DISTRIBUTION_FILES:
             shutil.copy2(ROOT / name, staging / name)
         collect_licenses(metadata["packages"], staging / "licenses")
+        collect_licenses(worker_metadata["packages"], staging / "licenses")
         for flavor in (system, f"{system}-homebrew") if system == "macos-arm64" else (system,):
             if flavor.endswith("-homebrew"):
                 for name in HOMEBREW_DIRS:
-                    shutil.copytree(ROOT / name, staging / name, ignore=shutil.ignore_patterns("__pycache__"))
+                    shutil.copytree(ROOT / name, staging / name, dirs_exist_ok=True,
+                                    ignore=shutil.ignore_patterns("__pycache__"))
             archive = args.output / f"openretouch-{version}-{flavor}.tar.gz"
             with tarfile.open(archive, "x:gz") as tar:
                 for path in sorted(staging.iterdir()):

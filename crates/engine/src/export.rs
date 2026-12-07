@@ -26,7 +26,7 @@ use tiff::{
 };
 
 use crate::{
-    Error, ErrorCode, ExportResize, OutputFormat, Result, Watermark,
+    Error, ErrorCode, ExportResize, ExportUpscale, OutputFormat, ResizeMode, Result, Watermark,
     adjustment::{from_oklab, oklab},
     color::{self, CmsTransform, Pixel, Raster},
 };
@@ -132,6 +132,8 @@ pub struct ExportOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resize: Option<ExportResize>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub upscale: Option<ExportUpscale>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub jpeg_subsampling: Option<JpegSubsampling>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub png_compression: Option<PngCompression>,
@@ -177,6 +179,12 @@ impl ExportOptions {
         }
         if let Some(resize) = &self.resize {
             resize.validate()?;
+            if self.upscale.is_some() && resize.mode != ResizeMode::Fit {
+                return Err(Error::new(
+                    ErrorCode::InvalidArgument,
+                    "NMKD upscaling requires fit resize mode",
+                ));
+            }
         }
         self.watermarks.iter().try_for_each(Watermark::validate)
     }

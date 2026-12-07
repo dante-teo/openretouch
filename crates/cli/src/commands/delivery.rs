@@ -662,6 +662,7 @@ pub(super) fn export(
     output: Output,
     settings: Option<PathBuf>,
     preset: Option<Uuid>,
+    nmkd_upscale: bool,
 ) -> Result<Response> {
     let request = context.request;
     let mut project = context.open()?;
@@ -679,6 +680,9 @@ pub(super) fn export(
         }
         render.quality = preset.quality;
         render.options = preset.options;
+    }
+    if nmkd_upscale {
+        render.options.upscale = Some(ExportUpscale::NmkdSuperscale8x);
     }
     Ok(Response::Job(project.render(render, request)?))
 }
