@@ -4,12 +4,18 @@ on:
   push:
     branches: ['release/**']
   workflow_dispatch:
+    inputs:
+      archive_run:
+        description: Successful archive run to upload to its matching draft release
+        type: string
+        default: ''
 
 permissions:
   contents: read
 
 jobs:
   package:
+    if: ${{ inputs.archive_run == '' }}
     strategy:
       fail-fast: false
       matrix:
@@ -78,3 +84,48 @@ jobs:
           name: ${{ matrix.platform }}
           path: target/dist/*.tar.gz
           if-no-files-found: error
+  stage-draft:
+    if: ${{ inputs.archive_run != '' }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      ARCHIVE_RUN: ${{ inputs.archive_run }}
+    steps:
+      - name: Upload archives and checksums to the matching draft
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$ARCHIVE_RUN" =~ ^[0-9]+$ ]]
+          run=$(gh run view "$ARCHIVE_RUN" --repo "$GITHUB_REPOSITORY" --json conclusion,workflowName,headBranch,headSha)
+          jq -e '.conclusion == "success" and .workflowName == "Release archives"' <<< "$run" > /dev/null
+          branch=$(jq -r '.headBranch' <<< "$run")
+          [[ "$branch" =~ ^release/[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          version=${branch#release/}
+          tag="v$version"
+          sha=$(jq -r '.headSha' <<< "$run")
+          release=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft,targetCommitish,assets)
+          jq -e --arg sha "$sha" '.isDraft and .targetCommitish == $sha' <<< "$release" > /dev/null
+
+          gh run download "$ARCHIVE_RUN" --repo "$GITHUB_REPOSITORY" --dir artifacts
+          mkdir stage
+          for file in "linux-x86_64/openretouch-$version-linux-x86_64.tar.gz" \
+                      "macos-arm64/openretouch-$version-macos-arm64.tar.gz" \
+                      "macos-arm64/openretouch-$version-macos-arm64-homebrew.tar.gz"; do
+            tar -tzf "artifacts/$file" > /dev/null
+            mv "artifacts/$file" "stage/${file##*/}"
+          done
+          cd stage
+          sha256sum ./*.tar.gz | sed 's#  ./#  #' > SHA256SUMS
+          for file in ./*.tar.gz SHA256SUMS; do
+            name=${file##*/}
+            digest="sha256:$(sha256sum "$file" | cut -d' ' -f1)"
+            existing=$(jq -r --arg name "$name" '.assets[] | select(.name == $name) | .digest' <<< "$release")
+            if [[ -z "$existing" ]]; then
+              gh release upload "$tag" "$file" --repo "$GITHUB_REPOSITORY"
+            else
+              test "$existing" = "$digest"
+            fi
+          done
