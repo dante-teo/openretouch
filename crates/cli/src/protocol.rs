@@ -94,6 +94,7 @@ pub(crate) enum SchemaName {
 pub(crate) enum Response {
     Help(String),
     Version(String),
+    Skill(String),
     Diagnostics(Diagnostics),
     Capabilities(Capabilities),
     CapabilityIndex(discovery::CapabilityIndex),
@@ -276,7 +277,9 @@ pub(crate) fn read_json<T: serde::de::DeserializeOwned>(path: &std::path::Path) 
 
 fn human(response: &Response, output: &mut impl Write) -> io::Result<()> {
     match response {
-        Response::Help(text) | Response::Version(text) => write!(output, "{text}"),
+        Response::Help(text) | Response::Version(text) | Response::Skill(text) => {
+            write!(output, "{text}")
+        }
         Response::Diagnostics(data) => writeln!(
             output,
             "{} · SQLite {} · Little CMS {} · {} render threads",

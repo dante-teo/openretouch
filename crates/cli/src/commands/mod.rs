@@ -73,7 +73,7 @@ enum Command {
         #[arg(long)]
         variant: Option<String>,
     },
-    /// Install Photo Retoucher CLI discovery for a project.
+    /// Show or install the Photo Retoucher skill.
     Skill {
         #[command(subcommand)]
         command: skill::SkillCommand,
@@ -306,6 +306,9 @@ pub(crate) fn run(cli: Cli) -> Result<Response> {
             details,
         } => discovery::discover(feature, category, details),
         Command::Schema { name, variant } => protocol::schema(name, variant.as_deref()),
+        Command::Skill {
+            command: skill::SkillCommand::Show,
+        } => Ok(Response::Skill(skill::photo_retoucher())),
         Command::Skill {
             command: skill::SkillCommand::Install { agent, force },
         } => Ok(Response::SavedPath(skill::install(agent, force)?)),

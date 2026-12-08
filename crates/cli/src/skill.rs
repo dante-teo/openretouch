@@ -10,7 +10,7 @@ use tempfile::NamedTempFile;
 
 use crate::{commands::Cli, discovery::CapabilityIndex};
 
-fn photo_retoucher() -> String {
+pub(crate) fn photo_retoucher() -> String {
     let command = Cli::command();
     let name = command.get_name();
     let index = CapabilityIndex::new();
@@ -47,6 +47,8 @@ fn photo_retoucher() -> String {
 
 #[derive(Subcommand)]
 pub enum SkillCommand {
+    /// Print the Photo Retoucher skill without installing it.
+    Show,
     /// Install the Photo Retoucher skill in the current directory.
     Install {
         /// Agent that will discover the project-local skill.

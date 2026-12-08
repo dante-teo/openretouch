@@ -5,6 +5,37 @@ use serde_json::json;
 use std::fs;
 
 #[test]
+fn skill_show_prints_the_installable_skill_without_writing_files() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut command = cli();
+    command.current_dir(folder.path()).args(["skill", "show"]);
+
+    let output = command.output().unwrap();
+    assert!(output.status.success());
+    assert!(output.stderr.is_empty());
+    let markdown = String::from_utf8(output.stdout).unwrap();
+    assert!(markdown.starts_with("---\nname: photo-retoucher\n"));
+
+    let response = decode(command.arg("--json").output().unwrap(), 0);
+    assert_eq!(response["result"]["kind"], "skill");
+    assert_eq!(response["result"]["data"], markdown);
+    assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 0);
+
+    decode(
+        cli()
+            .current_dir(folder.path())
+            .args(["--json", "skill", "install"])
+            .output()
+            .unwrap(),
+        0,
+    );
+    let destination = folder
+        .path()
+        .join(".agents/skills/photo-retoucher/SKILL.md");
+    assert_eq!(markdown, fs::read_to_string(destination).unwrap());
+}
+
+#[test]
 fn skill_install_writes_discovery_in_the_current_directory() {
     let folder = tempfile::tempdir().unwrap();
     let root = folder.path().canonicalize().unwrap();
