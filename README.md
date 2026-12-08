@@ -38,6 +38,8 @@ Keep my original photo untouched and show me a before-and-after preview.
 Wait for my approval before exporting the final image.
 ```
 
+For a single session, ask your agent to run `openretouch skill show` and follow the printed instructions. No skill installation is needed.
+
 Once you’re set up, ask for an edit in your own words. “Make this portrait feel like a film still. Keep the skin tones natural and show me a preview.”
 
 ## See the results

@@ -39,6 +39,7 @@ fn capabilities() -> Capabilities {
         optional_vision: VisionCapabilities::discover(),
         supported: vec![
             "skill_install",
+            "skill_show",
             "jpeg_import",
             "png_import",
             "tiff_import",
