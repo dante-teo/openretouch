@@ -1,0 +1,148 @@
+<div align="center">
+
+<img src="docs/images/openretouch-icon.png" width="96" height="96" alt="OpenRetouch 图标，薄荷绿笔尖与白色圆环">
+
+# OpenRetouch
+
+[English](README.md) · **简体中文**
+
+**能写进脚本、逐步审阅、反复运行的修图工具。**
+
+</div>
+
+OpenRetouch 是一款面向终端用户和 AI 智能体的开源无损修图工具。从相机 RAW 显影、人像精修，到整组照片的批量交付，都可以在同一个项目里完成。修改会保存为可回看、可对比、可单独导出的修订版本，原片始终保持原样。
+
+[让智能体帮你安装](#让智能体帮你安装) · [查看修图效果](#查看修图效果) · [浏览全部示例](#工作流示例) · [下载](https://github.com/dante-teo/openretouch/releases/latest)
+
+![刘亦菲的外套局部换色对比，左侧是金黄色原图，右侧是换成蓝绿色的效果](docs/images/before-after.jpg)
+
+**局部换色。** 用色相蒙版选中刘亦菲的金黄色外套，换成蓝绿色，同时保留自然肤色和背景。左侧为原图，右侧为修订版本。
+
+*照片由刘亦菲吧官方提供，换色对比图沿用原图许可。* [原始照片](https://commons.wikimedia.org/wiki/File:Liu_Yifei_Portrait2.jpg) · [CC BY-SA 2.5](https://creativecommons.org/licenses/by-sa/2.5/)
+
+## 让智能体帮你安装
+
+使用能运行终端命令的 Codex 或 Claude Code 打开工作目录，然后把这段话贴进对话框。
+
+```text
+请参考 https://github.com/dante-teo/openretouch，帮我安装 OpenRetouch。
+先读 README，再检查当前系统，选择合适的安装方式，并运行
+`openretouch doctor` 确认安装成功。
+
+请在当前目录安装 Photo Retoucher 技能。如果你是 Codex，请运行
+`openretouch skill install`。如果你是 Claude Code，请运行
+`openretouch skill install --agent claude`。请确认技能文件已安装。
+
+准备好后，问我想修哪张照片、想要什么效果。保留我的原片，先给我看
+一张修改前后的对比图，等我确认后再导出最终成片。
+```
+
+安装完成后，直接描述想要的效果就行。比如「把这张人像调成电影剧照的感觉，保留自然肤色，先给我看看对比图。」
+
+## 查看修图效果
+
+以下对比图均由 OpenRetouch 渲染，左侧为原图。
+
+### 用外部工具修图，再把局部补丁合回项目
+
+先用 OpenRetouch 导出原始分辨率的局部，再用 ImageMagick 取附近的草地盖住左上角抢眼的黄花。将改好的 PNG 导回 OpenRetouch 作为候选版本，对比后以羽化边缘合入指定的修订版本。这块补丁会作为独立操作保留，可以继续编辑。
+
+![小猫照片的局部前后对比，外部编辑补丁去掉了左上角抢眼的黄花](docs/images/external-round-trip.jpg)
+
+*照片由 Ilona Ilyés 拍摄，右侧展示补丁合成后的效果。* [原始照片](https://commons.wikimedia.org/wiki/File:A_kitten_on_the_lawn_%28Pixabay%29.jpg) · [CC0](https://creativecommons.org/publicdomain/zero/1.0/) · [复现外部补丁流程](examples/visual-showcase.md#round-trip-an-external-edit-as-a-patch)
+
+### 汤唯的黑白人像
+
+把暖色人像转成黑白，再用色调曲线压深暗部、提亮高光。
+
+![汤唯的暖色人像原图与高对比度黑白版本并排展示](docs/images/tang-wei-monochrome.jpg)
+
+### 按原始分辨率修掉一根碎发
+
+沿着汤唯眼睛旁的一根碎发绘制修复路径，从附近皮肤取样补齐纹理，再并排检查像素级效果。
+
+![汤唯眼睛和太阳穴附近的特写，展示修掉一根深色碎发前后的效果](docs/images/tang-wei-heal.jpg)
+
+*两组汤唯对比图均使用 Marie Claire Korea 的同一张照片，右侧分别展示黑白调色和局部修复的效果。* [原始照片](https://commons.wikimedia.org/wiki/File:220804_Tang_Wei_Photoshoot_for_Marie_Claire_Korea.png) · [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/)
+
+### 从草地全景到小猫特写
+
+收紧构图，让小猫和雏菊成为画面焦点。裁切会保存为新的修订版本，同一项目里仍然可以查看完整画面。
+
+![草地上的小猫原图与裁切后突出猫咪面部和雏菊的特写并排展示](docs/images/kitten-reframe.jpg)
+
+*照片由 Ilona Ilyés 拍摄，右侧为裁切后的版本。* [原始照片](https://commons.wikimedia.org/wiki/File:A_kitten_on_the_lawn_%28Pixabay%29.jpg) · [CC0](https://creativecommons.org/publicdomain/zero/1.0/)
+
+[查看完整效果图和复现命令](examples/visual-showcase.md)
+
+## 你可以用它做什么
+
+- **显影与调色。** 处理相机 RAW、HEIC、JPEG、PNG 或 TIFF，调整曝光、曲线、白平衡和色彩，也可以根据参考照片制作可复用的调色预设。
+- **按原始分辨率精修。** 修复瑕疵、处理碎发、细调皮肤纹理。用柔边蒙版限定修图范围，保护周围细节。也可以把其他工具的修改对齐后导入，作为可编辑的局部补丁。
+- **先看效果，再确认修改。** 并排比较指定的修订版本，放大检查局部、蒙版和取样像素，或者先渲染候选修正，再决定是否采用。
+- **批量交付整组照片。** 复用修图与导出预设，先试运行检查文件名冲突，再按需恢复中断的任务。导出经过色彩管理的 JPEG、PNG 或 TIFF，自定义 ICC 配置文件、元数据、尺寸和水印。
+
+## 安装
+
+在 **Apple 芯片 Mac** 上，可以使用 Homebrew 安装。
+
+```sh
+brew install dante-teo/tap/openretouch
+```
+
+**Apple 芯片 Mac** 和 **Linux x86-64** 均提供独立压缩包。将压缩包解压到单独的目录，在该目录中运行 `./openretouch doctor`。将此目录加入 `PATH` 后，即可在任意目录使用 `openretouch`。[版本下载与 SHA-256 校验值](https://github.com/dante-teo/openretouch/releases/latest)
+
+<details>
+<summary>从源码构建</summary>
+
+安装稳定版 Rust 和 Cargo。macOS 还需要 Apple Command Line Tools。Cargo 会将 CLI 安装到其 bin 目录，通常是 `~/.cargo/bin`。
+
+```sh
+git clone https://github.com/dante-teo/openretouch.git
+cd openretouch
+cargo install --path crates/cli --locked
+openretouch doctor
+```
+
+</details>
+
+核心 CLI 可以直接编辑 JPEG、PNG 和 TIFF。相机 RAW 显影需要 RawTherapee 5.13，导入 HEIC 需要支持 HEVC 解码的 libheif。自动主体分析需要本地视觉分析程序和模型，已在 Apple 芯片 Mac 上验证。运行 `openretouch capabilities --category dependencies` 查看当前环境支持的功能。
+
+## 快速上手
+
+先安装 `jq`，然后在新的工作目录中运行以下命令。将 `/path/to/photo.jpg` 换成你自己的照片路径。
+
+```sh
+openretouch --project edit.json project create
+photo_id=$(openretouch --json --project edit.json import /path/to/photo.jpg |
+  jq -er '.result.data[0].short_id')
+
+openretouch --project edit.json op exposure "$photo_id" --ev 0.5
+openretouch --project edit.json inspect compare "$photo_id" -o before-after.jpg
+openretouch --project edit.json export "$photo_id" -o final.jpg
+```
+
+打开 `before-after.jpg`，即可并排查看原片和修改后的效果。`edit.json` 保存修订历史，重新打开同一个项目就能继续编辑。
+
+默认导入方式会引用原片路径。用 `import --copy` 可将原片副本嵌入项目文件。如果原片移动了，用 `photos relink PHOTO_ID NEW_PATH` 重新关联。蒙版和外部补丁的输入素材会嵌入项目。
+
+## 工作流示例
+
+| 想做什么 | 可试的示例 |
+| --- | --- |
+| RAW 显影与色彩校正 | [相机 RAW 显影](examples/visual-showcase.md#develop-a-camera-raw-to-a-new-revision) · [校正白平衡](examples/visual-showcase.md#correct-a-strong-color-cast) · [取样匹配参考色彩](examples/visual-showcase.md#match-color-to-a-reference) |
+| 控制局部调整的范围 | [局部换色](examples/visual-showcase.md#recolor-the-jacket) · [羽化蒙版与主体保护](examples/visual-showcase.md#feather-an-edit-and-protect-the-subject) · [一次提交蒙版和多步编辑](examples/selection-workflow.sh) |
+| 人像精修 | [取样修复](examples/visual-showcase.md#heal-a-stray-hair) · [分频调整皮肤纹理](examples/visual-showcase.md#refine-skin-texture-and-inspect-the-frequency-bands) · [检测碎发](examples/visual-showcase.md#detect-flyaways-for-manual-review) · [带约束的液化](examples/visual-showcase.md#nudge-an-edge-while-pinning-a-background-line) |
+| 审阅后再确认修改 | [检测高光溢出并预演修正](examples/visual-showcase.md#preview-a-clipping-correction-before-accepting-it) · [带照片编号的联系表](examples/visual-showcase.md#build-a-labeled-contact-sheet) · [对比与撤销修订](examples/workflow.sh) |
+| 整组照片复用同一风格 | [对比三种风格强度](examples/visual-showcase.md#compare-three-strengths-of-one-style) · [保存和应用修图预设](examples/base-correction.sh) |
+| 接回外部工具的修改 | [导出局部、外部编辑、对比并合回补丁](examples/visual-showcase.md#round-trip-an-external-edit-as-a-patch) |
+| 生成交付文件 | [批量裁切、双水印和 16 位母版](examples/visual-showcase.md#deliver-five-versions-of-each-photo-in-one-batch) · [常规放大与 NMKD 超分对比](examples/visual-showcase.md#compare-regular-resizing-with-local-nmkd-upscaling) |
+| 运行本地主体分析 | [Apple 芯片 Mac 的视觉模型配置与验证](.github/workflows/vision-qualification.yml) |
+
+脚本和智能体可以用 `--json` 获取结构化结果和错误，用 `capabilities` 和 `schema` 查询能力与参数格式。在支持的编辑命令中，`--expect-revision` 可避免基于过期版本修改，`--request-id` 则允许安全重试支持该参数的写入操作。
+
+## 参与项目
+
+如果 OpenRetouch 适合你的工作流，欢迎[在 GitHub 上点个 Star](https://github.com/dante-teo/openretouch)。遇到问题时，请附上用过的命令、`openretouch --version` 的输出，以及方便公开的样例。[提交 Issue](https://github.com/dante-teo/openretouch/issues)
+
+OpenRetouch 采用 MIT 许可证。[许可证](LICENSE) · [第三方声明](THIRD_PARTY_NOTICES.md)
