@@ -1,5 +1,8 @@
 use std::collections::{HashMap, HashSet};
 
+mod preflight;
+pub use preflight::*;
+
 use rusqlite::Connection;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -59,7 +62,7 @@ pub enum CompoundStep {
         name: String,
         /// Optionally save this selection under a unique name for later requests on this photo.
         save_as: Option<String>,
-        definition: SelectionDefinition,
+        definition: CompoundSelectionDefinition,
         stage: Option<usize>,
     },
     /// Apply a typed add, update, move or remove to the working graph.
@@ -69,6 +72,27 @@ pub enum CompoundStep {
         edit: Box<Edit<OperationReference>>,
         /// Use saved masks or earlier selection results on a photographic or retouch adjustment.
         masks: Option<LocalMask<MaskReference>>,
+        /// Region reference for a new glare_reduce or chroma_match adjustment.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reference_mask: Option<MaskReference>,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
+#[serde(untagged)]
+pub enum CompoundSelectionDefinition {
+    Native(SelectionDefinition),
+    Referenced(ReferencedSelection),
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ReferencedSelection {
+    Combine {
+        operator: crate::MaskOperator,
+        inputs: Vec<MaskReference>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        preserve: Vec<MaskReference>,
     },
 }
 
@@ -207,15 +231,14 @@ fn resolve_operation(
     }
 }
 
-fn resolve_masks(
+fn resolve_mask(
     db: &Connection,
     photo: &Photo,
-    masks: LocalMask<MaskReference>,
+    reference: MaskReference,
     prior: &HashMap<String, CompoundOutcomeKind>,
     roles: &mut Vec<ResolvedRoleRegion>,
-) -> Result<LocalMask> {
-    let mut resolve = |reference: MaskReference| {
-        match reference {
+) -> Result<Uuid> {
+    match reference {
         MaskReference::Id(id) => Ok(id),
         MaskReference::Step(StepReference { result }) => match prior.get(&result) {
             Some(CompoundOutcomeKind::Selection { mask, .. }) => Ok(*mask),
@@ -224,6 +247,9 @@ fn resolve_masks(
             ))),
         },
         MaskReference::Named(SelectionReference { name }) => {
+            if let Some(CompoundOutcomeKind::Selection { mask, .. }) = prior.get(&name) {
+                return Ok(*mask);
+            }
             named_mask_in(db, photo.id, &name)?.map(|mask| mask.id).ok_or_else(|| {
                 Error::new(ErrorCode::NotFound, format!(
                     "selection {name:?} was not found on this photo; use masks list to inspect saved names"
@@ -264,7 +290,16 @@ fn resolve_masks(
             Ok(mask)
         }
     }
-    };
+}
+
+fn resolve_masks(
+    db: &Connection,
+    photo: &Photo,
+    masks: LocalMask<MaskReference>,
+    prior: &HashMap<String, CompoundOutcomeKind>,
+    roles: &mut Vec<ResolvedRoleRegion>,
+) -> Result<LocalMask> {
+    let mut resolve = |reference| resolve_mask(db, photo, reference, prior, roles);
     Ok(LocalMask {
         target: resolve(masks.target)?,
         exclusions: masks
@@ -286,6 +321,85 @@ fn resolve_masks(
         use_frozen: masks.use_frozen,
         accept_review: masks.accept_review,
     })
+}
+
+fn resolve_definition(
+    db: &Connection,
+    photo: &Photo,
+    definition: CompoundSelectionDefinition,
+    prior: &HashMap<String, CompoundOutcomeKind>,
+) -> Result<SelectionDefinition> {
+    match definition {
+        CompoundSelectionDefinition::Native(definition) => Ok(definition),
+        CompoundSelectionDefinition::Referenced(ReferencedSelection::Combine {
+            operator,
+            inputs,
+            preserve,
+        }) => {
+            let mut roles = Vec::new();
+            let mut resolve = |reference| resolve_mask(db, photo, reference, prior, &mut roles);
+            Ok(SelectionDefinition::Combine {
+                operator,
+                inputs: inputs
+                    .into_iter()
+                    .map(&mut resolve)
+                    .collect::<Result<_>>()?,
+                preserve: preserve.into_iter().map(resolve).collect::<Result<_>>()?,
+            })
+        }
+    }
+}
+
+fn with_reference(
+    mut edit: Edit<OperationReference>,
+    reference_mask: Uuid,
+) -> Result<Edit<OperationReference>> {
+    let adjustment = match &mut edit {
+        Edit::Add { adjustment, .. }
+        | Edit::Update {
+            adjustment: Some(adjustment),
+            ..
+        } => adjustment,
+        _ => {
+            return Err(invalid(
+                "reference_mask requires a new or replacement skin adjustment",
+            ));
+        }
+    };
+    use crate::{Retouch, SkinCorrection, SkinReference};
+    match adjustment {
+        Adjustment::Retouch {
+            parameters:
+                Retouch::Skin {
+                    correction:
+                        SkinCorrection::GlareReduce {
+                            reference_mask: inline @ None,
+                        },
+                },
+            ..
+        } => *inline = Some(reference_mask),
+        Adjustment::Retouch {
+            parameters:
+                Retouch::Skin {
+                    correction:
+                        SkinCorrection::ChromaMatch {
+                            reference: inline @ None,
+                            ..
+                        },
+                },
+            ..
+        } => {
+            *inline = Some(SkinReference::Region {
+                mask: reference_mask,
+            })
+        }
+        _ => {
+            return Err(invalid(
+                "reference_mask requires glare_reduce without an inline reference or chroma_match with an omitted reference",
+            ));
+        }
+    }
+    Ok(edit)
 }
 
 fn with_masks(adjustment: Adjustment, masks: Option<LocalMask>) -> Result<Adjustment> {
@@ -397,6 +511,41 @@ fn apply_edit(
     Ok(outcome)
 }
 
+fn check_target(
+    input: &CompoundRequest,
+    target: &CompoundTarget,
+    photo: &Photo,
+    seen: &mut HashSet<Uuid>,
+) -> Result<()> {
+    if !seen.insert(photo.id) {
+        return Err(invalid(format!(
+            "photo {} occurs more than once",
+            photo.short_id
+        )));
+    }
+    check_expected(photo, Some(target.expect_revision))?;
+    if !(1..=200).contains(&(input.steps.len() + target.steps.len())) {
+        return Err(invalid(
+            "compound requests require 1 to 200 steps per photo",
+        ));
+    }
+    let mut names = HashSet::new();
+    for (index, step) in input.steps.iter().chain(&target.steps).enumerate() {
+        if let Some(name) = step.name()
+            && (name.trim().is_empty() || name.len() > 80 || !names.insert(name))
+        {
+            return Err(guarded_context(
+                invalid(format!(
+                    "step name {name:?} must be nonempty, at most 80 bytes and unique within the photo"
+                )),
+                photo,
+                index,
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn checked_targets<'a>(
     db: &Connection,
     input: &'a CompoundRequest,
@@ -405,33 +554,7 @@ fn checked_targets<'a>(
     let mut targets = Vec::new();
     for target in &input.targets {
         let photo = photo_in(db, &target.photo)?;
-        if !seen.insert(photo.id) {
-            return Err(invalid(format!(
-                "photo {} occurs more than once",
-                photo.short_id
-            )));
-        }
-        check_expected(&photo, Some(target.expect_revision))?;
-        let steps = input.steps.iter().chain(&target.steps);
-        if !(1..=200).contains(&(input.steps.len() + target.steps.len())) {
-            return Err(invalid(
-                "compound requests require 1 to 200 steps per photo",
-            ));
-        }
-        let mut names = HashSet::new();
-        for (index, step) in steps.enumerate() {
-            if let Some(name) = step.name()
-                && (name.trim().is_empty() || name.len() > 80 || !names.insert(name))
-            {
-                return Err(guarded_context(
-                    invalid(format!(
-                        "step name {name:?} must be nonempty, at most 80 bytes and unique within the photo"
-                    )),
-                    &photo,
-                    index,
-                ));
-            }
-        }
+        check_target(input, target, &photo, &mut seen)?;
         targets.push((photo, target));
     }
     Ok(targets)
@@ -456,10 +579,12 @@ fn independent_shape(step: &CompoundStep) -> bool {
     matches!(
         step,
         CompoundStep::Selection {
-            definition: SelectionDefinition::Rectangle { .. }
-                | SelectionDefinition::Ellipse { .. }
-                | SelectionDefinition::Polygon { .. }
-                | SelectionDefinition::Bezier { .. },
+            definition: CompoundSelectionDefinition::Native(
+                SelectionDefinition::Rectangle { .. }
+                    | SelectionDefinition::Ellipse { .. }
+                    | SelectionDefinition::Polygon { .. }
+                    | SelectionDefinition::Bezier { .. }
+            ),
             ..
         }
     )
@@ -468,6 +593,96 @@ fn independent_shape(step: &CompoundStep) -> bool {
 struct PreparedShape {
     selection: MaskInspection,
     compressed: Option<blake3::Hash>,
+}
+
+struct CompoundPhotoEdits<'a> {
+    photo: &'a Photo,
+    accepted: &'a Revision,
+    revision: Revision,
+    prior: HashMap<String, CompoundOutcomeKind>,
+}
+
+impl<'a> CompoundPhotoEdits<'a> {
+    fn new(photo: &'a Photo, accepted: &'a Revision) -> Self {
+        Self {
+            photo,
+            accepted,
+            revision: accepted.clone(),
+            prior: HashMap::new(),
+        }
+    }
+
+    fn step(
+        &mut self,
+        project: &Project,
+        step: &CompoundStep,
+        prepared: Option<PreparedShape>,
+        partial: bool,
+    ) -> Result<CompoundOutcomeKind> {
+        let db = &project.db;
+        let photo = self.photo;
+        let accepted = self.accepted;
+        let prior = &self.prior;
+        let outcome = match step.clone() {
+            CompoundStep::Selection {
+                definition,
+                stage,
+                save_as,
+                ..
+            } => {
+                let staged = prepared
+                    .map(|mask| project.use_compound_shape(photo, accepted, mask))
+                    .transpose()?
+                    .flatten();
+                let selection = match staged {
+                    Some(mask) => mask,
+                    None => project.prepare_selection(
+                        photo,
+                        accepted,
+                        selection_request(
+                            resolve_definition(db, photo, definition, prior)?,
+                            save_as,
+                            stage,
+                        ),
+                    )?,
+                };
+                store_selection(db, &selection, None)?;
+                CompoundOutcomeKind::Selection {
+                    mask: selection.mask.id,
+                    recipe: selection.mask.recipe,
+                    coverage: selection.mask.status,
+                    saved_name: selection.mask.name,
+                }
+            }
+            CompoundStep::Edit {
+                edit,
+                masks,
+                reference_mask,
+                ..
+            } => {
+                let mut roles = Vec::new();
+                let masks = masks
+                    .map(|value| resolve_masks(db, photo, value, prior, &mut roles))
+                    .transpose()?;
+                let mut edit = *edit;
+                if let Some(reference) = reference_mask {
+                    let mask = resolve_mask(db, photo, reference, prior, &mut roles)?;
+                    edit = with_reference(edit, mask)?;
+                }
+                let mut proposed = self.revision.clone();
+                let outcome = apply_edit(db, photo, &mut proposed, edit, masks, roles, prior)?;
+                if partial {
+                    project.checked_stages(photo, &proposed)?;
+                }
+                self.revision = proposed;
+                outcome
+            }
+        };
+        if let Some(name) = step.name() {
+            self.prior.insert(name.to_owned(), outcome.clone());
+        }
+        Ok(outcome)
+    }
 }
 
 impl Project {
@@ -511,7 +726,7 @@ impl Project {
                     break;
                 };
                 let CompoundStep::Selection {
-                    definition,
+                    definition: CompoundSelectionDefinition::Native(definition),
                     save_as,
                     stage,
                     ..
@@ -600,8 +815,7 @@ impl Project {
             };
             for (photo, target) in targets {
                 let accepted = revision_in(tx, photo.id, target.expect_revision)?;
-                let mut revision = accepted.clone();
-                let mut prior = HashMap::new();
+                let mut edits = CompoundPhotoEdits::new(&photo, &accepted);
                 let mut outcomes = Vec::new();
                 let mut edited = false;
                 let partial = matches!(input.mode, CompoundMode::Partial);
@@ -609,49 +823,8 @@ impl Project {
                     if partial {
                         tx.execute_batch("SAVEPOINT compound_step")?;
                     }
-                    let outcome = match step.clone() {
-                        CompoundStep::Selection {
-                            definition,
-                            stage,
-                            save_as,
-                            ..
-                        } => (|| {
-                            let staged = prepared
-                                .remove(&(photo.id, index))
-                                .map(|mask| self.use_compound_shape(&photo, &accepted, mask))
-                                .transpose()?
-                                .flatten();
-                            let selection = match staged {
-                                Some(mask) => mask,
-                                None => self.prepare_selection(
-                                    &photo,
-                                    &accepted,
-                                    selection_request(definition, save_as, stage),
-                                )?,
-                            };
-                            store_selection(tx, &selection, None)?;
-                            Ok(CompoundOutcomeKind::Selection {
-                                mask: selection.mask.id,
-                                recipe: selection.mask.recipe,
-                                coverage: selection.mask.status,
-                                saved_name: selection.mask.name,
-                            })
-                        })(),
-                        CompoundStep::Edit { edit, masks, .. } => (|| {
-                            let mut roles = Vec::new();
-                            let masks = masks
-                                .map(|value| resolve_masks(tx, &photo, value, &prior, &mut roles))
-                                .transpose()?;
-                            let mut proposed = revision.clone();
-                            let outcome =
-                                apply_edit(tx, &photo, &mut proposed, *edit, masks, roles, &prior)?;
-                            if partial {
-                                self.checked_stages(&photo, &proposed)?;
-                            }
-                            revision = proposed;
-                            Ok(outcome)
-                        })(),
-                    };
+                    let outcome =
+                        edits.step(self, step, prepared.remove(&(photo.id, index)), partial);
                     let outcome = match outcome {
                         Ok(value) => {
                             if partial {
@@ -659,9 +832,6 @@ impl Project {
                             }
                             result.completed_steps += 1;
                             edited |= matches!(value, CompoundOutcomeKind::Operation { .. });
-                            if let Some(name) = step.name() {
-                                prior.insert(name.to_owned(), value.clone());
-                            }
                             value
                         }
                         Err(error) => {
@@ -682,6 +852,7 @@ impl Project {
                         outcome,
                     });
                 }
+                let mut revision = edits.revision;
                 if edited {
                     if !partial {
                         self.checked_stages(&photo, &revision).map_err(|error| {

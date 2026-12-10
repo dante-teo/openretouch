@@ -58,6 +58,7 @@ jobs:
             (
               cd "$stage"
               test -x ./openretouch-upscale
+              test -f examples/compound-portrait.zh-CN.md
               test -f examples/nmkd-upscale.md
               test -f spikes/vision/convert-nmkd.py
               test "$(./openretouch --version)" = "openretouch $version"

@@ -16,6 +16,7 @@ pub enum ErrorCode {
     StaleMask,
     StaleRetouch,
     RetouchNeedsReview,
+    InsufficientSkinSample,
     MaskNeedsReview,
     Inference,
     InvalidGraph,
@@ -43,6 +44,7 @@ impl ErrorCode {
             | Self::StaleMask
             | Self::StaleRetouch
             | Self::RetouchNeedsReview
+            | Self::InsufficientSkinSample
             | Self::MaskNeedsReview => 4,
             Self::Unsupported | Self::Inference => 5,
             Self::InvalidProject | Self::InvalidImage | Self::SourceModified => 6,
@@ -78,11 +80,24 @@ pub struct ErrorContext {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub operation: Option<uuid::Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_stage: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skin_sample: Option<SkinSampleFailure>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub batch_id: Option<uuid::Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recovery: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub affected_operations: Vec<OperationDependency>,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
+pub struct SkinSampleFailure {
+    pub mask: Option<Uuid>,
+    pub named_sample: Option<Uuid>,
+    pub bounds: Option<crate::PixelRegion>,
+    pub eligible_pixels: usize,
+    pub minimum_pixels: usize,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Eq, Serialize)]

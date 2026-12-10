@@ -25,6 +25,7 @@ pub(crate) enum SchemaName {
     SkinCorrection,
     Region,
     CompoundRequest,
+    CompoundPreflight,
     RawSettings,
     SampleInput,
     SampleRegion,
@@ -118,6 +119,7 @@ pub(crate) enum Response {
     ProjectedPhotos(Page<BTreeMap<String, Value>>),
     Revision(Revision),
     Compound(CompoundResult),
+    CompoundPreflight(CompoundPreflight),
     Operations(discovery::Operations),
     Operation(discovery::OperationDefinition),
     History(Page<Revision>),
@@ -204,6 +206,7 @@ pub(crate) fn schema(name: SchemaName, variant: Option<&str>) -> Result<Response
         SchemaName::SkinCorrection => schema_for!(SkinCorrection),
         SchemaName::Region => schema_for!(Region),
         SchemaName::CompoundRequest => schema_for!(CompoundRequest),
+        SchemaName::CompoundPreflight => schema_for!(CompoundPreflight),
         SchemaName::Operation => schema_for!(Operation),
         SchemaName::Graph => schema_for!(Graph),
         SchemaName::Coordinates => schema_for!(Mapping),
@@ -340,10 +343,11 @@ fn human(response: &Response, output: &mut impl Write) -> io::Result<()> {
 }
 
 pub(crate) fn write_result(json: bool, result: Result<Response>) -> ExitCode {
-    let code = result
-        .as_ref()
-        .err()
-        .map_or(0, |error| error.code.exit_status() as u8);
+    let code = match &result {
+        Err(error) => error.code.exit_status() as u8,
+        Ok(Response::CompoundPreflight(report)) if !report.ready => 4,
+        Ok(_) => 0,
+    };
     let mut stdout = io::stdout().lock();
     let written = if json {
         let envelope = match result {

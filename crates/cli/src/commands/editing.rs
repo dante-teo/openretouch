@@ -372,6 +372,12 @@ pub(super) enum OpCommand {
     Apply {
         /// JSON file using the compound-request schema, or - for stdin.
         definition: PathBuf,
+        /// Trial-render the request and report readiness without saving edits or selections.
+        #[arg(long)]
+        preflight: bool,
+        /// Write native crops and mask overlays for failed regional skin samples here.
+        #[arg(long, requires = "preflight", value_name = "DIRECTORY")]
+        evidence_dir: Option<PathBuf>,
     },
     /// Add an adjustment from JSON. Use schema adjustment to see the accepted parameters.
     Add {
@@ -788,9 +794,20 @@ pub(super) fn op(context: &Context<'_>, command: OpCommand) -> Result<Response> 
                 )))
             }
         }
-        OpCommand::Apply { definition } => Ok(Response::Compound(
-            project.apply_compound(read_json(&definition)?, request)?,
-        )),
+        OpCommand::Apply {
+            definition,
+            preflight,
+            evidence_dir,
+        } => {
+            let input = read_json(&definition)?;
+            if preflight {
+                Ok(Response::CompoundPreflight(
+                    project.preflight_compound(input, evidence_dir.as_deref())?,
+                ))
+            } else {
+                Ok(Response::Compound(project.apply_compound(input, request)?))
+            }
+        }
         OpCommand::Add {
             photo,
             parameters,

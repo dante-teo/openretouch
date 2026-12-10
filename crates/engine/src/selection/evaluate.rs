@@ -80,7 +80,7 @@ impl Grid {
         )
     }
 
-    fn paint(&self, bounds: Rect, contains: impl Fn(Point) -> bool + Sync) -> Vec<f32> {
+    fn paint(&self, bounds: Rect, coverage: impl Fn(Point) -> f64 + Sync) -> Vec<f32> {
         let (x0, x1, y0, y1) = self.edges(bounds);
         let mut out = vec![0.0; self.len()];
         out.par_chunks_mut(self.width)
@@ -89,16 +89,16 @@ impl Grid {
             .take(y1 - y0)
             .for_each(|(y, row)| {
                 for (x, dest) in row.iter_mut().enumerate().skip(x0).take(x1 - x0) {
-                    let mut hits = 0_u8;
+                    let mut total = 0.0;
                     for dy in [0.125, 0.375, 0.625, 0.875] {
                         for dx in [0.125, 0.375, 0.625, 0.875] {
-                            hits += u8::from(contains(Point {
+                            total += coverage(Point {
                                 x: x as f64 + dx,
                                 y: y as f64 + dy,
-                            }));
+                            });
                         }
                     }
-                    *dest = f32::from(hits) / 16.0;
+                    *dest = (total / 16.0) as f32;
                 }
             });
         out
@@ -178,6 +178,68 @@ impl Grid {
     }
 }
 
+fn ellipse(grid: &Grid, rect: Rect, degrees: f64, feather: f64) -> Result<Vec<f32>> {
+    if !rect.fits(grid.frame()) {
+        return Err(argument("selection bounds must fit the source grid"));
+    }
+    if !degrees.is_finite() || !feather.is_finite() || feather < 0.0 {
+        return Err(argument(
+            "ellipse requires a finite rotation and a finite, nonnegative feather",
+        ));
+    }
+    let degrees = degrees.rem_euclid(360.0);
+    if degrees == 0.0 && feather == 0.0 {
+        return Ok(grid.paint(rect, |p| {
+            let x = (p.x - rect.x) / rect.width * 2.0 - 1.0;
+            let y = (p.y - rect.y) / rect.height * 2.0 - 1.0;
+            f64::from(x * x + y * y <= 1.0)
+        }));
+    }
+
+    let (sin, cos) = degrees.to_radians().sin_cos();
+    let [a, b] = [rect.width * 0.5, rect.height * 0.5];
+    let [cx, cy] = [rect.x + a, rect.y + b];
+    let dx = (a * cos).hypot(b * sin) + feather;
+    let dy = (a * sin).hypot(b * cos) + feather;
+    let x = (cx - dx).max(0.0);
+    let y = (cy - dy).max(0.0);
+    let bounds = Rect {
+        x,
+        y,
+        width: (cx + dx).min(grid.width as f64) - x,
+        height: (cy + dy).min(grid.height as f64) - y,
+    };
+    Ok(grid.paint(bounds, |p| {
+        let x = p.x - cx;
+        let y = p.y - cy;
+        let u = x * cos + y * sin;
+        let v = -x * sin + y * cos;
+        let q = (u / a).hypot(v / b);
+        if q <= 1.0 {
+            return 1.0;
+        }
+        if feather == 0.0 || (q - 1.0) * a.min(b) >= feather {
+            return 0.0;
+        }
+        // Find the closest point on the ellipse using the nonnegative Lagrange multiplier.
+        let mut lo = 0.0;
+        let mut hi = u.hypot(v) * (1.0 - 1.0 / q) * a.max(b);
+        let closest = |t| [u / (1.0 + t / (a * a)), v / (1.0 + t / (b * b))];
+        for _ in 0..24 {
+            let t = (lo + hi) * 0.5;
+            let [eu, ev] = closest(t);
+            if (eu / a).hypot(ev / b) > 1.0 {
+                lo = t;
+            } else {
+                hi = t;
+            }
+        }
+        let [eu, ev] = closest((lo + hi) * 0.5);
+        let t = (1.0 - (u - eu).hypot(v - ev) / feather).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    }))
+}
+
 pub(super) fn evaluate(
     definition: &SelectionDefinition,
     grid: &Grid,
@@ -186,35 +248,37 @@ pub(super) fn evaluate(
     mut input: impl FnMut(Uuid) -> Result<Vec<f32>>,
 ) -> Result<Vec<f32>> {
     match definition {
-        SelectionDefinition::Rectangle { rect } | SelectionDefinition::Ellipse { rect } => {
+        SelectionDefinition::Rectangle { rect } => {
             if !rect.fits(grid.frame()) {
                 return Err(argument("selection bounds must fit the source grid"));
             }
-            if matches!(definition, SelectionDefinition::Rectangle { .. }) {
-                // Exact area for axis-aligned rectangles, including subpixel edges.
-                let (x0, x1, y0, y1) = grid.edges(*rect);
-                let mut out = vec![0.0; grid.len()];
-                out.par_chunks_mut(grid.width)
-                    .enumerate()
-                    .skip(y0)
-                    .take(y1 - y0)
-                    .for_each(|(y, row)| {
-                        let h = (rect.y + rect.height).min(y as f64 + 1.0) - rect.y.max(y as f64);
-                        for (x, w) in row.iter_mut().enumerate().skip(x0).take(x1 - x0) {
-                            *w =
-                                (h * ((rect.x + rect.width).min(x as f64 + 1.0)
-                                    - rect.x.max(x as f64))) as f32;
-                        }
-                    });
-                Ok(out)
-            } else {
-                Ok(grid.paint(*rect, |p| {
-                    let x = (p.x - rect.x) / rect.width * 2.0 - 1.0;
-                    let y = (p.y - rect.y) / rect.height * 2.0 - 1.0;
-                    x * x + y * y <= 1.0
-                }))
-            }
+            // Exact area for axis-aligned rectangles, including subpixel edges.
+            let (x0, x1, y0, y1) = grid.edges(*rect);
+            let mut out = vec![0.0; grid.len()];
+            out.par_chunks_mut(grid.width)
+                .enumerate()
+                .skip(y0)
+                .take(y1 - y0)
+                .for_each(|(y, row)| {
+                    let h = (rect.y + rect.height).min(y as f64 + 1.0) - rect.y.max(y as f64);
+                    for (x, w) in row.iter_mut().enumerate().skip(x0).take(x1 - x0) {
+                        *w = (h
+                            * ((rect.x + rect.width).min(x as f64 + 1.0) - rect.x.max(x as f64)))
+                            as f32;
+                    }
+                });
+            Ok(out)
         }
+        SelectionDefinition::Ellipse {
+            rect,
+            rotation_degrees,
+            feather_px,
+        } => ellipse(
+            grid,
+            *rect,
+            rotation_degrees.unwrap_or(0.0),
+            feather_px.unwrap_or(0.0),
+        ),
         SelectionDefinition::Polygon { points } => grid.polygon(points),
         SelectionDefinition::Bezier { start, segments } => {
             if !(1..=512).contains(&segments.len()) {
@@ -1075,6 +1139,27 @@ fn flood(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ellipse_rotates_clockwise_and_feathers_outward_in_source_pixels() {
+        let grid = Grid::new(64, 64);
+        let rect = Rect {
+            x: 18.0,
+            y: 28.0,
+            width: 28.0,
+            height: 8.0,
+        };
+        let rotated = ellipse(&grid, rect, 45.0, 0.0).unwrap();
+        let index = |x: usize, y: usize| y * grid.width + x;
+        assert_eq!(rotated[index(39, 39)], 1.0);
+        assert_eq!(rotated[index(39, 24)], 0.0);
+
+        let feathered = ellipse(&grid, rect, 90.0, 4.0).unwrap();
+        assert_eq!(feathered[index(34, 31)], 1.0);
+        assert!(feathered[index(36, 31)] > feathered[index(38, 31)]);
+        assert!(feathered[index(38, 31)] > 0.0);
+        assert_eq!(feathered[index(40, 31)], 0.0);
+    }
 
     #[test]
     fn guided_filter_favors_a_native_visible_boundary() {

@@ -134,6 +134,7 @@ openretouch --project edit.json export "$photo_id" -o final.jpg
 | --- | --- |
 | RAW 显影与色彩校正 | [相机 RAW 显影](examples/visual-showcase.md#develop-a-camera-raw-to-a-new-revision) · [校正白平衡](examples/visual-showcase.md#correct-a-strong-color-cast) · [取样匹配参考色彩](examples/visual-showcase.md#match-color-to-a-reference) |
 | 控制局部调整的范围 | [局部换色](examples/visual-showcase.md#recolor-the-jacket) · [羽化蒙版与主体保护](examples/visual-showcase.md#feather-an-edit-and-protect-the-subject) · [一次提交蒙版和多步编辑](examples/selection-workflow.sh) |
+| 批量预检与肩颈压光 | [旋转软边选区、预检和原尺寸对比](examples/compound-portrait.zh-CN.md) |
 | 人像精修 | [取样修复](examples/visual-showcase.md#heal-a-stray-hair) · [分频调整皮肤纹理](examples/visual-showcase.md#refine-skin-texture-and-inspect-the-frequency-bands) · [检测碎发](examples/visual-showcase.md#detect-flyaways-for-manual-review) · [带约束的液化](examples/visual-showcase.md#nudge-an-edge-while-pinning-a-background-line) |
 | 审阅后再确认修改 | [检测高光溢出并预演修正](examples/visual-showcase.md#preview-a-clipping-correction-before-accepting-it) · [带照片编号的联系表](examples/visual-showcase.md#build-a-labeled-contact-sheet) · [对比与撤销修订](examples/workflow.sh) |
 | 整组照片复用同一风格 | [对比三种风格强度](examples/visual-showcase.md#compare-three-strengths-of-one-style) · [保存和应用修图预设](examples/base-correction.sh) |

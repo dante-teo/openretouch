@@ -1082,6 +1082,17 @@ fn make_patch(
     op: &crate::Operation,
     effective_strength: f64,
 ) -> Result<(Option<Patch>, Vec<DonorCandidate>, Option<WarpDiagnostics>)> {
+    make_patch_checked(project, photo, input, op, effective_strength, false)
+}
+
+fn make_patch_checked(
+    project: &Project,
+    photo: &crate::Photo,
+    input: &Raster,
+    op: &crate::Operation,
+    effective_strength: f64,
+    preflight: bool,
+) -> Result<(Option<Patch>, Vec<DonorCandidate>, Option<WarpDiagnostics>)> {
     let crate::Adjustment::Retouch {
         parameters, masks, ..
     } = &op.adjustment
@@ -1242,9 +1253,21 @@ fn make_patch(
         Retouch::FixedFrequency { settings } => {
             tone::frequency_edit(input, &mut patch, &coverage, settings, strength)?
         }
-        Retouch::Skin { correction } => {
-            tone::skin(input, &mut patch, &coverage, project, correction, strength)?
-        }
+        Retouch::Skin { correction } => tone::skin(
+            input, &mut patch, &coverage, project, correction, strength, preflight,
+        )
+        .map_err(|mut error| {
+            if let Some(sample) = error
+                .context
+                .as_mut()
+                .and_then(|context| context.skin_sample.as_mut())
+                && sample.mask.is_none()
+                && sample.named_sample.is_none()
+            {
+                sample.mask = masks.as_ref().map(|masks| masks.target);
+            }
+            error
+        })?,
         Retouch::Liquify {
             strokes,
             max_displacement,
@@ -1284,8 +1307,10 @@ pub(crate) fn apply(
     raster: &mut Raster,
     op: &crate::Operation,
     effective_strength: f64,
+    preflight: bool,
 ) -> Result<()> {
-    let (patch, _, _) = make_patch(project, photo, raster, op, effective_strength)?;
+    let (patch, _, _) =
+        make_patch_checked(project, photo, raster, op, effective_strength, preflight)?;
     if let Some(patch) = patch {
         patch.publish(raster);
     }

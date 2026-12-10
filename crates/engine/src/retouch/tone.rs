@@ -4,13 +4,14 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
-    LocalMask, Project, Result,
+    Error, ErrorCode, LocalMask, Project, Result,
     adjustment::{from_oklab, luminance, oklab, set_luminance},
     color::{Pixel, Raster},
+    error::SkinSampleFailure,
 };
 
 use super::{
-    Area, Coverage, Patch, Stroke, invalid, mix, one, pixel, review, rgb, smooth, weights, with_rgb,
+    Area, Coverage, Patch, Stroke, invalid, mix, one, pixel, rgb, smooth, weights, with_rgb,
 };
 
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
@@ -65,7 +66,9 @@ pub enum SkinCorrection {
         settings: super::Harmonization,
     },
     ChromaMatch {
-        reference: SkinReference,
+        /// May be supplied by the enclosing compound edit's reference_mask.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reference: Option<SkinReference>,
         #[serde(default = "chroma_limit")]
         limit: f32,
     },
@@ -107,11 +110,12 @@ impl SkinCorrection {
             Self::ChromaMatch { reference, limit } => {
                 (0.0..=0.15).contains(limit)
                     && match reference {
-                        SkinReference::Oklab { value: [l, a, b] } => {
+                        Some(SkinReference::Oklab { value: [l, a, b] }) => {
                             (0.0..=2.0).contains(l)
                                 && (-0.5..=0.5).contains(a)
                                 && (-0.5..=0.5).contains(b)
                         }
+                        None => return Err(invalid("chroma_match requires a skin reference")),
                         _ => true,
                     }
             }
@@ -138,7 +142,7 @@ impl SkinCorrection {
 
     pub(crate) fn reference(&self) -> Option<&SkinReference> {
         match self {
-            Self::ChromaMatch { reference, .. } => Some(reference),
+            Self::ChromaMatch { reference, .. } => reference.as_ref(),
             _ => None,
         }
     }
@@ -147,7 +151,7 @@ impl SkinCorrection {
         match self {
             Self::GlareReduce { reference_mask } => *reference_mask,
             Self::ChromaMatch {
-                reference: SkinReference::Region { mask },
+                reference: Some(SkinReference::Region { mask }),
                 ..
             } => Some(*mask),
             _ => None,
@@ -220,28 +224,64 @@ pub(super) fn dodge_burn(
     }
 }
 
-fn robust_lab(input: &Raster, cov: &Coverage) -> Result<[f32; 3]> {
-    let stride = (cov.area.len() / 60_000).max(1).isqrt().max(1);
-    let mut values = [vec![], vec![], vec![]];
-    for y in (cov.area.y..cov.area.y + cov.area.height).step_by(stride) {
-        for x in (cov.area.x..cov.area.x + cov.area.width).step_by(stride) {
-            if cov.at(x, y) < 0.75 {
-                continue;
-            }
-            let p = pixel(input, x, y);
-            let lab = oklab(rgb(p));
-            if p[3] < 0.95 || !(0.12..1.12).contains(&lab[0]) {
-                continue;
-            }
-            for (values, sample) in values.iter_mut().zip(lab) {
-                values.push(sample);
-            }
-        }
+pub(super) fn insufficient_sample(message: &str, details: SkinSampleFailure) -> Error {
+    Error::new(ErrorCode::InsufficientSkinSample, message)
+        .with_context(|context| context.skin_sample = Some(details))
+}
+
+pub(super) fn eligible_samples<T>(
+    area: Area,
+    stride: usize,
+    minimum: usize,
+    sample: impl Fn(u32, u32) -> Option<T>,
+) -> Vec<T> {
+    let collect = |stride: usize| {
+        let sample = &sample;
+        (area.y..area.y + area.height)
+            .step_by(stride)
+            .flat_map(move |y| {
+                (area.x..area.x + area.width)
+                    .step_by(stride)
+                    .filter_map(move |x| sample(x, y))
+            })
+    };
+    let samples: Vec<_> = collect(stride).collect();
+    if samples.len() < minimum && stride > 1 {
+        // Count exactly before rejecting a sparse sample missed by subsampling.
+        collect(1).take(60_000).collect()
+    } else {
+        samples
     }
-    if values[0].len() < 8 {
-        return Err(review(
+}
+
+fn robust_lab(input: &Raster, cov: &Coverage, mask: Option<Uuid>) -> Result<[f32; 3]> {
+    const MINIMUM: usize = 8;
+    let stride = (cov.area.len() / 60_000).max(1).isqrt().max(1);
+    let samples = eligible_samples(cov.area, stride, MINIMUM, |x, y| {
+        if cov.at(x, y) < 0.75 {
+            return None;
+        }
+        let p = pixel(input, x, y);
+        let lab = oklab(rgb(p));
+        (p[3] >= 0.95 && (0.12..1.12).contains(&lab[0])).then_some(lab)
+    });
+    if samples.len() < MINIMUM {
+        return Err(insufficient_sample(
             "the skin sample has fewer than eight eligible pixels",
+            SkinSampleFailure {
+                mask,
+                named_sample: None,
+                bounds: Some(cov.area.into()),
+                eligible_pixels: samples.len(),
+                minimum_pixels: MINIMUM,
+            },
         ));
+    }
+    let mut values = [vec![], vec![], vec![]];
+    for sample in samples {
+        for (channel, value) in values.iter_mut().zip(sample) {
+            channel.push(value);
+        }
     }
     Ok(values.map(|mut v| {
         v.sort_unstable_by(f32::total_cmp);
@@ -258,14 +298,31 @@ fn match_delta(
     project: &Project,
     limit: f32,
 ) -> Result<[f32; 2]> {
-    let current = robust_lab(input, coverage)?;
+    let current = robust_lab(input, coverage, None)?;
     let target = match reference {
         SkinReference::Oklab { value } => *value,
         SkinReference::NamedSample { id } => {
-            let stats = project.named_sample(*id)?.statistics;
+            let sample = project.named_sample(*id)?;
+            let stats = sample.statistics;
             if stats.opaque_or_translucent_pixels < 8 {
-                return Err(review(
+                return Err(insufficient_sample(
                     "named reference needs at least eight visible samples",
+                    SkinSampleFailure {
+                        mask: None,
+                        named_sample: Some(*id),
+                        bounds: match sample.region {
+                            crate::SampleRegion::Pixel { x, y } => Some(crate::PixelRegion {
+                                x,
+                                y,
+                                width: 1,
+                                height: 1,
+                            }),
+                            crate::SampleRegion::Rectangle { rect } => Some(rect),
+                            _ => None,
+                        },
+                        eligible_pixels: stats.opaque_or_translucent_pixels as usize,
+                        minimum_pixels: 8,
+                    },
                 ));
             }
             if matches!(stats.space, crate::SampleSpace::Oklab) {
@@ -276,9 +333,18 @@ fn match_delta(
         }
         SkinReference::Region { mask } => {
             let record = crate::selection::mask_in(&project.db, *mask)?;
-            let area = record
-                .bounds
-                .ok_or_else(|| review("skin reference region is empty"))?;
+            let area = record.bounds.ok_or_else(|| {
+                insufficient_sample(
+                    "skin reference region is empty",
+                    SkinSampleFailure {
+                        mask: Some(*mask),
+                        named_sample: None,
+                        bounds: None,
+                        eligible_pixels: 0,
+                        minimum_pixels: 8,
+                    },
+                )
+            })?;
             let mask = reference_mask(*mask);
             let cov = weights(
                 project,
@@ -286,7 +352,7 @@ fn match_delta(
                 area.into(),
                 (input.width, input.height),
             )?;
-            robust_lab(input, &cov)?
+            robust_lab(input, &cov, Some(mask.target))?
         }
     };
     let (a, b) = (target[1] - current[1], target[2] - current[2]);
@@ -301,15 +367,32 @@ pub(super) fn skin(
     project: &Project,
     correction: &SkinCorrection,
     strength: f32,
+    preflight: bool,
 ) -> Result<()> {
     if let Some(settings) = correction.harmonization() {
         return super::harmonize::apply(input, patch, coverage, project, settings, strength);
     }
     if let SkinCorrection::GlareReduce { reference_mask } = correction {
-        return super::glare::apply(input, patch, coverage, project, *reference_mask, strength);
+        return super::glare::apply(
+            input,
+            patch,
+            coverage,
+            project,
+            *reference_mask,
+            strength,
+            preflight,
+        );
     }
     let delta = if let SkinCorrection::ChromaMatch { reference, limit } = correction {
-        match_delta(input, coverage, reference, project, *limit)?
+        match_delta(
+            input,
+            coverage,
+            reference
+                .as_ref()
+                .ok_or_else(|| invalid("chroma_match requires a skin reference"))?,
+            project,
+            *limit,
+        )?
     } else {
         [0.0; 2]
     };

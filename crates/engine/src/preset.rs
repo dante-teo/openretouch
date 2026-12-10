@@ -80,7 +80,7 @@ fn portable_retouch(value: &Retouch) -> bool {
     match value {
         Retouch::Skin {
             correction: SkinCorrection::ChromaMatch { reference, .. },
-        } => matches!(reference, SkinReference::Oklab { .. }),
+        } => matches!(reference, Some(SkinReference::Oklab { .. })),
         Retouch::Skin {
             correction: SkinCorrection::Harmonize { settings },
         } => settings.references.iter().all(|reference| {
