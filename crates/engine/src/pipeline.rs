@@ -820,13 +820,30 @@ impl Project {
             mapping.artifact = Rect::image(raster.width, raster.height);
             return Ok((raster, mapping));
         }
-        let mut raster =
-            self.render_full(photo, revision, &mut source, &cache, &stages, &passes)?;
+        let mut raster = self.render_full(
+            photo,
+            revision,
+            &mut source,
+            &cache,
+            &stages,
+            &passes,
+            false,
+        )?;
         if let Some(edge) = max_edge {
             raster = self.resize_preview(raster, edge)?;
         }
         mapping.artifact = Rect::image(raster.width, raster.height);
         Ok((raster, mapping))
+    }
+
+    /// Use the native trial renderer and visit every active operation, even with a warm cache.
+    pub(crate) fn render_preflight(&self, photo: &Photo, revision: &Revision) -> Result<()> {
+        let stages = stages(photo, &revision.graph)?;
+        let passes = render_passes(&revision.graph.operations, &stages);
+        let mut source = self.open_verified_source(photo)?;
+        let cache = self.cache_root().join(crate::storage::RENDER_CACHE);
+        self.render_full(photo, revision, &mut source, &cache, &stages, &passes, true)?;
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -881,7 +898,8 @@ impl Project {
                         color::decode_jpeg_region(file, area)
                     })?
                 } else {
-                    let full = self.render_full(photo, revision, source, cache, stages, prefix)?;
+                    let full =
+                        self.render_full(photo, revision, source, cache, stages, prefix, false)?;
                     self.check_render_bytes(
                         16 * (full.pixels.len() as u64
                             + u64::from(area.width) * u64::from(area.height)),
@@ -919,6 +937,7 @@ impl Project {
         Ok(raster)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_full(
         &self,
         photo: &Photo,
@@ -927,6 +946,7 @@ impl Project {
         cache: &Path,
         stages: &[Stage],
         passes: &[RenderPass<'_>],
+        preflight: bool,
     ) -> Result<Raster> {
         let final_stage = &stages[passes.last().map_or(0, |pass| pass.end)];
         let Geometry { width, height, .. } = final_stage.geometry;
@@ -934,6 +954,7 @@ impl Project {
         let first_cached = cache_start(stages, passes);
         let checkpoint = passes
             .iter()
+            .take(if preflight { 0 } else { passes.len() })
             .map(|pass| pass.end)
             .enumerate()
             .rev()
@@ -954,7 +975,7 @@ impl Project {
                 let raster = self.read_photo_source(photo, source, development, |file| {
                     Ok(color::decode(file)?.1)
                 })?;
-                if first_cached == 0 {
+                if !preflight && first_cached == 0 {
                     cache_stage(self, cache, &stages[0], &raster);
                 }
                 (0, raster)
@@ -967,6 +988,9 @@ impl Project {
             let op = pass.operation;
             let strength = revision.graph.operation_strength(op);
             raster = crate::render_profile::measure("graph_pass", || {
+                if preflight {
+                    self.check_operation_dependencies(photo, op, &stages[..=pass.start])?;
+                }
                 match &op.adjustment {
                     Adjustment::LensProfile { .. } => {
                         let map = next
@@ -996,7 +1020,7 @@ impl Project {
                         self.apply_regional_pass(&mut raster, pass, revision, previous, (0, 0))?;
                     }
                     Adjustment::Retouch { .. } => {
-                        crate::retouch::apply(self, photo, &mut raster, op, strength)?;
+                        crate::retouch::apply(self, photo, &mut raster, op, strength, preflight)?;
                     }
                     Adjustment::ExternalPatch { .. } => {
                         crate::external::patch::apply(self, &mut raster, previous, op)?;
@@ -1016,9 +1040,15 @@ impl Project {
                     }
                 }
                 Ok::<_, Error>(raster)
+            })
+            .map_err(|error| {
+                error.with_context(|context| {
+                    context.operation = Some(op.id);
+                    context.input_stage = Some(pass.start);
+                })
             })?;
             self.check_render_cancellation()?;
-            if pass.end >= first_cached {
+            if !preflight && pass.end >= first_cached {
                 cache_stage(self, cache, next, &raster);
             }
         }
@@ -1159,6 +1189,29 @@ impl Project {
                 });
         }
         Ok((raster, mapping))
+    }
+
+    pub(crate) fn overlay_mask_crop(
+        &self,
+        raster: &mut Raster,
+        mask: &ResolvedMask,
+        area: PixelRegion,
+    ) -> Result<()> {
+        self.check_render_bytes(
+            4 * u64::from(mask.width) * u64::from(mask.height) + 32 * raster.pixels.len() as u64,
+        )?;
+        let weights = crate::selection::load(self, mask)?;
+        raster
+            .pixels
+            .par_chunks_mut(area.width as usize)
+            .enumerate()
+            .for_each(|(row, pixels)| {
+                let start = (row + area.y as usize) * mask.width as usize + area.x as usize;
+                for (pixel, weight) in pixels.iter_mut().zip(&weights[start..]) {
+                    mask_pixel(pixel, *weight, false);
+                }
+            });
+        Ok(())
     }
 
     fn mask_contact(

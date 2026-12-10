@@ -214,6 +214,7 @@ impl Category {
             Self::Adjustments => (
                 &[
                     "op apply",
+                    "op apply --preflight",
                     "op list",
                     "samples match",
                     "styles",
@@ -221,6 +222,7 @@ impl Category {
                 ],
                 &[
                     "compound-request",
+                    "compound-preflight",
                     "adjustment",
                     "photographic",
                     "match-settings",

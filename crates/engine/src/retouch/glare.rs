@@ -5,6 +5,7 @@ use crate::{
     Project, Result,
     adjustment::{from_oklab, luminance, oklab, set_luminance},
     color::Raster,
+    error::SkinSampleFailure,
 };
 
 use super::{Coverage, Patch, pixel, rgb, smooth, tone, weights, with_rgb};
@@ -14,31 +15,32 @@ struct DiffuseSkin {
     chroma: Option<[f32; 2]>,
 }
 
-fn diffuse_skin(input: &Raster, coverage: &Coverage, explicit: bool) -> Option<DiffuseSkin> {
+const MINIMUM: usize = 16;
+
+fn diffuse_skin(
+    input: &Raster,
+    coverage: &Coverage,
+    explicit: bool,
+) -> std::result::Result<DiffuseSkin, usize> {
     let area = coverage.area;
     let stride = (area.len() / 24_000).max(1).isqrt();
-    let mut samples = Vec::new();
-    for y in (area.y..area.y + area.height).step_by(stride) {
-        for x in (area.x..area.x + area.width).step_by(stride) {
-            let p = pixel(input, x, y);
-            if p[3] < 0.95 || coverage.at(x, y) < 0.65 {
-                continue;
-            }
-            let color = rgb(p);
-            let y = luminance(color);
-            let [l, a, b] = oklab(color);
-            if (0.018..0.95).contains(&y)
-                && l > 0.0
-                && a.is_finite()
-                && b.is_finite()
-                && !crate::sampling::clipping(color).1
-            {
-                samples.push((y, [a / l, b / l]));
-            }
+    let mut samples = tone::eligible_samples(area, stride, MINIMUM, |x, y| {
+        let p = pixel(input, x, y);
+        if p[3] < 0.95 || coverage.at(x, y) < 0.65 {
+            return None;
         }
-    }
-    if samples.len() < 16 {
-        return None;
+        let color = rgb(p);
+        let y = luminance(color);
+        let [l, a, b] = oklab(color);
+        ((0.018..0.95).contains(&y)
+            && l > 0.0
+            && a.is_finite()
+            && b.is_finite()
+            && !crate::sampling::clipping(color).1)
+            .then_some((y, [a / l, b / l]))
+    });
+    if samples.len() < MINIMUM {
+        return Err(samples.len());
     }
     samples.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
     let n = samples.len();
@@ -61,7 +63,7 @@ fn diffuse_skin(input: &Raster, coverage: &Coverage, explicit: bool) -> Option<D
         .sum::<f32>()
         / diffuse.len() as f32;
     let reliable = spread <= 0.025 && (0.012..=0.30).contains(&chroma[0].hypot(chroma[1]));
-    Some(DiffuseSkin {
+    Ok(DiffuseSkin {
         knee: samples[hi].0 * 1.12,
         chroma: reliable.then_some(chroma),
     })
@@ -74,25 +76,42 @@ pub(super) fn apply(
     project: &Project,
     reference: Option<Uuid>,
     strength: f32,
+    preflight: bool,
 ) -> Result<()> {
     let size = (input.width, input.height);
     let reference = if let Some(id) = reference {
         let mask = crate::selection::mask_in(&project.db, id)?;
-        if let Some(bounds) = mask.bounds {
+        let sample = if let Some(bounds) = mask.bounds {
             let coverage = weights(
                 project,
                 Some(&tone::reference_mask(id)),
                 bounds.into(),
                 size,
             )?;
-            diffuse_skin(input, &coverage, true).filter(|reference| reference.chroma.is_some())
+            diffuse_skin(input, &coverage, true)
         } else {
-            None
+            Err(0)
+        };
+        match sample {
+            Ok(sample) if sample.chroma.is_some() => Some(sample),
+            Err(eligible_pixels) if preflight => {
+                return Err(tone::insufficient_sample(
+                    "the glare reference has fewer than sixteen eligible pixels",
+                    SkinSampleFailure {
+                        mask: Some(id),
+                        named_sample: None,
+                        bounds: mask.bounds,
+                        eligible_pixels,
+                        minimum_pixels: MINIMUM,
+                    },
+                ));
+            }
+            _ => None,
         }
     } else {
         None
     };
-    let Some(reference) = reference.or_else(|| diffuse_skin(input, coverage, false)) else {
+    let Some(reference) = reference.or_else(|| diffuse_skin(input, coverage, false).ok()) else {
         return Ok(());
     };
     let area = patch.area;

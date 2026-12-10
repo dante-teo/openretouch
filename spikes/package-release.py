@@ -13,7 +13,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 DISTRIBUTION_FILES = ("Cargo.lock", "LICENSE", "THIRD_PARTY_NOTICES.md")
 HOMEBREW_DIRS = ("examples", "spikes")
-UPSCALE_FILES = ("examples/nmkd-upscale.md", "spikes/vision/convert-nmkd.py")
+SUPPORT_FILES = (
+    "examples/compound-portrait.zh-CN.md",
+    "examples/nmkd-upscale.md",
+    "spikes/vision/convert-nmkd.py",
+)
 
 
 def collect_licenses(packages, destination):
@@ -66,7 +70,7 @@ def main():
         staging = Path(temp)
         shutil.copy2(binary, staging / "openretouch")
         shutil.copy2(args.upscale_worker.resolve(strict=True), staging / "openretouch-upscale")
-        for name in UPSCALE_FILES:
+        for name in SUPPORT_FILES:
             destination = staging / name
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(ROOT / name, destination)

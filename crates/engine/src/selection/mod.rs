@@ -25,6 +25,13 @@ pub enum SelectionDefinition {
     },
     Ellipse {
         rect: Rect,
+        /// Clockwise degrees about the rectangle center in the oriented source grid.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rotation_degrees: Option<f64>,
+        /// Outward transition from full coverage at the ellipse to zero this many source pixels away.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(range(min = 0.0))]
+        feather_px: Option<f64>,
     },
     Polygon {
         points: Vec<Point>,
