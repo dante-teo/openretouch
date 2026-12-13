@@ -40,4 +40,4 @@ For a named size, pass a JSON file through `export --settings` or save the same 
 }
 ```
 
-Inference uses the CPU and processes overlapping tiles. Large images can take substantially longer than regular resize. The model processes SDR sRGB, so upscaled RGB values are limited to the sRGB gamut. OpenRetouch scales the alpha channel separately and applies the selected output profile during export.
+Inference prefers Core ML on macOS or CUDA on Linux when available in the selected ONNX Runtime. CPU inference remains available. The worker processes overlapping tiles. Large images can take substantially longer than regular resize. The model processes SDR sRGB, so upscaled RGB values are limited to the sRGB gamut. OpenRetouch scales the alpha channel separately and applies the selected output profile during export.
