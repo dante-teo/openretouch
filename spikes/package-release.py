@@ -16,6 +16,8 @@ HOMEBREW_DIRS = ("examples", "spikes")
 SUPPORT_FILES = (
     "examples/compound-portrait.zh-CN.md",
     "examples/nmkd-upscale.md",
+    "examples/upscale.md",
+    "examples/setup-seedvr2.sh",
     "spikes/vision/convert-nmkd.py",
 )
 

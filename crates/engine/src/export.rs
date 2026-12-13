@@ -182,7 +182,7 @@ impl ExportOptions {
             if self.upscale.is_some() && resize.mode != ResizeMode::Fit {
                 return Err(Error::new(
                     ErrorCode::InvalidArgument,
-                    "NMKD upscaling requires fit resize mode",
+                    "AI upscaling requires fit resize mode",
                 ));
             }
         }

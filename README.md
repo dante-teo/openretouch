@@ -140,7 +140,7 @@ Imports reference your originals by default. Use `import --copy` to embed a copy
 | Preflight batch edits and reduce glare | [Rotated soft ellipses, preflight, and native comparison (Chinese)](examples/compound-portrait.zh-CN.md) |
 | Reuse a look across a shoot | [Three style strengths](examples/visual-showcase.md#compare-three-strengths-of-one-style) · [Save and apply editing presets](examples/base-correction.sh) |
 | Bring in work from another editor | [Crop out, edit, compare, and patch back in](examples/visual-showcase.md#round-trip-an-external-edit-as-a-patch) |
-| Prepare final files | [Batch crops, dual watermarks, and 16-bit masters](examples/visual-showcase.md#deliver-five-versions-of-each-photo-in-one-batch) · [Regular versus NMKD upscaling](examples/visual-showcase.md#compare-regular-resizing-with-local-nmkd-upscaling) |
+| Prepare final files | [Batch crops, dual watermarks, and 16-bit masters](examples/visual-showcase.md#deliver-five-versions-of-each-photo-in-one-batch) · [Regular versus NMKD upscaling](examples/visual-showcase.md#compare-regular-resizing-with-local-nmkd-upscaling) · [Fast and Quality upscaling](examples/upscale.md) |
 | Run local subject analysis | [Apple Silicon vision setup and qualification](.github/workflows/vision-qualification.yml) |
 
 Scripts and agents can use `--json` for structured results and errors, `capabilities` and `schema` to discover commands and inputs, `--expect-revision` to guard supported edits against stale revisions, and `--request-id` to retry supported writes safely.

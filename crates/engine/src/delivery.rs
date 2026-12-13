@@ -32,8 +32,10 @@ pub enum ExportResample {
 #[serde(rename_all = "snake_case")]
 pub enum ExportUpscale {
     /// NMKD Superscale 8× with a maximum output edge of 7,680 pixels.
-    #[serde(rename = "nmkd_superscale_8x")]
+    #[serde(rename = "nmkd_superscale_8x", alias = "fast")]
     NmkdSuperscale8x,
+    /// SeedVR2 3B with the same fit and size limits.
+    Quality,
 }
 
 const UPSCALE_MAX_EDGE: u32 = 7_680;
@@ -291,8 +293,10 @@ pub(crate) fn resize<'a>(
     pipeline::check_size(target.0, target.1)?;
     let scaled = if target == (raster.width, raster.height) && window == original {
         raster
-    } else if upscale.is_some() && (target.0 > raster.width || target.1 > raster.height) {
-        Cow::Owned(crate::upscale::run(project, raster, target)?)
+    } else if let Some(mode) = upscale
+        && (target.0 > raster.width || target.1 > raster.height)
+    {
+        Cow::Owned(crate::upscale::run(project, raster, target, mode)?)
     } else {
         Cow::Owned(resample(project, raster, window, target, settings.filter)?)
     };

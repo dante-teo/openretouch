@@ -992,3 +992,45 @@ fn inspection_preview_uses_area_filter_and_profiles_on_stderr() {
             .all(|pixel| pixel.0.iter().all(|&v| (187..=189).contains(&v)))
     );
 }
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn upscale_modes_select_distinct_workers_and_preserve_existing_settings() {
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path();
+    let project = root.join("session.json");
+    let source = root.join("source.png");
+    let output = root.join("out.png");
+    let settings = root.join("settings.json");
+    image::RgbImage::new(32, 32).save(&source).unwrap();
+    ok(&project, &["project", "create"]);
+    let photos = ok(&project, &["import", as_path(&source)]);
+    let photo = as_str(&photos[0]["short_id"]);
+    for (mode, key) in [
+        ("fast", "OPENRETOUCH_UPSCALE_WORKER"),
+        ("nmkd-superscale-8x", "OPENRETOUCH_UPSCALE_WORKER"),
+        ("quality", "OPENRETOUCH_SEEDVR2_DIR"),
+    ] {
+        for flag in ["--upscale", "--settings"] {
+            let value = if flag == "--settings" {
+                json_file(
+                    &settings,
+                    serde_json::json!({"upscale": mode.replace('-', "_")}),
+                );
+                as_path(&settings)
+            } else {
+                mode
+            };
+            let result = command(&project)
+                .env("OPENRETOUCH_SEEDVR2_DIR", root)
+                .env("OPENRETOUCH_UPSCALE_WORKER", root)
+                .args(["export", photo, flag, value, "-o", as_path(&output)])
+                .output()
+                .unwrap();
+            assert!(!result.status.success());
+            let message = String::from_utf8_lossy(&result.stdout);
+            assert!(message.contains(key), "{message}");
+            assert!(!output.exists());
+        }
+    }
+}

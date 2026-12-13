@@ -11,6 +11,13 @@ use super::{
 use crate::protocol::{Response, read_json};
 use crate::receipts;
 
+#[derive(Clone, Copy, ValueEnum)]
+pub(super) enum UpscaleArg {
+    #[value(alias = "nmkd-superscale-8x")]
+    Fast,
+    Quality,
+}
+
 #[derive(Args)]
 pub(super) struct Target {
     /// Photo UUID or short ID.
@@ -662,7 +669,7 @@ pub(super) fn export(
     output: Output,
     settings: Option<PathBuf>,
     preset: Option<Uuid>,
-    nmkd_upscale: bool,
+    upscale: Option<UpscaleArg>,
 ) -> Result<Response> {
     let request = context.request;
     let mut project = context.open()?;
@@ -681,8 +688,11 @@ pub(super) fn export(
         render.quality = preset.quality;
         render.options = preset.options;
     }
-    if nmkd_upscale {
-        render.options.upscale = Some(ExportUpscale::NmkdSuperscale8x);
+    if let Some(mode) = upscale {
+        render.options.upscale = Some(match mode {
+            UpscaleArg::Quality => ExportUpscale::Quality,
+            UpscaleArg::Fast => ExportUpscale::NmkdSuperscale8x,
+        });
     }
     Ok(Response::Job(project.render(render, request)?))
 }

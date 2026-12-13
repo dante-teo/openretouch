@@ -4,7 +4,11 @@ use std::{
     path::PathBuf,
 };
 
-use ort::{session::Session, value::Tensor};
+use ort::{
+    ep::{self, ExecutionProvider},
+    session::Session,
+    value::Tensor,
+};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 type Pixel = [f32; 4];
@@ -223,11 +227,28 @@ fn main() -> Result<()> {
     let mut source = vec![[0.0; 4]; count];
     BufReader::new(input).read_exact(bytemuck::cast_slice_mut(&mut source))?;
     ort::init_from(PathBuf::from(runtime))?.commit();
+    // The dynamically loaded runtime determines which providers are installed.
+    let gpu = if cfg!(target_os = "macos") {
+        let coreml = ep::CoreML::default()
+            .with_model_format(ep::coreml::ModelFormat::MLProgram)
+            .with_compute_units(ep::coreml::ComputeUnits::CPUAndGPU);
+        coreml.is_available()?.then(|| coreml.build())
+    } else {
+        let cuda = ep::CUDA::default();
+        cuda.is_available()?.then(|| cuda.build())
+    };
+    let mut providers = Vec::new();
+    if let Some(provider) = gpu {
+        providers.push(provider.error_on_failure());
+    } else if std::env::var("OPENRETOUCH_REQUIRE_GPU").as_deref() == Ok("1") {
+        return Err("Fast needs an ONNX Runtime with CoreML on macOS or CUDA on Linux".into());
+    }
+    providers.push(ep::CPU::default().with_arena_allocator(false).build());
     let mut session = Session::builder()?
         .with_intra_threads(4)?
         .with_inter_threads(1)?
         .with_memory_pattern(false)?
-        .with_execution_providers([ort::ep::CPU::default().with_arena_allocator(false).build()])?
+        .with_execution_providers(providers)?
         .commit_from_file(model)?;
     let mut output = BufWriter::new(
         OpenOptions::new()

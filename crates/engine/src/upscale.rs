@@ -1,12 +1,13 @@
 use std::borrow::Cow;
 
-use crate::{Error, ErrorCode, Project, Result, color::Raster};
+use crate::{Error, ErrorCode, ExportUpscale, Project, Result, color::Raster};
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) fn run(
     project: &Project,
     raster: Cow<'_, Raster>,
     target: (u32, u32),
+    mode: ExportUpscale,
 ) -> Result<Raster> {
     use std::{
         fs::File,
@@ -33,22 +34,48 @@ pub(crate) fn run(
             })
     }
 
-    let worker = if std::env::var_os("OPENRETOUCH_UPSCALE_WORKER").is_some() {
-        configured_file("OPENRETOUCH_UPSCALE_WORKER")?
-    } else {
-        let sibling = std::env::current_exe()?
-            .canonicalize()?
-            .with_file_name("openretouch-upscale");
-        if !sibling.is_file() {
-            return Err(Error::new(
-                ErrorCode::Inference,
-                "Install openretouch-upscale beside openretouch or set OPENRETOUCH_UPSCALE_WORKER",
-            ));
+    let (mut command, label) = match mode {
+        ExportUpscale::Quality => {
+            let root = std::env::var_os("OPENRETOUCH_SEEDVR2_DIR")
+                .map(PathBuf::from)
+                .filter(|p| p.join("inference_cli.py").is_file())
+                .ok_or_else(|| Error::new(ErrorCode::Inference,
+                    "Set OPENRETOUCH_SEEDVR2_DIR to the SeedVR2 checkout containing inference_cli.py"))?
+                .canonicalize()?;
+            let python = root.join(".venv/bin/python");
+            if !python.is_file() {
+                return Err(Error::new(
+                    ErrorCode::Inference,
+                    "Install SeedVR2 dependencies in OPENRETOUCH_SEEDVR2_DIR/.venv",
+                ));
+            }
+            let mut cmd = Command::new(python);
+            cmd.args(["-I", "-c", include_str!("seedvr2.py")]).arg(root);
+            (cmd, "SeedVR2 3B")
         }
-        sibling
+        ExportUpscale::NmkdSuperscale8x => {
+            let worker = if std::env::var_os("OPENRETOUCH_UPSCALE_WORKER").is_some() {
+                configured_file("OPENRETOUCH_UPSCALE_WORKER")?
+            } else {
+                let sibling = std::env::current_exe()?
+                    .canonicalize()?
+                    .with_file_name("openretouch-upscale");
+                if !sibling.is_file() {
+                    return Err(Error::new(
+                        ErrorCode::Inference,
+                        "Install openretouch-upscale beside openretouch or set OPENRETOUCH_UPSCALE_WORKER",
+                    ));
+                }
+                sibling
+            };
+            let model = configured_file("OPENRETOUCH_UPSCALE_MODEL")?;
+            let runtime = configured_file("OPENRETOUCH_UPSCALE_RUNTIME")?;
+
+            let mut cmd = Command::new(worker);
+            cmd.arg(runtime).arg(model);
+            (cmd, "NMKD")
+        }
     };
-    let model = configured_file("OPENRETOUCH_UPSCALE_MODEL")?;
-    let runtime = configured_file("OPENRETOUCH_UPSCALE_RUNTIME")?;
     let source = (raster.width, raster.height);
     let source_bytes = raster.pixels.len() as u64 * 16;
     let output_bytes = u64::from(target.0) * u64::from(target.1) * 16;
@@ -57,7 +84,7 @@ pub(crate) fn run(
     } else {
         0
     };
-    // The worker keeps one input raster, one output band and a bounded set of tile tensors.
+    // The NMKD worker keeps one input raster, one output band and a bounded set of tile tensors.
     const WORKER_SCRATCH: u64 = 768 * 1024 * 1024;
     project.check_render_bytes(
         (owned_bytes + u64::from(source.0) * 16)
@@ -92,13 +119,11 @@ pub(crate) fn run(
     drop(raster);
 
     let result = crate::native_process::capture(
-        Command::new(worker)
-            .arg(runtime)
-            .arg(model)
+        command
             .arg(input)
             .arg(&output)
             .args([source.0, source.1, target.0, target.1].map(|edge| edge.to_string())),
-        "NMKD upscale worker",
+        &format!("{label} upscale worker"),
         Duration::from_secs(60 * 60),
         64 * 1024,
         |_| project.check_render_cancellation(),
@@ -108,7 +133,7 @@ pub(crate) fn run(
         return Err(Error::new(
             ErrorCode::Inference,
             format!(
-                "NMKD upscale worker failed ({}): {}",
+                "{label} upscale worker failed ({}): {}",
                 result.status,
                 diagnostic.trim()
             ),
@@ -119,7 +144,7 @@ pub(crate) fn run(
     if output.metadata()?.len() != output_bytes {
         return Err(Error::new(
             ErrorCode::Inference,
-            "NMKD upscale worker returned unexpected raster dimensions",
+            "Upscale worker returned unexpected raster dimensions",
         ));
     }
     let mut output = BufReader::new(output);
@@ -132,7 +157,7 @@ pub(crate) fn run(
             if pixel.iter().any(|value| !value.is_finite()) || !(0.0..=1.0).contains(&a) {
                 return Err(Error::new(
                     ErrorCode::Inference,
-                    "invalid NMKD output samples",
+                    "invalid upscale output samples",
                 ));
             }
             *pixel = if a > 0.0 {
@@ -153,9 +178,14 @@ pub(crate) fn run(
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-pub(crate) fn run(_: &Project, _: Cow<'_, Raster>, _: (u32, u32)) -> Result<Raster> {
+pub(crate) fn run(
+    _: &Project,
+    _: Cow<'_, Raster>,
+    _: (u32, u32),
+    _: ExportUpscale,
+) -> Result<Raster> {
     Err(Error::new(
         ErrorCode::Unsupported,
-        "NMKD Superscale 8× is supported on macOS and Linux",
+        "AI upscaling is supported on macOS and Linux",
     ))
 }
