@@ -9,7 +9,15 @@ Use one mode per export. Omitting `--upscale` keeps ordinary export behavior unl
 
 ## Apple Silicon setup
 
-From the repository root, use native arm64 Python 3.12, Git and a current Rust toolchain. The installer checks PyTorch MPS availability on macOS and downloads about 7.3 GB of model weights plus dependencies. It installs the [SeedVR2 runner](https://github.com/numz/ComfyUI-SeedVR2_VideoUpscaler) in a separate directory and verifies both model files. Review the upstream code and model licenses before distribution.
+Use native arm64 Python 3.12 and Git. Homebrew users can install Quality after upgrading OpenRetouch.
+
+```sh
+brew install python@3.12
+export OPENRETOUCH_SEEDVR2_DIR="$HOME/.local/share/openretouch/seedvr2"
+sh "$(brew --prefix openretouch)/share/openretouch/examples/setup-seedvr2.sh"
+```
+
+For a source build, use a current Rust toolchain from the repository root. The installer checks PyTorch MPS availability on macOS and downloads about 7.3 GB of model weights plus dependencies. It installs the [SeedVR2 runner](https://github.com/numz/ComfyUI-SeedVR2_VideoUpscaler) in a separate directory and verifies both model files. Review the upstream code and model licenses before distribution.
 
 ```sh
 cargo build --release --locked -p openretouch
@@ -32,7 +40,7 @@ Use a small photo and start with a 1024-pixel long edge to limit unified memory 
 ```sh
 printf '%s\n' '{"resize":{"max_long_edge":1024}}' > upscale-test.json
 for mode in fast quality; do
-    time target/release/openretouch --project session.json export "$PHOTO_ID" \
+    time openretouch --project session.json export "$PHOTO_ID" \
         --settings upscale-test.json --upscale "$mode" -o "test-$mode.png"
 done
 ```
