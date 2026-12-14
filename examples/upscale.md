@@ -7,6 +7,17 @@ Use one mode per export. Omitting `--upscale` keeps ordinary export behavior unl
 | `fast` | NMKD Superscale 8× via ONNX Runtime | [Install the NMKD worker, model and runtime](nmkd-upscale.md) |
 | `quality` | SeedVR2 3B FP16 with tiled VAE and seed 42 | Follow the steps below |
 
+## Strength and regions
+
+Use `--upscale-strength 0.6` for 60% AI contribution in either mode. Existing exports default to 100%. Zero keeps the same size with ordinary resampling.
+
+```sh
+openretouch --project session.json export PHOTO_ID --upscale quality --upscale-strength 0.6 -o soft.png
+open "$(brew --prefix openretouch)/share/openretouch/examples/upscale-editor.html"
+```
+
+The local editor defaults to Quality. Draw feathered regions, save settings and pass them to `export PHOTO_ID --settings upscale.json -o portrait.png`. See [regional editing and preview](nmkd-upscale.md#protect-skin-or-bring-out-fine-detail).
+
 ## Apple Silicon setup
 
 Use native arm64 Python 3.12 and Git. Homebrew users can install Quality after upgrading OpenRetouch.

@@ -1,0 +1,270 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI upscale · OpenRetouch</title>
+<style>
+* {box-sizing:border-box}
+body {margin:0;background:#101315;color:#e9eeef;font:15px/1.5 system-ui;color-scheme:dark;accent-color:#9ee2c7}
+header,main {max-width:1500px;margin:auto;padding:20px 4vw}
+header,.line {display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}
+header {border-bottom:1px solid #333b40}
+main {display:grid;grid-template-columns:minmax(0,1fr) 300px;gap:24px}
+aside {background:#1c2124;padding:22px;border-radius:16px}
+h1 {font-size:23px;margin:0 0 20px}
+h2 {font-size:16px;margin:0}
+p,small {font-size:13px;color:#afbbbf}
+output,header b {color:#9ee2c7;font-variant-numeric:tabular-nums}
+button,select,.file {cursor:pointer;padding:9px 12px;border-radius:8px;background:#293034;color:inherit;border:1px solid #414a4f;font:inherit;font-size:14px}
+button:hover,.file:hover,select:hover {border-color:#9ee2c7}
+button:disabled {opacity:.45}
+.file {position:relative;overflow:hidden}
+.file input {position:absolute;inset:0;opacity:0;width:100%;cursor:pointer}
+.file:focus-within {outline:2px solid white}
+input[type=range],aside select,#save {width:100%;margin:10px 0 16px}
+hr {border:0;border-top:1px solid #364045;margin:20px 0}
+#save {background:#9ee2c7;color:#10241d;font-weight:700}
+#stage {display:grid;place-items:center;background:#080a0b;min-height:55vh;margin:16px 0;border-radius:12px}
+canvas {max-width:100%;max-height:72vh;touch-action:none;cursor:crosshair}
+#empty {text-align:center;padding:20px}
+@media(max-width:840px){main {grid-template-columns:1fr} #stage{min-height:30vh}}
+</style>
+<header><b>OpenRetouch</b><small>Fast &amp; Quality &nbsp; / &nbsp; Local settings editor</small></header>
+<main>
+<section>
+<div class="line">
+<label class="file">Open photo<input id="photo" type="file" accept="image/*"></label>
+<label class="file">Add full AI export<input id="ai" type="file" accept="image/*" disabled></label>
+<select id="view" aria-label="Preview mode">
+<option value="map">Strength map</option><option value="base">Photo</option>
+<option value="mix" disabled>Blend preview</option><option value="full" disabled>Full AI</option>
+</select>
+</div>
+<div id="stage">
+<div id="empty"><h2>Open a photo to place regions</h2><p>Use the same crop as your export. Photos stay on your device.</p></div>
+<canvas hidden></canvas>
+</div>
+<div class="line"><small id="status" role="status">Add a matching full AI export for an approximate blend preview.</small>
+<label><input id="guides" type="checkbox" checked> Outlines</label></div>
+</section>
+<aside>
+<h1>AI upscale</h1>
+<label>Mode<select id="mode"><option value="quality">Quality · SeedVR2</option><option value="fast">Fast · NMKD</option></select></label>
+<label class="line">Global strength <output id="amount"></output></label>
+<input id="global" aria-label="Global strength" type="range" value="60">
+<div class="line"><small>Natural</small><small>Full AI</small></div>
+<hr>
+<div class="line"><h2>Regions</h2><button id="add" disabled>+ Draw</button></div>
+<p id="hint">Drag on the photo to add a region. Later regions take priority.</p>
+<div id="controls" hidden>
+<select aria-label="Selected region" id="regions"></select>
+<label class="line">Strength <output id="localAmount"></output></label>
+<input id="local" type="range" aria-label="Region strength">
+<label class="line">Feather <output id="softAmount"></output></label>
+<input id="soft" type="range" max="50" aria-label="Inward feather">
+<div class="line"><label><input type="checkbox" id="ellipse"> Ellipse</label><button id="remove">Delete</button></div>
+</div>
+<hr>
+<button id="save">Save export settings</button>
+<small>Use upscale.json with the OpenRetouch export command. The editor saves settings only.</small>
+</aside>
+</main>
+<script>
+'use strict';
+const el = id => document.getElementById(id);
+const canvas = document.querySelector('canvas');
+const ctx = canvas.getContext('2d', {willReadFrequently:true});
+const regions = [];
+let base, ai, weights, result, selected = -1, drawing = true, drag, frame;
+const fraction = id => el(id).valueAsNumber / 100;
+const clamp = (v,max=1) => Math.min(max,Math.max(0,v));
+const linear = Float32Array.from({length:256},(_,i)=>{
+  const v=i/255;
+  return v<=0.04045 ? v/12.92 : ((v+0.055)/1.055)**2.4;
+});
+const srgb = Uint8ClampedArray.from({length:65536},(_,i)=>{
+  const v=i/65535;
+  return 255*(v<=0.0031308 ? 12.92*v : 1.055*v**(1/2.4)-0.055);
+});
+
+function update() {
+  el('amount').value = el('global').value+'%';
+  const r=regions[selected];
+  el('controls').hidden=!r;
+  el('add').disabled=!base || regions.length>=64;
+  el('hint').textContent=drawing ? 'Drag to draw a region. Later regions take priority.' :
+    'Drag the selected region to move it. Drag its corner handle to resize.';
+  if (r) {
+    el('local').value=r.strength*100;
+    el('soft').value=r.feather*100;
+    el('ellipse').checked=r.ellipse;
+    el('localAmount').value=el('local').value+'%';
+    el('softAmount').value=el('soft').value+'%';
+  }
+  if (base && !frame) frame=requestAnimationFrame(paint);
+}
+
+function select(index) {
+  selected=index;
+  drawing=index<0;
+  el('regions').replaceChildren(...regions.map((_,i)=>new Option('Region '+(i+1),i)));
+  el('regions').selectedIndex=index;
+  update();
+}
+
+function paint() {
+  frame=0;
+  const {width:w,height:h}=canvas;
+  const mode=el('view').value;
+  weights.fill(fraction('global'));
+  for (const r of regions) {
+    const x=r.x*w,y=r.y*h,a=r.width*w,b=r.height*h;
+    const side=Math.min(a,b), fade=side*r.feather;
+    for(let j=Math.ceil(y-.5);j<y+b-.5;j++){
+      for(let i=Math.ceil(x-.5);i<x+a-.5;i++){
+        const u=i+.5-x,v=j+.5-y;
+        const d=r.ellipse ? (1-Math.sqrt((2*u/a-1)**2+(2*v/b-1)**2))*side/2 :
+          Math.min(u,v,a-u,b-v);
+        if(d<0) continue;
+        const k=j*w+i;
+        weights[k]+=(r.strength-weights[k])*(fade ? Math.min(1,d/fade) : 1);
+      }
+    }
+  }
+  const out=result.data;
+  for(let i=0;i<weights.length;i++){
+    const p=i*4, s=weights[i];
+    if(mode==='map'){
+      const gray=(base[p]+base[p+1]+base[p+2])/6;
+      out[p]=gray+20*s;
+      out[p+1]=gray+145*s;
+      out[p+2]=gray+110*s;
+      out[p+3]=255;
+    } else {
+      const t=mode==='mix'?s:mode==='full'?1:0;
+      const a=base[p+3]*(1-t), b=t?ai[p+3]*t:0;
+      out[p+3]=a+b;
+      for(let c=p;c<p+3;c++){
+        const light=linear[base[c]]*a+(b?linear[ai[c]]*b:0);
+        out[c]=a+b ? srgb[Math.round(clamp(light/(a+b))*65535)] : 0;
+      }
+    }
+  }
+  ctx.putImageData(result,0,0);
+  el('status').textContent=({map:'Mint shows stronger AI enhancement.',base:'Reference photo',mix:'Approximate blend at preview resolution',full:'Full AI export'})[mode];
+  if(!el('guides').checked) return;
+  const scale=w/canvas.getBoundingClientRect().width;
+  ctx.lineWidth=2*scale;
+  regions.forEach((r,i)=>{
+    const x=r.x*w,y=r.y*h,a=r.width*w,b=r.height*h;
+    ctx.strokeStyle=i===selected?'#aaffd9':'#ffffff99';
+    ctx.beginPath();
+    if(r.ellipse) ctx.ellipse(x+a/2,y+b/2,a/2,b/2,0,0,Math.PI*2);
+    else ctx.rect(x,y,a,b);
+    ctx.stroke();
+    ctx.fillStyle='#10241d';
+    ctx.fillRect(x,y,27*scale,21*scale);
+    ctx.fillStyle='white';
+    ctx.font=14*scale+'px system-ui';
+    ctx.fillText(i+1,x+5*scale,y+16*scale);
+    if(i===selected) ctx.fillRect(x+a-5*scale,y+b-5*scale,10*scale,10*scale);
+  });
+}
+
+for (const id of ['photo','ai']) el(id).onchange=async event=>{
+  const file=event.target.files[0];
+  if(!file) return;
+  event.target.value='';
+  const image=new Image();
+  image.src=URL.createObjectURL(file);
+  try {
+    await image.decode();
+    if(id==='photo'){
+      const scale=1600/Math.max(image.width,image.height);
+      canvas.width=Math.max(1,Math.round(image.width*scale));
+      canvas.height=Math.max(1,Math.round(image.height*scale));
+      el('empty').hidden=true;
+      canvas.hidden=false;
+      ai=null;
+      el('ai').disabled=false;
+      el('view').value='map';
+      regions.length=0;
+    } else if(Math.abs(image.width*canvas.height/image.height-canvas.width)>2){
+      throw Error('Choose an AI export with the same crop and aspect ratio.');
+    }
+    ctx.clearRect(0,0,canvas.width,canvas.height);
+    ctx.drawImage(image,0,0,canvas.width,canvas.height);
+    const pixels=ctx.getImageData(0,0,canvas.width,canvas.height);
+    if(id==='photo'){
+      base=pixels.data;
+      weights=new Float32Array(canvas.width*canvas.height);
+      result=ctx.createImageData(canvas.width,canvas.height);
+      select(-1);
+    } else {
+      ai=pixels.data;
+      el('view').value='mix';
+    }
+    for(const option of el('view').options) if(['mix','full'].includes(option.value)) option.disabled=!ai;
+    update();
+  } catch(error){el('status').textContent=error.message;}
+  finally {URL.revokeObjectURL(image.src);}
+};
+
+function point(e){
+  const box=canvas.getBoundingClientRect();
+  return [clamp((e.clientX-box.left)/box.width),clamp((e.clientY-box.top)/box.height)];
+}
+canvas.onpointerdown=e=>{
+  if(!e.isPrimary || e.button!==0) return;
+  const [x,y]=point(e), box=canvas.getBoundingClientRect();
+  const r=regions[selected];
+  if(drawing){
+    if(regions.length>=64) return;
+    regions.push({x,y,width:0,height:0,strength:.2,feather:.2,ellipse:true});
+    select(regions.length-1);
+    drag={kind:'draw',x,y};
+  } else if(Math.abs(x-r.x-r.width)*box.width<14 && Math.abs(y-r.y-r.height)*box.height<14){
+    drag={kind:'resize',x:r.x,y:r.y};
+  } else if(x>=r.x && x<=r.x+r.width && y>=r.y && y<=r.y+r.height){
+    drag={kind:'move',x:x-r.x,y:y-r.y};
+  } else return;
+  canvas.setPointerCapture(e.pointerId);
+};
+canvas.onpointermove=e=>{
+  if(!drag || !e.isPrimary) return;
+  const [x,y]=point(e),r=regions[selected];
+  if(drag.kind==='move'){
+    r.x=clamp(x-drag.x,1-r.width);
+    r.y=clamp(y-drag.y,1-r.height);
+  } else {
+    r.x=Math.min(x,drag.x);
+    r.y=Math.min(y,drag.y);
+    r.width=Math.abs(x-drag.x);
+    r.height=Math.abs(y-drag.y);
+  }
+  update();
+};
+canvas.onlostpointercapture=()=>{
+  drag=null;
+  const r=regions[selected];
+  if(r && (!r.width || !r.height)) el('remove').click();
+};
+el('regions').onchange=e=>select(e.target.selectedIndex);
+el('add').onclick=()=>{drawing=true;el('guides').checked=true;update();};
+el('remove').onclick=()=>{regions.splice(selected,1);select(Math.min(selected,regions.length-1));};
+for(const id of ['local','soft','ellipse']) el(id).oninput=()=>{
+  Object.assign(regions[selected],{strength:fraction('local'),feather:fraction('soft'),ellipse:el('ellipse').checked});
+  update();
+};
+for(const id of ['global','guides','view']) el(id).oninput=update;
+el('save').onclick=()=>{
+  const settings={upscale:el('mode').value,upscale_strength:fraction('global'),upscale_regions:regions};
+  const link=document.createElement('a');
+  link.href=URL.createObjectURL(new Blob([JSON.stringify(settings,null,2)],{type:'application/json'}));
+  link.download='upscale.json';
+  link.click();
+  setTimeout(()=>URL.revokeObjectURL(link.href),1000);
+};
+update();
+</script>
+</html>

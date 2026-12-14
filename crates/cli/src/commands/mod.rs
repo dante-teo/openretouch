@@ -200,6 +200,9 @@ enum Command {
         /// Upscale with Fast (NMKD 8×) or Quality (SeedVR2 3B), up to 7,680 pixels.
         #[arg(long, value_enum)]
         upscale: Option<UpscaleArg>,
+        /// AI contribution from 0 (ordinary resize) to 1 (full enhancement).
+        #[arg(long)]
+        upscale_strength: Option<f32>,
     },
     /// Plan, inspect and run persistent recipe and delivery batches.
     Batch {
@@ -338,7 +341,16 @@ pub(crate) fn run(cli: Cli) -> Result<Response> {
             settings,
             preset,
             upscale,
-        } => delivery::export(&context, target, output, settings, preset, upscale),
+            upscale_strength,
+        } => delivery::export(
+            &context,
+            target,
+            output,
+            settings,
+            preset,
+            upscale,
+            upscale_strength,
+        ),
         Command::ExportPresets { command } => delivery::export_presets(&context, command),
         Command::Watermarks { command } => delivery::watermarks(&context, command),
         Command::Batch { command } => delivery::batch(&context, command),

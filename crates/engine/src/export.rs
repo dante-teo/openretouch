@@ -133,6 +133,13 @@ pub struct ExportOptions {
     pub resize: Option<ExportResize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub upscale: Option<ExportUpscale>,
+    /// AI fraction, default 1. Zero uses ordinary resampling at the same dimensions.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 0.0, max = 1.0))]
+    pub upscale_strength: Option<f32>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[schemars(length(max = 64))]
+    pub upscale_regions: Vec<crate::UpscaleRegion>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub jpeg_subsampling: Option<JpegSubsampling>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -154,6 +161,26 @@ fn is_zero(value: &f32) -> bool {
 impl ExportOptions {
     pub(crate) fn validate(&self, format: OutputFormat) -> Result<()> {
         self.bits(format)?;
+        if self.upscale.is_none()
+            && (self.upscale_strength.is_some() || !self.upscale_regions.is_empty())
+        {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                "upscale strength and regions require --upscale or an upscale setting",
+            ));
+        }
+        if !(0.0..=1.0).contains(&self.upscale_strength.unwrap_or(1.)) {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                "upscale strength must be between 0 and 1",
+            ));
+        }
+        if self.upscale_regions.len() > 64 || self.upscale_regions.iter().any(|r| !r.valid()) {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                "use up to 64 nonempty upscale regions inside 0..1 with strength 0..1 and feather 0..0.5",
+            ));
+        }
         if self.gamut_mapping == GamutMapping::Compress
             && matches!(self.profile, ExportProfile::Custom { .. })
         {

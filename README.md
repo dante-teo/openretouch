@@ -133,6 +133,7 @@ Imports reference your originals by default. Use `import --copy` to embed a copy
 
 | What you want to do | Examples to try |
 | --- | --- |
+| Upscale a photo with local strength controls | [NMKD setup and export](examples/nmkd-upscale.md) · [Downloadable settings editor](examples/upscale-editor.html) |
 | Develop RAW and fix color | [RAW development](examples/visual-showcase.md#develop-a-camera-raw-to-a-new-revision) · [White balance](examples/visual-showcase.md#correct-a-strong-color-cast) · [Sample-based color matching](examples/visual-showcase.md#match-color-to-a-reference) |
 | Control where an edit lands | [Selective recolor](examples/visual-showcase.md#recolor-the-jacket) · [Feathering and subject protection](examples/visual-showcase.md#feather-an-edit-and-protect-the-subject) · [Atomic mask and edit sequence](examples/selection-workflow.sh) |
 | Retouch a portrait | [Donor-based healing](examples/visual-showcase.md#heal-a-stray-hair) · [Frequency-based texture refinement](examples/visual-showcase.md#refine-skin-texture-and-inspect-the-frequency-bands) · [Flyaway detection](examples/visual-showcase.md#detect-flyaways-for-manual-review) · [Constrained Liquify](examples/visual-showcase.md#nudge-an-edge-while-pinning-a-background-line) |

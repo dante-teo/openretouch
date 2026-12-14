@@ -38,6 +38,37 @@ pub enum ExportUpscale {
     Quality,
 }
 
+/// Fractional coordinates in the final image, measured from the top left.
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpscaleRegion {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    #[schemars(range(min = 0., max = 1.))]
+    pub strength: f32,
+    /// Use an ellipse inscribed in the region bounds.
+    #[serde(default)]
+    pub ellipse: bool,
+    /// Inward fade as a fraction of the shorter region side.
+    #[serde(default)]
+    #[schemars(range(min = 0., max = 0.5))]
+    pub feather: f64,
+}
+impl UpscaleRegion {
+    pub(crate) fn valid(&self) -> bool {
+        self.x >= 0.
+            && self.y >= 0.
+            && self.width > 0.
+            && self.height > 0.
+            && self.x + self.width <= 1.
+            && self.y + self.height <= 1.
+            && (0.0..=1.0).contains(&self.strength)
+            && (0.0..=0.5).contains(&self.feather)
+    }
+}
+
 const UPSCALE_MAX_EDGE: u32 = 7_680;
 const UPSCALE_NATIVE_SCALE: f64 = 8.0;
 
@@ -140,7 +171,7 @@ fn mix(taps: &[(usize, f32)], at: impl Fn(usize) -> Pixel) -> Pixel {
     result
 }
 
-fn resample(
+pub(crate) fn resample(
     project: &Project,
     raster: Cow<'_, Raster>,
     window: Rect,
@@ -230,12 +261,12 @@ fn update_mapping(mapping: &mut Mapping, prior: Rect, window: Rect, panel: Rect)
 pub(crate) fn resize<'a>(
     project: &Project,
     raster: Cow<'a, Raster>,
-    settings: Option<&ExportResize>,
-    upscale: Option<ExportUpscale>,
+    options: &crate::ExportOptions,
     mapping: &mut Mapping,
 ) -> Result<Cow<'a, Raster>> {
     let defaults = ExportResize::default();
-    let settings = settings.unwrap_or(&defaults);
+    let upscale = options.upscale;
+    let settings = options.resize.as_ref().unwrap_or(&defaults);
     let mut window = Rect::image(raster.width, raster.height);
     let original = window;
     let allow_upscale = settings.allow_upscale || upscale.is_some();
@@ -294,9 +325,18 @@ pub(crate) fn resize<'a>(
     let scaled = if target == (raster.width, raster.height) && window == original {
         raster
     } else if let Some(mode) = upscale
+        && (options.upscale_strength.unwrap_or(1.) > 0.
+            || options.upscale_regions.iter().any(|r| r.strength > 0.))
         && (target.0 > raster.width || target.1 > raster.height)
     {
-        Cow::Owned(crate::upscale::run(project, raster, target, mode)?)
+        Cow::Owned(crate::upscale::run(
+            project,
+            raster,
+            target,
+            mode,
+            options,
+            settings.filter,
+        )?)
     } else {
         Cow::Owned(resample(project, raster, window, target, settings.filter)?)
     };
