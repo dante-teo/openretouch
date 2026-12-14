@@ -17,6 +17,7 @@ SUPPORT_FILES = (
     "examples/compound-portrait.zh-CN.md",
     "examples/nmkd-upscale.md",
     "examples/upscale.md",
+    "examples/upscale-editor.html",
     "examples/setup-seedvr2.sh",
     "spikes/vision/convert-nmkd.py",
 )

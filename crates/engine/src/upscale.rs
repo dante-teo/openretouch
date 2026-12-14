@@ -8,6 +8,8 @@ pub(crate) fn run(
     raster: Cow<'_, Raster>,
     target: (u32, u32),
     mode: ExportUpscale,
+    options: &crate::ExportOptions,
+    filter: crate::ExportResample,
 ) -> Result<Raster> {
     use std::{
         fs::File,
@@ -34,6 +36,8 @@ pub(crate) fn run(
             })
     }
 
+    let global = options.upscale_strength.unwrap_or(1.);
+    let blend = global != 1. || options.upscale_regions.iter().any(|r| r.strength != 1.);
     let (mut command, label) = match mode {
         ExportUpscale::Quality => {
             let root = std::env::var_os("OPENRETOUCH_SEEDVR2_DIR")
@@ -88,8 +92,8 @@ pub(crate) fn run(
     const WORKER_SCRATCH: u64 = 768 * 1024 * 1024;
     project.check_render_bytes(
         (owned_bytes + u64::from(source.0) * 16)
-            .max(source_bytes + WORKER_SCRATCH)
-            .max(output_bytes),
+            .max(source_bytes + WORKER_SCRATCH + if blend { owned_bytes } else { 0 })
+            .max(output_bytes + u64::from(target.0) * 16),
     )?;
     let directory = tempfile::tempdir()?;
     let input = directory.path().join("input.rgba");
@@ -116,7 +120,7 @@ pub(crate) fn run(
         }
         input.flush()?;
     }
-    drop(raster);
+    let base = blend.then_some(raster);
 
     let result = crate::native_process::capture(
         command
@@ -148,11 +152,24 @@ pub(crate) fn run(
         ));
     }
     let mut output = BufReader::new(output);
-    let mut pixels: Vec<Pixel> = vec![[0.0; 4]; (output_bytes / 16) as usize];
-    for row in pixels.chunks_exact_mut(target.0 as usize) {
+    // Reuse the regular resize buffer and stream one AI row at a time.
+    let mut pixels: Vec<Pixel> = if let Some(base) = base {
+        crate::delivery::resample(
+            project,
+            base,
+            crate::Rect::image(source.0, source.1),
+            target,
+            filter,
+        )?
+        .pixels
+    } else {
+        vec![[0.0; 4]; (output_bytes / 16) as usize]
+    };
+    let mut row = vec![[0.0f32; 4]; target.0 as usize];
+    for (y, dest) in pixels.chunks_exact_mut(target.0 as usize).enumerate() {
         project.check_render_cancellation()?;
-        output.read_exact(bytemuck::cast_slice_mut(row))?;
-        for pixel in row {
+        output.read_exact(bytemuck::cast_slice_mut(&mut row))?;
+        for pixel in &mut row {
             let [r, g, b, a] = *pixel;
             if pixel.iter().any(|value| !value.is_finite()) || !(0.0..=1.0).contains(&a) {
                 return Err(Error::new(
@@ -169,6 +186,16 @@ pub(crate) fn run(
                 [0.0; 4]
             };
         }
+        if blend {
+            for (x, (out, ai)) in dest.iter_mut().zip(&row).enumerate() {
+                let s = strength_at(global, &options.upscale_regions, target, x, y);
+                for (v, a) in out.iter_mut().zip(ai) {
+                    *v = *v * (1. - s) + a * s;
+                }
+            }
+        } else {
+            dest.copy_from_slice(&row);
+        }
     }
     Ok(Raster {
         width: target.0,
@@ -183,9 +210,79 @@ pub(crate) fn run(
     _: Cow<'_, Raster>,
     _: (u32, u32),
     _: ExportUpscale,
+    _: &crate::ExportOptions,
+    _: crate::ExportResample,
 ) -> Result<Raster> {
     Err(Error::new(
         ErrorCode::Unsupported,
         "AI upscaling is supported on macOS and Linux",
     ))
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+fn strength_at(
+    mut value: f32,
+    regions: &[crate::UpscaleRegion],
+    target: (u32, u32),
+    x: usize,
+    y: usize,
+) -> f32 {
+    let (w, h) = (target.0 as f64, target.1 as f64);
+    let (px, py) = (x as f64 + 0.5, y as f64 + 0.5);
+    for r in regions {
+        let (left, top, right, bottom) =
+            (r.x * w, r.y * h, (r.x + r.width) * w, (r.y + r.height) * h);
+        if px < left || px >= right || py < top || py >= bottom {
+            continue;
+        }
+        let fade = r.feather * (r.width * w).min(r.height * h);
+        let distance = if r.ellipse {
+            let dx = 2. * (px - left) / (right - left) - 1.;
+            let dy = 2. * (py - top) / (bottom - top) - 1.;
+            let radius = (dx * dx + dy * dy).sqrt();
+            if radius > 1. {
+                continue;
+            }
+            (1. - radius) * 0.5 * (right - left).min(bottom - top)
+        } else {
+            (px - left).min(right - px).min(py - top).min(bottom - py)
+        };
+        if distance >= fade {
+            value = r.strength;
+        } else {
+            value += (r.strength - value) * (distance / fade) as f32;
+        }
+    }
+    value
+}
+
+#[test]
+fn regional_feather_fades_in_from_global_strength() {
+    let region = crate::UpscaleRegion {
+        x: 0.,
+        y: 0.,
+        width: 0.5,
+        height: 1.,
+        strength: 1.,
+        feather: 0.25,
+        ellipse: false,
+    };
+    assert!(region.valid());
+    let oval = crate::UpscaleRegion {
+        ellipse: true,
+        ..region
+    };
+    assert_eq!(strength_at(0., &[oval], (16, 8), 0, 0), 0.);
+    assert_eq!(strength_at(0., &[oval], (16, 8), 4, 4), 1.);
+    assert_eq!(strength_at(0., &[region], (16, 8), 0, 4), 0.25);
+    assert_eq!(strength_at(0., &[region], (16, 8), 3, 4), 1.);
+    assert_eq!(strength_at(0., &[region], (16, 8), 8, 4), 0.);
+    assert!(
+        !crate::UpscaleRegion {
+            strength: 1.1,
+            ..region
+        }
+        .valid()
+    );
+    assert!(!crate::UpscaleRegion { x: 0.6, ..region }.valid());
 }

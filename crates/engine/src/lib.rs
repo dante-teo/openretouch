@@ -44,7 +44,7 @@ pub use adjustment::{
 pub use batch::*;
 pub use collection::*;
 pub use compound::*;
-pub use delivery::{ExportResample, ExportResize, ExportUpscale, ResizeMode};
+pub use delivery::{ExportResample, ExportResize, ExportUpscale, ResizeMode, UpscaleRegion};
 pub use error::{
     DependencyAction, Error, ErrorCode, ErrorContext, OperationDependency, Result,
     SkinSampleFailure,

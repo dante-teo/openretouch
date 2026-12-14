@@ -31,6 +31,45 @@ export OPENRETOUCH_UPSCALE_RUNTIME="/path/to/libonnxruntime.so.1.24.4"
 openretouch --project session.json export PHOTO_ID --upscale nmkd-superscale-8x -o enlarged.png
 ```
 
+## Adjust AI strength
+
+For a softer result, try 60% on the whole photo.
+
+```sh
+openretouch --project session.json export PHOTO_ID --upscale nmkd-superscale-8x --upscale-strength 0.6 -o soft.png
+```
+
+The range is 0 to 1. Existing commands default to 1 (full NMKD). Zero uses ordinary resize at the same dimensions and skips inference unless a region needs AI. Intermediate strengths mix the ordinary resize and NMKD in linear light before sharpening. The CLI value overrides the global setting in a file or preset and keeps its regions.
+
+## Protect skin or bring out fine detail
+
+1. Save [upscale-editor.html](upscale-editor.html) locally and open it in a browser. Load a reference photo with the same orientation and crop as the export. For RAW files, use a rendered PNG or JPEG.
+2. Select **Fast** for NMKD or **Quality** for SeedVR2. Start at 60% globally. Drag an ellipse around a face and try 20% strength with 20% feather. Choose **+ Draw** for another region, such as embroidered fabric at 80%. Clear **Ellipse** for rectangular areas. Select a region from the menu to move it or resize it with the bottom-right handle.
+3. Check coverage in **Strength map**. For an approximate blend preview, use **Add full AI export** with a matching 100% image from the selected mode. Hide outlines to inspect edges. The browser uses a 1,600-pixel working view and sRGB. Check the final export at 100% zoom for fine texture and color.
+4. Click **Save export settings** and run the following command from the directory containing the downloaded file, using the path to your own project.
+
+```sh
+openretouch --project session.json export PHOTO_ID --settings upscale.json -o portrait.png
+```
+
+The page processes photos locally and saves a new settings file. To keep an existing resize, profile or watermark, copy the three upscale fields into your current settings. Opening a new reference clears the drawn regions.
+
+For scripted edits, this example uses 20% on the left half and 60% elsewhere.
+
+```json
+{
+  "upscale": "nmkd_superscale_8x",
+  "upscale_strength": 0.6,
+  "upscale_regions": [
+    { "x": 0, "y": 0, "width": 0.5, "height": 1, "strength": 0.2 }
+  ]
+}
+```
+
+Use up to 64 regions. Coordinates are fractions of the final image measured from the top left. Each box must fit inside the image. Add `"ellipse": true` to inscribe an ellipse. Optional `feather` ranges from 0 (hard edge) to 0.5 and fades inward relative to the shorter side. Later regions override earlier ones, blending with the previous strength at soft edges. Regions stay fixed in the frame when reused across photos.
+
+## Output size
+
 For a named size, pass a JSON file through `export --settings` or save the same options in an export preset. `resize` uses fit mode with NMKD.
 
 ```json

@@ -670,6 +670,7 @@ pub(super) fn export(
     settings: Option<PathBuf>,
     preset: Option<Uuid>,
     upscale: Option<UpscaleArg>,
+    upscale_strength: Option<f32>,
 ) -> Result<Response> {
     let request = context.request;
     let mut project = context.open()?;
@@ -687,6 +688,9 @@ pub(super) fn export(
         }
         render.quality = preset.quality;
         render.options = preset.options;
+    }
+    if upscale_strength.is_some() {
+        render.options.upscale_strength = upscale_strength;
     }
     if let Some(mode) = upscale {
         render.options.upscale = Some(match mode {
