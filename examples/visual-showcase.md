@@ -410,5 +410,5 @@ run export "$photo" --settings resize-nmkd.json -o nmkd-resize.png
 | Make several guarded edits together | [Resolve two masks and apply a protected adjustment atomically](selection-workflow.sh) |
 | Reuse a look across several photos | [Capture tone and color operations as a preset and apply them to another photo](base-correction.sh) |
 | Check a frame before sending it to print | [Run `inspect clipping` and export with explicit ICC and metadata options](base-correction.sh) |
-| Analyze people and object boundaries with local models | [Run the Apple Silicon subject and mask qualification with pinned inputs](../.github/workflows/vision-qualification.yml) |
+| Analyze people and object boundaries with local models | [Run the Apple Silicon subject and mask qualification with pinned inputs](../docs/development.md#apple-silicon-vision) |
 | Check support for a particular camera RAW | [Run the nine-format RAW qualification on Linux](../spikes/qualify-raw-matrix.sh) |

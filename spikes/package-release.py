@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import os
 import platform
 import shutil
 import subprocess
@@ -21,6 +22,24 @@ SUPPORT_FILES = (
     "examples/setup-seedvr2.sh",
     "spikes/vision/convert-nmkd.py",
 )
+
+
+def tracked_support_files():
+    paths = subprocess.check_output(
+        ["git", "ls-files", "-z", "--", *HOMEBREW_DIRS], cwd=ROOT
+    )
+    return {os.fsdecode(path) for path in paths.split(b"\0") if path}
+
+
+def copy_support_files(names, staging):
+    for name in sorted(names):
+        source = ROOT / name
+        # A tracked path may have been replaced by a directory or a local symlink.
+        if source.resolve(strict=True) != source or not source.is_file():
+            raise ValueError(f"expected a regular support file: {name}")
+        destination = staging / name
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, destination)
 
 
 def collect_licenses(packages, destination):
@@ -68,24 +87,24 @@ def main():
     if installed_version != f"openretouch {version}":
         parser.error(f"expected openretouch {version}, got {installed_version!r}")
 
+    tracked = tracked_support_files()
+    missing = set(SUPPORT_FILES) - tracked
+    if missing:
+        parser.error(f"required support files are not tracked: {sorted(missing)}")
+
     args.output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as temp:
         staging = Path(temp)
         shutil.copy2(binary, staging / "openretouch")
         shutil.copy2(args.upscale_worker.resolve(strict=True), staging / "openretouch-upscale")
-        for name in SUPPORT_FILES:
-            destination = staging / name
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(ROOT / name, destination)
+        copy_support_files(SUPPORT_FILES, staging)
         for name in DISTRIBUTION_FILES:
             shutil.copy2(ROOT / name, staging / name)
         collect_licenses(metadata["packages"], staging / "licenses")
         collect_licenses(worker_metadata["packages"], staging / "licenses")
         for flavor in (system, f"{system}-homebrew") if system == "macos-arm64" else (system,):
             if flavor.endswith("-homebrew"):
-                for name in HOMEBREW_DIRS:
-                    shutil.copytree(ROOT / name, staging / name, dirs_exist_ok=True,
-                                    ignore=shutil.ignore_patterns("__pycache__"))
+                copy_support_files(tracked.difference(SUPPORT_FILES), staging)
             archive = args.output / f"openretouch-{version}-{flavor}.tar.gz"
             with tarfile.open(archive, "x:gz") as tar:
                 for path in sorted(staging.iterdir()):
