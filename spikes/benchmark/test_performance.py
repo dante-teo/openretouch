@@ -32,63 +32,51 @@ class ReplayTests(unittest.TestCase):
         self.directory = Path(temporary.name)
         self.source = self.directory / "source.jpg"
 
-    def executable(self, body):
-        executable = self.directory / "cli"
-        executable.write_text(f"#!{sys.executable}\n" + body)
-        executable.chmod(0o700)
-        return executable
+    def test_failed_command_measurements(self):
+        for name, body, exception, message, timeout in (
+            ("malformed receipt", "print('not a receipt')", ValueError, "malformed JSON", 5),
+            ("timeout", "import signal; signal.signal(signal.SIGALRM, signal.SIG_DFL); signal.alarm(5); signal.pause()", TimeoutError, "exceeded", .1),
+            ("signal", "import os, signal; os.kill(os.getpid(), signal.SIGTERM)", RuntimeError,
+             "interrupted by signal", 5),
+        ):
+            with self.subTest(command=name):
+                executable = self.directory / (name + "-cli")
+                executable.write_text(f"#!{sys.executable}\n{body}\n")
+                executable.chmod(0o700)
+                replay = Replay(executable, self.directory / name, timeout)
+                with self.assertRaisesRegex(exception, message):
+                    replay.call("first", "doctor")
+                event = json.loads((replay.directory / "measurements.json").read_text())["first"]
+                self.assertEqual(event["status"], "failed")
+                if name == "timeout":
+                    self.assertLess(event["wall_seconds"], 5)
+                elif name == "signal":
+                    self.assertLess(event["exit_status"], 0)
+                else:
+                    self.assertEqual(event["exit_status"], 0)
 
-    def run_failure(self, body, expected, exception=RuntimeError, timeout=5):
-        replay = Replay(self.executable(body), self.directory / "run", timeout)
-        with self.assertRaisesRegex(exception, expected):
-            replay.call("first", "doctor")
-        return json.loads((replay.directory / "measurements.json").read_text())["first"]
-
-    def test_malformed_json_does_not_pass_a_successful_exit(self):
-        event = self.run_failure("print('not a receipt')\n", "malformed JSON", ValueError)
-        self.assertEqual(event["exit_status"], 0)
-        self.assertEqual(event["status"], "failed")
-
-    def test_timeout_and_signal_interruption_are_failed_phases(self):
-        timed = self.run_failure("import time\ntime.sleep(100)\n", "exceeded", TimeoutError, .1)
-        self.assertLess(timed["wall_seconds"], 5)
-        self.assertEqual(timed["status"], "failed")
-        with tempfile.TemporaryDirectory() as directory:
-            self.directory = Path(directory)
-            event = self.run_failure("import os, signal\nos.kill(os.getpid(), signal.SIGTERM)\n",
-                                     "interrupted by signal")
-        self.assertEqual(event["status"], "failed")
-        self.assertLess(event["exit_status"], 0)
-
-    def test_invalid_output_fails_despite_success_receipt(self):
-        for contents in (None, b"invalid image"):
-            with self.subTest(contents=contents):
-                replay = Replay("unused", self.directory / str(contents))
-                path = replay.directory / "image.png"
-                if contents:
+    def test_invalid_artifact_fails_despite_success_receipt(self):
+        for defect, icc, contents, message in (
+            ("missing image", False, None, "No such file"),
+            ("malformed image", False, b"invalid image", "cannot identify image"),
+            ("missing profile", True, None, "missing its embedded profile"),
+            ("malformed profile", True, b"invalid ICC", "invalid embedded profile"),
+        ):
+            with self.subTest(defect=defect):
+                replay = Replay("unused", self.directory / defect)
+                path = replay.directory / ("icc.tif" if icc else "image.png")
+                artifact = {"path": str(path), "width": 2, "height": 2}
+                if icc:
+                    Image.new("RGB", (2, 2)).save(path, icc_profile=contents)
+                    artifact["icc_blake3"] = "a" * 64
+                elif contents is not None:
                     path.write_bytes(contents)
-                job = {"status": "succeeded", "artifact": {"path": str(path), "width": 2, "height": 2},
-                       "plan": {"kind": {"target": {"photo_id": PHOTO["id"], "revision_id": REVISION}}}}
-                replay.events["image"] = {"status": "evaluated"}
-                with patch.object(replay, "call", return_value=job), self.assertRaises(RuntimeError):
-                    replay.output("image", ("export",), PHOTO, REVISION, path)
-                self.assertEqual(replay.events["image"]["status"], "failed")
-
-    def test_icc_output_requires_valid_embedded_profile(self):
-        for embedded in (None, b"invalid ICC"):
-            with self.subTest(embedded=embedded):
-                replay = Replay("unused", self.directory / str(embedded))
-                path = replay.directory / "icc.tif"
-                Image.new("RGB", (2, 2)).save(path, icc_profile=embedded)
-                job = {"status": "succeeded",
-                       "artifact": {
-                           "path": str(path), "width": 2, "height": 2, "icc_blake3": "a" * 64,
-                       },
-                       "plan": {"kind": {"target": {"photo_id": PHOTO["id"], "revision_id": REVISION}}}}
-                replay.events["full-icc"] = {"status": "evaluated"}
-                with patch.object(replay, "call", return_value=job), self.assertRaisesRegex(RuntimeError, "profile"):
-                    replay.output("full-icc", ("export",), PHOTO, REVISION, path, icc=True)
-                self.assertEqual(replay.events["full-icc"]["status"], "failed")
+                target = {"photo_id": PHOTO["id"], "revision_id": REVISION}
+                job = {"status": "succeeded", "artifact": artifact, "plan": {"kind": {"target": target}}}
+                replay.events["export"] = {"status": "evaluated"}
+                with patch.object(replay, "call", return_value=job), self.assertRaisesRegex(RuntimeError, message):
+                    replay.output("export", ("export",), PHOTO, REVISION, path, icc=icc)
+                self.assertEqual(replay.events["export"]["status"], "failed")
 
     def test_contact_parity_uses_mapped_pixels_rather_than_per_project_caption(self):
         artifact = {"mappings": [{"artifact": {"x": 1, "y": 0, "width": 2, "height": 2}}]}

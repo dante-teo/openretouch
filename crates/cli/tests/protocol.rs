@@ -5,10 +5,13 @@ use serde_json::json;
 use std::fs;
 
 #[test]
-fn skill_show_prints_the_installable_skill_without_writing_files() {
+fn skill_show_matches_repeatable_install_in_the_current_directory() {
     let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().canonicalize().unwrap();
+    let project = root.join("working folder");
+    fs::create_dir(&project).unwrap();
     let mut command = cli();
-    command.current_dir(folder.path()).args(["skill", "show"]);
+    command.current_dir(&project).args(["skill", "show"]);
 
     let output = command.output().unwrap();
     assert!(output.status.success());
@@ -19,31 +22,10 @@ fn skill_show_prints_the_installable_skill_without_writing_files() {
     let response = decode(command.arg("--json").output().unwrap(), 0);
     assert_eq!(response["result"]["kind"], "skill");
     assert_eq!(response["result"]["data"], markdown);
-    assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 0);
+    assert_eq!(fs::read_dir(&project).unwrap().count(), 0);
 
-    decode(
-        cli()
-            .current_dir(folder.path())
-            .args(["--json", "skill", "install"])
-            .output()
-            .unwrap(),
-        0,
-    );
-    let destination = folder
-        .path()
-        .join(".agents/skills/photo-retoucher/SKILL.md");
-    assert_eq!(markdown, fs::read_to_string(destination).unwrap());
-}
-
-#[test]
-fn skill_install_writes_discovery_in_the_current_directory() {
-    let folder = tempfile::tempdir().unwrap();
-    let root = folder.path().canonicalize().unwrap();
-    let project = root.join("working folder");
-    fs::create_dir(&project).unwrap();
     let destination = project.join(".agents/skills/photo-retoucher/SKILL.md");
     let index = ok(&project.join("unused.json"), &["capabilities"]);
-    let mut first_install = None;
 
     for _ in 0..2 {
         let response = decode(
@@ -56,21 +38,19 @@ fn skill_install_writes_discovery_in_the_current_directory() {
         );
         assert_eq!(response["result"]["kind"], "saved_path");
         assert_eq!(response["result"]["data"], as_path(&destination));
-        let contents = fs::read_to_string(&destination).unwrap();
-        assert!(contents.starts_with("---\nname: photo-retoucher\ndescription: "));
-        assert!(contents.contains("\n# Photo Retoucher\n\n```sh\nopenretouch --help\n"));
-        assert!(contents.contains("\n```\n\n## Projects\n"));
-        assert!(contents.contains("## Migrating a legacy .orp folder"));
-        for shortcut in ["category_query", "schema_query"] {
-            let query = index[shortcut].as_str().unwrap();
-            assert!(
-                contents
-                    .lines()
-                    .any(|line| line == format!("openretouch {query}"))
-            );
-        }
-        let first = first_install.get_or_insert_with(|| contents.clone());
-        assert_eq!(&contents, first);
+        assert_eq!(fs::read_to_string(&destination).unwrap(), markdown);
+    }
+    assert!(markdown.starts_with("---\nname: photo-retoucher\ndescription: "));
+    assert!(markdown.contains("\n# Photo Retoucher\n\n```sh\nopenretouch --help\n"));
+    assert!(markdown.contains("\n```\n\n## Projects\n"));
+    assert!(markdown.contains("## Migrating a legacy .orp folder"));
+    for shortcut in ["category_query", "schema_query"] {
+        let query = index[shortcut].as_str().unwrap();
+        assert!(
+            markdown
+                .lines()
+                .any(|line| line == format!("openretouch {query}"))
+        );
     }
     assert!(!root.join(".agents").exists());
 }
@@ -119,29 +99,6 @@ fn skill_install_rejects_a_symlinked_agent_directory() {
 }
 
 #[test]
-fn scoped_schema_keeps_reachable_definitions_and_omits_unrequested_variants() {
-    let dir = tempfile::tempdir().unwrap();
-    let project = dir.path().join("unused.json");
-    let full = ok(&project, &["schema", "photographic"]);
-    let single = ok(&project, &["schema", "photographic", "--variant", "curve"]);
-    assert_eq!(single["oneOf"].as_array().unwrap().len(), 1);
-    assert_eq!(
-        single["oneOf"][0]["properties"]["operator"]["const"],
-        "curve"
-    );
-    assert!(single["$defs"]["CurvePoint"].is_object());
-    assert!(full["oneOf"].as_array().unwrap().len() > 1);
-    assert!(single.to_string().len() * 2 < full.to_string().len());
-    let available = ok(&project, &["capabilities", "--category", "regions"]);
-    assert!(
-        available["details"]["regions"]
-            .as_array()
-            .unwrap()
-            .contains(&json!("neck"))
-    );
-}
-
-#[test]
 fn json_help_version_and_parse_errors_use_one_envelope() {
     for (arguments, kind) in [
         (vec!["--help", "--json"], "help"),
@@ -172,45 +129,69 @@ fn capability_categories_advertise_working_commands_and_schemas() {
     let directory = tempfile::tempdir().unwrap();
     let project = directory.path().join("unused.json");
     let index = ok(&project, &["capabilities"]);
-    for category in index["categories"].as_array().unwrap() {
-        let category = category.as_str().unwrap();
-        let report = ok(&project, &["capabilities", "--category", category]);
-        assert_eq!(report["category"], category);
-
-        for workflow in report["workflows"].as_array().unwrap() {
-            let workflow = workflow.as_str().unwrap();
-            let help = cli()
-                .args(workflow.split_whitespace())
-                .args(["--help", "--json"])
-                .output()
-                .unwrap();
-            let envelope = decode(help, 0);
-            assert_eq!(envelope["result"]["kind"], "help", "{workflow}");
-        }
-
-        for contract in report["schemas"].as_array().unwrap() {
-            let contract = contract.as_str().unwrap();
-            let schema = ok(&project, &["schema", contract]);
-            assert!(schema["$schema"].is_string(), "{contract}");
-        }
-    }
-}
-
-#[test]
-fn advertised_top_level_commands_have_json_help() {
-    let report = decode(
+    let details = decode(
         cli()
+            .current_dir(directory.path())
             .args(["capabilities", "--details", "--json"])
             .output()
             .unwrap(),
         0,
     );
-    for command in report["result"]["data"]["commands"].as_array().unwrap() {
-        let command = command.as_str().unwrap();
-        let response = decode(
-            cli().args([command, "--help", "--json"]).output().unwrap(),
-            0,
-        );
-        assert_eq!(response["result"]["kind"], "help", "{command}");
+    let mut help = std::collections::BTreeSet::new();
+    let mut schemas = std::collections::BTreeSet::new();
+    for command in details["result"]["data"]["commands"].as_array().unwrap() {
+        help.insert(vec![command.as_str().unwrap().to_owned()]);
+    }
+    let categories = index["categories"].as_array().unwrap();
+    assert!(categories.contains(&json!("regions")));
+    for category in categories {
+        let category = category.as_str().unwrap();
+        let report = ok(&project, &["capabilities", "--category", category]);
+        assert_eq!(report["category"], category);
+        if category == "regions" {
+            assert!(
+                report["details"]["regions"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("neck"))
+            );
+        }
+        for workflow in report["workflows"].as_array().unwrap() {
+            help.insert(
+                workflow
+                    .as_str()
+                    .unwrap()
+                    .split_whitespace()
+                    .map(str::to_owned)
+                    .collect(),
+            );
+        }
+        for contract in report["schemas"].as_array().unwrap() {
+            schemas.insert(contract.as_str().unwrap().to_owned());
+        }
+    }
+    for command in help {
+        let output = cli()
+            .args(&command)
+            .args(["--help", "--json"])
+            .output()
+            .unwrap();
+        assert_eq!(decode(output, 0)["result"]["kind"], "help", "{command:?}");
+    }
+    assert!(schemas.contains("photographic"));
+    for contract in schemas {
+        let full = ok(&project, &["schema", &contract]);
+        assert!(full["$schema"].is_string(), "{contract}");
+        if contract == "photographic" {
+            let single = ok(&project, &["schema", "photographic", "--variant", "curve"]);
+            assert_eq!(single["oneOf"].as_array().unwrap().len(), 1);
+            assert_eq!(
+                single["oneOf"][0]["properties"]["operator"]["const"],
+                "curve"
+            );
+            assert!(single["$defs"]["CurvePoint"].is_object());
+            assert!(full["oneOf"].as_array().unwrap().len() > 1);
+            assert!(single.to_string().len() * 2 < full.to_string().len());
+        }
     }
 }

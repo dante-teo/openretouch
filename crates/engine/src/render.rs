@@ -1634,7 +1634,7 @@ mod tests {
     }
 
     #[test]
-    fn fused_transforms_ignore_an_older_individually_resampled_prefix() {
+    fn fused_rotations_ignore_resampled_prefix_and_survive_no_op_edits() {
         let (_dir, mut project, photo) = fixture();
         let first = project
             .edit(&photo.short_id, rotate(17.0), None, None)
@@ -1643,10 +1643,10 @@ mod tests {
             .render_target(&target(&photo, first.id), None, None)
             .unwrap()
             .0;
-        let second = project
+        let fused = project
             .edit(&photo.short_id, rotate(-11.0), Some(first.id), None)
             .unwrap();
-        let stages = stages(&photo, &second.graph).unwrap();
+        let stages = stages(&photo, &fused.graph).unwrap();
         let cache = project.cache_root().join("cache-v1");
         assert!(cached(&cache, &stages[1]).is_some());
         let final_stage = &stages[2];
@@ -1659,29 +1659,18 @@ mod tests {
         )
         .unwrap();
         let with_prefix = project
-            .render_target(&target(&photo, second.id), None, None)
+            .render_target(&target(&photo, fused.id), None, None)
             .unwrap()
             .0;
-        fs::remove_dir_all(cache).unwrap();
+        fs::remove_dir_all(&cache).unwrap();
         let cold = project
-            .render_target(&target(&photo, second.id), None, None)
+            .render_target(&target(&photo, fused.id), None, None)
             .unwrap()
             .0;
         assert_eq!(with_prefix.pixels, cold.pixels);
         assert_ne!(resampled_twice.pixels, cold.pixels);
-    }
-
-    #[test]
-    fn disabled_and_neutral_edits_preserve_fused_pixels_on_cold_and_warm_renders() {
-        let (_dir, mut project, photo) = fixture();
+        let expected = cold.pixels;
         let id = &photo.short_id;
-        project.edit(id, rotate(17.0), None, None).unwrap();
-        let fused = project.edit(id, rotate(-11.0), None, None).unwrap();
-        let expected = project
-            .render_target(&target(&photo, fused.id), None, None)
-            .unwrap()
-            .0
-            .pixels;
         let insert_exposure = |ev| Edit::Add {
             adjustment: Adjustment::Exposure { ev },
             strength: 1.0,
@@ -1702,7 +1691,6 @@ mod tests {
                 None,
             )
             .unwrap();
-        let cache = project.cache_root().join("cache-v1");
         let render = |revision| {
             project
                 .render_target(&target(&photo, revision), None, None)
@@ -1710,10 +1698,10 @@ mod tests {
                 .0
                 .pixels
         };
-        for revision in [neutral.id, disabled.id] {
-            assert_eq!(render(revision), expected);
+        for (case, revision) in [("neutral", neutral.id), ("disabled", disabled.id)] {
+            assert_eq!(render(revision), expected, "{case} warm");
             fs::remove_dir_all(&cache).unwrap();
-            assert_eq!(render(revision), expected);
+            assert_eq!(render(revision), expected, "{case} cold");
             assert_eq!(render(fused.id), expected);
         }
     }
