@@ -153,3 +153,5 @@ See the [development and release guide](docs/development.md) to run tests locall
 If OpenRetouch fits your workflow, [star the project on GitHub](https://github.com/dante-teo/openretouch). If you hit a rough edge, share the command, `openretouch --version`, and a sample you can safely share. [Open an issue](https://github.com/dante-teo/openretouch/issues)
 
 OpenRetouch is released under the MIT license. [License](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.md)
+
+With stable Rust and the [pinned Python 3.12 environment](docs/development.md#unit-and-integration-tests), run `bash spikes/test.sh` for the offline-capable PR suite. Focus with `cargo test --locked -p openretouch --test protocol`. Use `bash spikes/test.sh integration` or `bash spikes/test.sh e2e` for daily regressions; performance replay runs weekly. All tiers support manual CI runs.

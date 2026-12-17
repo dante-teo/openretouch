@@ -115,6 +115,7 @@ mod tests {
     const WATCHDOG: Duration = Duration::from_secs(60);
 
     #[test]
+    #[ignore = "integration: native process groups"]
     fn captures_both_streams() {
         let output = capture(
             Command::new("sh").args(["-c", "printf out; printf err >&2"]),
@@ -130,12 +131,14 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "integration: native process groups"]
     fn stops_native_work_when_canceled() {
         let error = stop_blocked_worker(true);
         assert_eq!(error.code, ErrorCode::Canceled, "{error}");
     }
 
     #[test]
+    #[ignore = "integration: native process groups"]
     fn stops_at_controlled_deadline() {
         let error = stop_blocked_worker(false);
         assert_eq!(error.code, ErrorCode::Unsupported, "{error}");
@@ -241,6 +244,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "integration: native process groups"]
     fn stops_on_excess_output() {
         let overflow = capture(
             Command::new("sh").args(["-c", "printf '%0160d' 0"]),

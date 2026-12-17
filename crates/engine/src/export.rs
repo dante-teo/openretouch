@@ -1413,6 +1413,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "integration: export pipeline"]
     fn tiff_metadata_read_and_verification_do_not_read_the_full_file() {
         use std::io::{self, Read, SeekFrom};
 
@@ -1500,6 +1501,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "integration: export pipeline"]
     fn exports_reopen_with_verified_gps_policy_metadata_dimensions_and_profiles() {
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("source.png");

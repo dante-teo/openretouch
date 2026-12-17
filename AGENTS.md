@@ -17,3 +17,13 @@ validation. Never retry a failed test to count a pass. On a hang, isolate the
 case, identify the missing state transition, and reap the owned process group
 before removing its files. Test deadlines with a controlled clock or observer,
 not a machine-speed assertion. Keep real-photo and model benchmarks optional.
+
+Use stable Rust and the pinned Python 3.12 environment in `docs/development.md`.
+Focus on one target/case while editing, then run `bash spikes/test.sh` for
+routine PR/main verification. Don't add full discovery alongside it. Give
+new behavior one lowest-cost owner; prefer representative boundaries over
+repeated happy paths. Reserve ignored Rust tests and Python `integration = True`
+for daily `bash spikes/test.sh integration`, full CLI workflows for daily
+`bash spikes/test.sh e2e`, and timing comparisons for weekly `performance`.
+Use manual CI or run expensive tiers locally only when directly relevant,
+requested or diagnosing a failure. Release packaging remains manual-only.

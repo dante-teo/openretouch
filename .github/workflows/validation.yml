@@ -51,7 +51,14 @@ jobs:
           key: tests-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock', 'crates/vision/Cargo.lock') }}
           restore-keys: |
             tests-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.version }}-
-      - run: cargo test --workspace --locked --tests
-      - run: cargo test --manifest-path crates/vision/Cargo.toml --no-default-features --bin openretouch-upscale --locked
       - run: python3 -m pip install -r spikes/benchmark/requirements.txt
-      - run: python3 -m unittest discover -s spikes/benchmark -p 'test_*.py'
+      - name: Formatting and static checks
+        run: |
+          cargo fmt --all --check
+          cargo fmt --manifest-path crates/vision/Cargo.toml --check
+          cargo clippy --locked --workspace --tests -- -D warnings
+          cargo clippy --manifest-path crates/vision/Cargo.toml --locked --no-default-features --bin openretouch-upscale --tests -- -D warnings
+          python3 -m compileall -q spikes
+          python3 spikes/check-doc-links.py
+          bash spikes/test-ci-guards.sh
+      - run: bash spikes/test.sh

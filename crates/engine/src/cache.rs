@@ -358,6 +358,7 @@ mod disk {
         use super::*;
 
         #[test]
+        #[ignore = "integration: platform disk cache"]
         fn rotation_evicts_oldest_across_cache_categories() {
             let cache = tempfile::tempdir().unwrap();
             let first = cache.path().join(RENDER_CACHE).join("a".repeat(64));

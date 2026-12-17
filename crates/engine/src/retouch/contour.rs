@@ -705,6 +705,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "integration: exposure repair report renders the edited prefix"]
     fn mapped_recipe_qualifies_and_reuses_a_face_slot_and_rejects_missing_or_foreign_mappings() {
         use crate::{
             AnalysisTiming, ExecutionProvider, ImportMode, MaskStage, MissingRegionPolicy, Preset,

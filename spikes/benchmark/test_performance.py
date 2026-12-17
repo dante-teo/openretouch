@@ -62,12 +62,16 @@ def revision(revision_id, parent, ids, strength):
     }}
 
 
-class ReplayTests(unittest.TestCase):
+class ReplayFixture(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.directory = Path(temporary.name)
         self.source = self.directory / "source.jpg"
+
+
+class ProcessReplayTests(ReplayFixture):
+    integration = True
 
     def executable(self, body):
         executable = self.directory / "cli"
@@ -138,13 +142,6 @@ class ReplayTests(unittest.TestCase):
         self.assertEqual(replay.events["completed"]["exit_status"], 0)
         self.assertEqual(replay.events["completed"]["status"], "evaluated")
 
-    def test_await_exited_handles_delayed_wait_status(self):
-        observations = iter((False, False, True))
-        pauses = []
-        await_exited(123, lambda pid: next(observations), pauses.append, clock=lambda: sum(pauses))
-        self.assertEqual(len(pauses), 2)
-        self.assertEqual(list(observations), [])
-
     def test_registration_after_exit(self):
         replay = receipt = {"schema_version": 1, "status": "ok", "result": {"kind": "info", "data": "done"}}
         replay = Replay(self.executable(f"print({json.dumps(receipt)!r})"), self.directory / "run")
@@ -162,6 +159,15 @@ class ReplayTests(unittest.TestCase):
                                  "interrupted by signal")
         self.assertEqual(event["status"], "failed")
         self.assertEqual(event["exit_status"], -signal.SIGTERM)
+
+
+class ReplayTests(ReplayFixture):
+    def test_await_exited_handles_delayed_wait_status(self):
+        observations = iter((False, False, True))
+        pauses = []
+        await_exited(123, lambda pid: next(observations), pauses.append, clock=lambda: sum(pauses))
+        self.assertEqual(len(pauses), 2)
+        self.assertEqual(list(observations), [])
 
     def test_cache_is_owned_by_each_replay(self):
         sentinel = self.directory / "inherited" / "cache-v1" / "entry"

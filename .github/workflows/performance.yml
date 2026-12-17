@@ -1,0 +1,76 @@
+name: Performance replay
+on:
+  schedule:
+    - cron: '41 7 * * 0'
+  workflow_dispatch:
+    inputs:
+      baseline:
+        description: Full ancestor commit SHA (blank uses the pinned reference)
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  select:
+    runs-on: ubuntu-24.04
+    outputs:
+      run: ${{ steps.check.outputs.result }}
+    steps:
+      # The scheduled reference is versioned with HEAD, so SHA identifies the pair.
+      - id: check
+        uses: actions/github-script@v7
+        with:
+          script: |
+            if (context.eventName === 'workflow_dispatch') return true
+            const {data} = await github.rest.actions.listWorkflowRuns({
+              ...context.repo, workflow_id: 'performance.yml', event: 'schedule',
+              head_sha: context.sha, status: 'success', per_page: 1
+            })
+            return data.workflow_runs.length === 0
+  replay:
+    needs: select
+    if: needs.select.outputs.run == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: pair
+        env:
+          REFERENCE: ${{ inputs.baseline }}
+        run: bash spikes/replay-reference.sh "$REFERENCE" | tee "$RUNNER_TEMP/commits.txt" >> "$GITHUB_OUTPUT"
+        shell: bash
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: spikes/benchmark/requirements.txt
+      - run: python3 -m pip install -r spikes/benchmark/requirements.txt
+      - name: Build reference and candidate independently
+        shell: bash
+        run: |
+          rustup default stable
+          parent="$RUNNER_TEMP/parent"
+          mkdir "$parent"
+          git archive "${{ steps.pair.outputs.baseline }}" | tar -x -C "$parent"
+          (cd "$parent" && cargo build --locked --release -p openretouch)
+          cargo build --locked --release -p openretouch
+      - name: Rotating paired trials
+        run: |
+          bash spikes/test.sh performance --case people-24mp.jpg --fetch \
+            --fixtures "$RUNNER_TEMP/fixtures" --output "$RUNNER_TEMP/replay" \
+            --baseline "$RUNNER_TEMP/parent/target/release/openretouch" \
+            --cli target/release/openretouch --warmups 1 --runs 3 --require-output-parity
+          test -s "$RUNNER_TEMP/replay/results.json"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && steps.pair.outcome == 'success' }}
+        with:
+          name: replay-results
+          path: |
+            ${{ runner.temp }}/replay/results.json
+            ${{ runner.temp }}/commits.txt
+          if-no-files-found: error

@@ -1,13 +1,16 @@
 """Tests for diagnostic comparison and required-suite failure."""
 
+from contextlib import chdir, redirect_stdout
 from copy import deepcopy
 import hashlib
+from io import StringIO
 import json
 from pathlib import Path
-import subprocess
+import runpy
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from benchlib import CASES as HISTORICAL_CASES, CURRENT_CASES as CASES, CORPUS, HERE, metric
 from benchmark import case_record
@@ -55,14 +58,18 @@ class RequiredSuiteTests(unittest.TestCase):
             directory = Path(temporary)
             path = directory / "candidate.json"
             path.write_text(json.dumps(candidate))
-            common = [sys.executable, str(HERE / "benchmark.py"), "compare", str(path)]
-            diagnostic = subprocess.run(common + ["--output", str(directory / "diagnostic.json")],
-                                        capture_output=True, text=True, timeout=60, cwd=directory)
-            self.assertEqual(diagnostic.returncode, 0, diagnostic)
+
+            def compare(output, *options):
+                script = str(HERE / "benchmark.py")
+                argv = [script, "compare", str(path), *options, "--output", str(output)]
+                with (chdir(directory), patch.object(sys, "argv", argv), redirect_stdout(StringIO()),
+                      self.assertRaises(SystemExit) as exit_status):
+                    runpy.run_path(script, run_name="__main__")
+                return exit_status.exception.code
+
+            self.assertEqual(compare(directory / "diagnostic.json"), 0)
             required_path = directory / "required.json"
-            required = subprocess.run(common + ["--required-suite", "core", "--output", str(required_path)],
-                                      capture_output=True, text=True, timeout=60, cwd=directory)
-            self.assertEqual(required.returncode, 1, required)
+            self.assertEqual(compare(required_path, "--required-suite", "core"), 1)
             qualification = json.loads(required_path.read_text())["qualification"]
             self.assertEqual(qualification["status"], "failed")
             self.assertTrue(any("fixture" in issue for issue in qualification["issues"]))

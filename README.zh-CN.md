@@ -151,3 +151,5 @@ openretouch --project edit.json export "$photo_id" -o final.jpg
 如果 OpenRetouch 适合你的工作流，欢迎[在 GitHub 上点个 Star](https://github.com/dante-teo/openretouch)。遇到问题时，请附上用过的命令、`openretouch --version` 的输出，以及方便公开的样例。[提交 Issue](https://github.com/dante-teo/openretouch/issues)
 
 OpenRetouch 采用 MIT 许可证。[许可证](LICENSE) · [第三方声明](THIRD_PARTY_NOTICES.md)
+
+使用稳定版 Rust 和[固定依赖的 Python 3.12 环境](docs/development.md#unit-and-integration-tests)，运行 `bash spikes/test.sh` 即可执行支持离线运行的 PR 快速测试。用 `cargo test --locked -p openretouch --test protocol` 单测协议。每日回归使用 `bash spikes/test.sh integration` 和 `bash spikes/test.sh e2e`，性能回放每周运行。各层均可手动触发 CI。

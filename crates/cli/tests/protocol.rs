@@ -1,8 +1,7 @@
 mod common;
 use common::BoundedOutput;
 
-use common::{as_path, cli, decode, ok};
-use serde_json::json;
+use common::{as_path, cli, decode, invoke, ok};
 use std::fs;
 
 #[test]
@@ -79,6 +78,7 @@ fn skill_install_for_claude_preserves_a_custom_skill_until_forced() {
 
 #[cfg(unix)]
 #[test]
+#[ignore = "integration: Unix symlinks"]
 fn skill_install_rejects_a_symlinked_agent_directory() {
     let project = tempfile::tempdir().unwrap();
     let external = tempfile::tempdir().unwrap();
@@ -126,72 +126,21 @@ fn json_help_version_and_parse_errors_use_one_envelope() {
 }
 
 #[test]
-fn capability_categories_advertise_working_commands_and_schemas() {
-    let directory = tempfile::tempdir().unwrap();
-    let project = directory.path().join("unused.json");
-    let index = ok(&project, &["capabilities"]);
-    let details = decode(
-        cli(directory.path())
-            .args(["capabilities", "--details", "--json"])
-            .bounded_output()
-            .unwrap(),
-        0,
-    );
-    let mut help = std::collections::BTreeSet::new();
-    let mut schemas = std::collections::BTreeSet::new();
-    for command in details["result"]["data"]["commands"].as_array().unwrap() {
-        help.insert(vec![command.as_str().unwrap().to_owned()]);
-    }
-    let categories = index["categories"].as_array().unwrap();
-    assert!(categories.contains(&json!("regions")));
-    for category in categories {
-        let category = category.as_str().unwrap();
-        let report = ok(&project, &["capabilities", "--category", category]);
-        assert_eq!(report["category"], category);
-        if category == "regions" {
-            assert!(
-                report["details"]["regions"]
-                    .as_array()
-                    .unwrap()
-                    .contains(&json!("neck"))
-            );
-        }
-        for workflow in report["workflows"].as_array().unwrap() {
-            help.insert(
-                workflow
-                    .as_str()
-                    .unwrap()
-                    .split_whitespace()
-                    .map(str::to_owned)
-                    .collect(),
-            );
-        }
-        for contract in report["schemas"].as_array().unwrap() {
-            schemas.insert(contract.as_str().unwrap().to_owned());
-        }
-    }
-    for command in help {
-        let output = cli(directory.path())
-            .args(&command)
-            .args(["--help", "--json"])
-            .bounded_output()
-            .unwrap();
-        assert_eq!(decode(output, 0)["result"]["kind"], "help", "{command:?}");
-    }
-    assert!(schemas.contains("photographic"));
-    for contract in schemas {
-        let full = ok(&project, &["schema", &contract]);
-        assert!(full["$schema"].is_string(), "{contract}");
-        if contract == "photographic" {
-            let single = ok(&project, &["schema", "photographic", "--variant", "curve"]);
-            assert_eq!(single["oneOf"].as_array().unwrap().len(), 1);
-            assert_eq!(
-                single["oneOf"][0]["properties"]["operator"]["const"],
-                "curve"
-            );
-            assert!(single["$defs"]["CurvePoint"].is_object());
-            assert!(full["oneOf"].as_array().unwrap().len() > 1);
-            assert!(single.to_string().len() * 2 < full.to_string().len());
-        }
-    }
+fn hdr_png_signaling_cannot_enter_the_sdr_pipeline() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("hdr.png");
+    image::RgbImage::from_pixel(4, 3, image::Rgb([80, 100, 160]))
+        .save(&target)
+        .unwrap();
+    let mut png = fs::read(&target).unwrap();
+    let cicp = [
+        0, 0, 0, 4, b'c', b'I', b'C', b'P', 9, 16, 0, 1, 77, 35, 35, 254,
+    ];
+    png.splice(33..33, cicp);
+    fs::write(&target, png).unwrap();
+    let project = dir.path().join("hdr.json");
+    ok(&project, &["project", "create"]);
+    let rejected = invoke(&project, &["import", as_path(&target)], 5);
+    assert_eq!(rejected["error"]["code"], "unsupported");
+    assert_eq!(ok(&project, &["project", "info"])["photos"], 0);
 }

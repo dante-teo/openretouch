@@ -8,24 +8,85 @@ skip automatic validation. A newer run cancels an older one for the same
 pull request or branch. To test a branch before opening a pull request,
 run **Core validation** manually in GitHub Actions.
 
-For Mac coverage, run the same tests from the repository root with stable
-Rust and Python 3.12. The second Cargo command tests the upscaler in its
-separate workspace without downloading the optional vision models.
+Use stable Rust (including rustfmt and Clippy) and Python 3.12 on Linux
+x86-64 or Apple Silicon. From the checkout root:
 
 ```bash
-export CARGO_INCREMENTAL=0 CARGO_TARGET_DIR="$PWD/target"
-export CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2 RAYON_NUM_THREADS=2
-export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1
-cargo test --workspace --locked --tests
-CARGO_TARGET_DIR="$PWD/target" cargo test --manifest-path crates/vision/Cargo.toml \
-  --no-default-features --bin openretouch-upscale --locked
 python3.12 -m venv target/test-env
 source target/test-env/bin/activate
 python3 -m pip install -r spikes/benchmark/requirements.txt
-python3 -m unittest discover -s spikes/benchmark -p 'test_*.py'
+bash spikes/test.sh
 ```
 
-### Test consolidation assessment
+The default runs locked workspace tests, model-free upscale in the separate
+vision workspace and fast Python cases once. After dependencies are cached,
+use `CARGO_NET_OFFLINE=true bash spikes/test.sh`. No service, model, media tool
+or release build is needed. Core also checks both workspaces with rustfmt and
+Clippy (type checking included), compiles Python, checks documentation links and tests CI guards with
+`bash spikes/test-ci-guards.sh` (offline substitutes).
+The script defaults Cargo/test/Rayon workers to two and numeric libraries to
+one for functional tests. Set `CARGO_INCREMENTAL=0` for CI comparisons.
+
+```bash
+# Focus first; use -- --list to find exact Rust names.
+cargo test --locked -p openretouch --test protocol json_help_version_and_parse_errors_use_one_envelope -- --exact
+(cd spikes/benchmark && python3 -m unittest test_measure)
+(cd spikes/benchmark && python3 -m unittest test_qualification.RequiredSuiteTests.test_empty_report_is_diagnostic_only)
+# Inspect daily selections without executing them (Cargo still builds tests).
+bash spikes/test.sh integration --list
+bash spikes/test.sh e2e --list
+```
+
+[Functional regressions](../.github/workflows/regression.yml) runs daily at
+03:23 UTC or by suite on demand. Drop `--list` for real runs. Integration
+owns ignored Rust tests (render, filesystem and native processes) and Python
+classes marked `integration = True`; E2E owns the six `--features e2e` CLI
+workflow targets. Focus with `-- --ignored --exact` or `--features e2e --test
+TARGET NAME -- --exact` respectively. Linux runs all six; macOS repeats only project and render
+workflows for native workers, cache and publication. Both run integration
+(including pidfd vs kqueue process handling) and smoke-test private archives without
+publishing. Linux runs the portable example checker (jq); macOS adds jq and
+ImageMagick 7 workflows and tests only the analysis binary with a pinned
+LiteRT runtime (`fetch-models.sh NEW_DIRECTORY --runtime-only`), not models.
+A separate Linux `raw` job builds and caches RawTherapee 5.13, installs jq
+and runs the [nine-camera matrix](#raw-cameras) with fresh, checksummed fixtures.
+Select `raw` alone or `all` manually. Suite failures fail the run but don't
+block unrelated checks. Both extracted executables must start; the upscaler
+must reject missing arguments before loading a runtime or model.
+
+[Performance replay](../.github/workflows/performance.yml) runs Sunday 07:41 UTC
+or manually. Two release builds and repeated full-resolution exports warrant
+weekly rather than daily cost. It compares the pinned pre-optimization commit
+`f4ee0c8` (same CLI protocol and replay harness) with the candidate
+on one runner, verifies the corpus checksum and output parity, and retains
+`results.json` and `commits.txt` for timing review, not a machine-speed assertion.
+Successful scheduled pairs are skipped while in Actions history. Manual dispatch
+always replays; optionally supply `baseline` as a full lowercase ancestor SHA.
+Update the pin in `spikes/replay-reference.sh` after reviewing compatibility. To reproduce,
+provide a compatible, independently built baseline executable (not a JSON
+report), curl and the release CLI; start outside functional worker overrides:
+
+```bash
+bash spikes/test.sh performance --baseline "$BASELINE" --cli target/release/openretouch \
+  --case people-24mp.jpg --fetch --fixtures target/photos --output target/new-replay \
+  --warmups 1 --runs 3 --require-output-parity
+```
+
+The replay sets its own four Rayon workers and memory/cache budgets. Omit
+`--fetch` for preverified local inputs. Historical experiments such as
+`validate_external.py` require archived R7 and 0.13.0 binaries not supplied here;
+never substitute the candidate. Full photographic and downloaded-model qualification remain
+opt-in. RAW is daily in CI but optional locally. Run expensive tiers locally only for a
+relevant change, explicit request or failure investigation.
+
+Give new regressions one owner. Prefer a small deterministic boundary test
+with controlled substitutes; keep real codecs, processes and full workflows
+in their respective tiers. Share fixture construction, not writable state.
+Check the [inventory](task-1-test-inventory.md) for equivalent cases before
+adding permutations; retain distinct error, concurrency and integrity checks.
+See the [integrated report](task-2-ci-results.md) for current measurements.
+
+### Historical test consolidation assessment
 
 **The suite had localized duplication, not 50% redundant coverage.** Comparing
 `a46be9b` with the consolidation revision alone, Core validation discovered **181 → 171**
@@ -86,7 +147,7 @@ projects, wait for operation completion, and apply timeouts only as hang
 guards; compare performance only under comparable benchmark conditions.
 
 For a repeatability check, activate the pinned environment once and run the
-three test commands above consecutively, stopping on any failure. Repeat with
+default command above, stopping on any failure. Repeat with
 `RUST_TEST_THREADS` and `RAYON_NUM_THREADS` both set to 1, then both set to 2;
 keep build and numeric-library budgets unchanged. This varies harness and
 engine scheduling, not the explicit budgets of child-process fixtures.
@@ -119,13 +180,13 @@ test explicitly enables and checks profiling. For competing project writes,
 Spawning both processes is not a readiness signal.
 Test both completion orders without replacing the concurrent case.
 
-Check isolation with `cargo test --locked -p openretouch -- --test-threads=1`
+Check isolation with `cargo test --locked -p openretouch --features e2e -- --test-threads=1`
 and with concurrent test threads under hostile inherited settings, e.g.:
 
 ```sh
 OPENRETOUCH_CACHE_DIR=/dev/null OPENRETOUCH_RENDER_PROFILE=1 \
 OPENRETOUCH_MEMORY_MIB=0 OPENRETOUCH_UPSCALE_WORKER=/dev/null \
-cargo test --locked -p openretouch -- --test-threads=4
+cargo test --locked -p openretouch --features e2e -- --test-threads=4
 ```
 
 ### Engine and vision unit fixtures
@@ -199,7 +260,7 @@ from a previous cache. Check the cache step and the crates listed as
 
 ## Optional local checks
 
-For changes to examples or documentation, use the Python environment from
+For portable examples install jq. Use the Python environment from
 the test instructions above.
 
 ```bash
