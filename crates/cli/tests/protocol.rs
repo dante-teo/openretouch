@@ -1,4 +1,5 @@
 mod common;
+use common::BoundedOutput;
 
 use common::{as_path, cli, decode, ok};
 use serde_json::json;
@@ -10,16 +11,16 @@ fn skill_show_matches_repeatable_install_in_the_current_directory() {
     let root = folder.path().canonicalize().unwrap();
     let project = root.join("working folder");
     fs::create_dir(&project).unwrap();
-    let mut command = cli();
-    command.current_dir(&project).args(["skill", "show"]);
+    let mut command = cli(&project);
+    command.args(["skill", "show"]);
 
-    let output = command.output().unwrap();
+    let output = command.bounded_output().unwrap();
     assert!(output.status.success());
     assert!(output.stderr.is_empty());
     let markdown = String::from_utf8(output.stdout).unwrap();
     assert!(markdown.starts_with("---\nname: photo-retoucher\n"));
 
-    let response = decode(command.arg("--json").output().unwrap(), 0);
+    let response = decode(command.arg("--json").bounded_output().unwrap(), 0);
     assert_eq!(response["result"]["kind"], "skill");
     assert_eq!(response["result"]["data"], markdown);
     assert_eq!(fs::read_dir(&project).unwrap().count(), 0);
@@ -29,10 +30,9 @@ fn skill_show_matches_repeatable_install_in_the_current_directory() {
 
     for _ in 0..2 {
         let response = decode(
-            cli()
-                .current_dir(&project)
+            cli(&project)
                 .args(["--json", "skill", "install"])
-                .output()
+                .bounded_output()
                 .unwrap(),
             0,
         );
@@ -61,21 +61,19 @@ fn skill_install_for_claude_preserves_a_custom_skill_until_forced() {
     let destination = folder
         .path()
         .join(".claude/skills/photo-retoucher/SKILL.md");
-    let mut install = cli();
-    install
-        .current_dir(folder.path())
-        .args(["--json", "skill", "install", "--agent", "claude"]);
+    let mut install = cli(folder.path());
+    install.args(["--json", "skill", "install", "--agent", "claude"]);
 
-    decode(install.output().unwrap(), 0);
+    decode(install.bounded_output().unwrap(), 0);
     let generated = fs::read_to_string(&destination).unwrap();
     assert!(!folder.path().join(".agents").exists());
     fs::write(&destination, "custom skill").unwrap();
 
-    let collision = decode(install.output().unwrap(), 4);
+    let collision = decode(install.bounded_output().unwrap(), 4);
     assert_eq!(collision["error"]["code"], "output_collision");
     assert_eq!(fs::read_to_string(&destination).unwrap(), "custom skill");
 
-    decode(install.arg("--force").output().unwrap(), 0);
+    decode(install.arg("--force").bounded_output().unwrap(), 0);
     assert_eq!(fs::read_to_string(&destination).unwrap(), generated);
 }
 
@@ -87,10 +85,9 @@ fn skill_install_rejects_a_symlinked_agent_directory() {
     std::os::unix::fs::symlink(external.path(), project.path().join(".agents")).unwrap();
 
     let collision = decode(
-        cli()
-            .current_dir(project.path())
+        cli(project.path())
             .args(["--json", "skill", "install"])
-            .output()
+            .bounded_output()
             .unwrap(),
         4,
     );
@@ -100,25 +97,29 @@ fn skill_install_rejects_a_symlinked_agent_directory() {
 
 #[test]
 fn json_help_version_and_parse_errors_use_one_envelope() {
+    let dir = tempfile::tempdir().unwrap();
     for (arguments, kind) in [
         (vec!["--help", "--json"], "help"),
         (vec!["inspect", "--version", "--json"], "version"),
     ] {
-        let response = decode(cli().args(arguments).output().unwrap(), 0);
+        let response = decode(cli(dir.path()).args(arguments).bounded_output().unwrap(), 0);
         assert_eq!(response["schema_version"], 1);
         assert_eq!(response["result"]["kind"], kind);
     }
     let response = decode(
-        cli()
+        cli(dir.path())
             .args(["inspect", "absent", "--json"])
-            .output()
+            .bounded_output()
             .unwrap(),
         2,
     );
     assert_eq!(response["status"], "error");
     assert_eq!(response["error"]["code"], "invalid_argument");
 
-    let literal = cli().args(["import", "--", "--json"]).output().unwrap();
+    let literal = cli(dir.path())
+        .args(["import", "--", "--json"])
+        .bounded_output()
+        .unwrap();
     assert_eq!(literal.status.code(), Some(2));
     assert!(literal.stdout.is_empty());
     assert!(String::from_utf8_lossy(&literal.stderr).contains("provide --project"));
@@ -130,10 +131,9 @@ fn capability_categories_advertise_working_commands_and_schemas() {
     let project = directory.path().join("unused.json");
     let index = ok(&project, &["capabilities"]);
     let details = decode(
-        cli()
-            .current_dir(directory.path())
+        cli(directory.path())
             .args(["capabilities", "--details", "--json"])
-            .output()
+            .bounded_output()
             .unwrap(),
         0,
     );
@@ -171,10 +171,10 @@ fn capability_categories_advertise_working_commands_and_schemas() {
         }
     }
     for command in help {
-        let output = cli()
+        let output = cli(directory.path())
             .args(&command)
             .args(["--help", "--json"])
-            .output()
+            .bounded_output()
             .unwrap();
         assert_eq!(decode(output, 0)["result"]["kind"], "help", "{command:?}");
     }

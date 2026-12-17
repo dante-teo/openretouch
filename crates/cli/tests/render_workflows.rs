@@ -1,4 +1,5 @@
 mod common;
+use common::BoundedOutput;
 #[path = "common/orientation.rs"]
 mod orientation;
 use orientation::png_orientation;
@@ -765,7 +766,7 @@ fn per_photo_delivery_override_uses_png_alpha_and_explicit_jpeg_sampling() {
         command(&project)
             .env("OPENRETOUCH_STAGE_MIB", "0")
             .args(["export", photo, "-o", as_path(&capped)])
-            .output()
+            .bounded_output()
             .unwrap(),
         1,
     );
@@ -903,7 +904,7 @@ fn render_cache_evicts_older_entries_and_can_be_bypassed() {
             command(&project)
                 .env("OPENRETOUCH_CACHE_MIB", budget)
                 .args(["inspect", "image", photo, "-o", as_path(&dest)])
-                .output()
+                .bounded_output()
                 .unwrap(),
             0,
         );
@@ -951,7 +952,7 @@ fn inspection_preview_uses_area_filter_and_profiles_on_stderr() {
         ])
         .env("OPENRETOUCH_RENDER_PROFILE", "1")
         .env("OPENRETOUCH_CACHE_MIB", "0")
-        .output()
+        .bounded_output()
         .unwrap();
     assert!(result.status.success());
     let reply: Value = serde_json::from_slice(&result.stdout).unwrap();
@@ -1016,10 +1017,10 @@ fn upscale_modes_select_distinct_workers_and_preserve_existing_settings() {
                 .env("OPENRETOUCH_SEEDVR2_DIR", root)
                 .env("OPENRETOUCH_UPSCALE_WORKER", root)
                 .args(["export", photo, flag, value, "-o", as_path(&output)])
-                .output()
+                .bounded_output()
                 .unwrap();
-            assert!(!result.status.success());
-            let message = String::from_utf8_lossy(&result.stdout);
+            let envelope = decode(result, 5);
+            let message = as_str(&envelope["error"]["message"]);
             assert!(message.contains(key), "{message}");
             assert!(!output.exists());
         }
@@ -1090,7 +1091,8 @@ done > "$4"
             ]}),
         );
         let output = root.join("mixed.png");
-        let result = command(&project)
+        let mut export = command(&project);
+        export
             .env("OPENRETOUCH_SEEDVR2_DIR", root)
             .env("OPENRETOUCH_UPSCALE_WORKER", &worker)
             .env("OPENRETOUCH_UPSCALE_RUNTIME", &worker)
@@ -1104,11 +1106,9 @@ done > "$4"
                 "0.8",
                 "-o",
                 as_path(&output),
-            ])
-            .output()
-            .unwrap();
-        decode(result, 0);
-        let pixels = image::open(output).unwrap().to_rgb8();
+            ]);
+        decode(export.bounded_output().unwrap(), 0);
+        let pixels = image::open(&output).unwrap().to_rgb8();
         for (x, expected) in [(3, 231u8), (12, 170), (20, 170), (28, 124)] {
             assert!(
                 pixels[(x, 8)][0].abs_diff(expected) <= 2,
@@ -1116,5 +1116,90 @@ done > "$4"
                 pixels[(x, 8)]
             );
         }
+        if mode == "fast" {
+            use std::{
+                ffi::CString,
+                io::Read,
+                os::unix::{ffi::OsStrExt, fs::OpenOptionsExt},
+                time::{Duration, Instant},
+            };
+            let fifo = root.join("worker-lifetime");
+            let path = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+            let mut reader = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(fifo)
+                .unwrap();
+            fs::write(
+                &worker,
+                "#!/bin/sh\nexec 3>worker-lifetime\n: >worker-ready\nexec /bin/sleep 600\n",
+            )
+            .unwrap();
+            fs::remove_file(output).unwrap();
+            let mut child = common::Running::start(&mut export).unwrap();
+            child
+                .wait_until("upscale worker holding FIFO", |_| {
+                    root.join("worker-ready").exists()
+                })
+                .unwrap();
+            let mut byte = [0];
+            assert_eq!(
+                reader.read(&mut byte).unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+            assert_eq!(
+                child.finish(Duration::ZERO).unwrap_err().kind(),
+                std::io::ErrorKind::TimedOut
+            );
+            let start = Instant::now();
+            loop {
+                match reader.read(&mut byte) {
+                    Ok(0) => break, // All worker-side descriptors closed, including across exec.
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(
+                            start.elapsed() < Duration::from_secs(30),
+                            "worker survived CLI timeout"
+                        );
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    other => panic!("unexpected lifetime FIFO result: {other:?}"),
+                }
+            }
+        }
     }
+}
+
+#[cfg(any(target_vendor = "apple", target_os = "linux"))]
+#[test]
+fn separate_fixture_roots_keep_their_cache_and_outputs() {
+    let roots = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    let setup = |root: &Path, shade| {
+        let project = root.join("project.json");
+        let source = root.join("source.png");
+        image::RgbImage::from_pixel(12, 12, image::Rgb([shade; 3]))
+            .save(&source)
+            .unwrap();
+        ok(&project, &["project", "create"]);
+        let imported = ok(&project, &["import", as_path(&source)]);
+        ok(
+            &project,
+            &[
+                "inspect",
+                "image",
+                as_str(&imported[0]["short_id"]),
+                "-o",
+                as_path(&root.join("preview.png")),
+            ],
+        );
+        (cache_dir(&project), root.join("preview.png"))
+    };
+    let (cache_a, output_a) = setup(roots[0].path(), 24);
+    let (cache_b, output_b) = setup(roots[1].path(), 98);
+    let pixels_b = fs::read(&output_b).unwrap();
+    assert_ne!(fs::read(&output_a).unwrap(), pixels_b);
+    fs::remove_file(output_a).unwrap();
+    fs::remove_dir_all(cache_a).unwrap();
+    assert!(cache_b.is_dir());
+    assert_eq!(fs::read(output_b).unwrap(), pixels_b);
 }

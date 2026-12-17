@@ -5,6 +5,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import tempfile
 
@@ -14,8 +15,47 @@ from PIL import Image
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def cancelled(signum, frame):
+    raise SystemExit(128 + signum)
+
+
+def invoke(args, directory, env):
+    # Defer cancellation during launch until we own the new process group.
+    pending = []
+    previous = signal.signal(signal.SIGTERM, lambda sig, _: pending.append(sig))
+    try:
+        process = subprocess.Popen(args, cwd=directory, env=env, start_new_session=True,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    except BaseException:
+        signal.signal(signal.SIGTERM, previous)
+        raise
+    with process:
+        try:
+            signal.signal(signal.SIGTERM, previous)
+            if pending:
+                cancelled(pending[0], None)
+            stdout, stderr = process.communicate(timeout=180)
+        except BaseException as exc:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            stdout, stderr = process.communicate()
+            if isinstance(exc, subprocess.TimeoutExpired):
+                raise RuntimeError(
+                    f"{exc}\nstdout tail: {stdout[-2000:].decode(errors='replace')}"
+                    f"\nstderr tail: {stderr[-2000:].decode(errors='replace')}"
+                ) from exc
+            raise
+        return subprocess.CompletedProcess(args, process.returncode, stdout, stderr)
+
+
 def run(args, directory, env):
-    return subprocess.check_output(args, cwd=directory, env=env)
+    result = invoke(args, directory, env)
+    if result.returncode:
+        raise RuntimeError(f"{args} exited {result.returncode}: {result.stderr.decode(errors='replace')}"
+                           f"\n{result.stdout[-2000:].decode(errors='replace')}")
+    return result.stdout
 
 
 def selection(directory, photo, binary, env):
@@ -92,13 +132,12 @@ def reject_wrong_receipts(directory, photo, binary, env):
            "OPENRETOUCH_TEST_EVIDENCE_STARTED": str(evidence_started)}
     for field in ("photo", "revision", "step", "failed"):
         output = directory / f"invalid {field} receipt"
-        result = subprocess.run(
+        result = invoke(
             [ROOT / "examples/selection-workflow.sh", photo, output],
-            cwd=directory, env={**env, "OPENRETOUCH_TEST_RECEIPT": field},
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
+            directory, {**env, "OPENRETOUCH_TEST_RECEIPT": field},
         )
         assert result.returncode != 0, f"example accepted an invalid {field} receipt"
-        assert b"The receipt does not confirm" in result.stderr, result.stderr.decode()
+        assert b"The receipt does not confirm" in result.stderr, result
         assert not evidence_started.exists(), f"inspection started after an invalid {field} receipt"
         assert (output / "edit.json").is_file(), "receipt was not retained for inspection"
 
@@ -125,10 +164,11 @@ def main():
     parser.add_argument("binary", type=Path)
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
-    env = {**os.environ, "PATH": f"{binary.parent}{os.pathsep}{os.environ['PATH']}",
-           "OPENRETOUCH_CACHE_MIB": "0", "RAYON_NUM_THREADS": "2"}
     with tempfile.TemporaryDirectory(prefix="openretouch-examples-") as temporary:
         directory = Path(temporary)
+        env = {key: value for key, value in os.environ.items() if not key.startswith("OPENRETOUCH_")}
+        env.update(PATH=f"{binary.parent}{os.pathsep}{env['PATH']}", TMPDIR=temporary,
+                   OPENRETOUCH_CACHE_DIR=str(directory / "cache"), OPENRETOUCH_CACHE_MIB="0", RAYON_NUM_THREADS="2")
         photo = directory / "original photo.png"
         image = Image.new("RGB", (72, 48))
         image.putdata([(70 + x, 65 + y, 60 + (x + y) // 2)
@@ -143,4 +183,5 @@ def main():
 
 
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, cancelled)
     main()

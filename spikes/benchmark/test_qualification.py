@@ -57,12 +57,12 @@ class RequiredSuiteTests(unittest.TestCase):
             path.write_text(json.dumps(candidate))
             common = [sys.executable, str(HERE / "benchmark.py"), "compare", str(path)]
             diagnostic = subprocess.run(common + ["--output", str(directory / "diagnostic.json")],
-                                        capture_output=True, text=True, check=False)
-            self.assertEqual(diagnostic.returncode, 0, diagnostic.stderr)
+                                        capture_output=True, text=True, timeout=60, cwd=directory)
+            self.assertEqual(diagnostic.returncode, 0, diagnostic)
             required_path = directory / "required.json"
             required = subprocess.run(common + ["--required-suite", "core", "--output", str(required_path)],
-                                      capture_output=True, text=True, check=False)
-            self.assertEqual(required.returncode, 1, required.stderr)
+                                      capture_output=True, text=True, timeout=60, cwd=directory)
+            self.assertEqual(required.returncode, 1, required)
             qualification = json.loads(required_path.read_text())["qualification"]
             self.assertEqual(qualification["status"], "failed")
             self.assertTrue(any("fixture" in issue for issue in qualification["issues"]))

@@ -148,6 +148,7 @@ class ComparisonTests(unittest.TestCase):
                         checks = rows[name]["checks"]
                         self.assertEqual(checks["seconds"]["status"], timing)
                         self.assertEqual(checks["leakage"]["status"], "within_tolerance")
+                        self.assertEqual(checks["protected_pixels"]["status"], "within_tolerance")
 
     def test_fixture_manifest_has_at_least_thirty_distinct_licensed_sources(self):
         self.assertGreaterEqual(len(CORPUS), 30)

@@ -63,6 +63,8 @@ class CaseReportingTests(unittest.TestCase):
             self.assertEqual([Path(p).name for p in result["receipts"]], [
                 "001-show-photo.json", "002-vision-install.json", "003-semantic-cold.json", "004-semantic-warm.json",
             ])
+            receipts = [json.loads((root / path).read_text()) for path in result["receipts"]]
+            self.assertEqual(receipts, [json.loads(command.stdout) for command in commands])
             self.assertEqual(json.loads((root / "cases/mask-lips/case.json").read_text()), result)
 
 

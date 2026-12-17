@@ -2,26 +2,30 @@
 """Compare command latency, RSS, and I/O across OpenRetouch release builds."""
 
 import argparse
+import errno
+from concurrent.futures import ThreadPoolExecutor, wait
+from contextlib import closing
 from hashlib import sha256
 from io import BytesIO
-from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
 import platform
+import select
+import selectors
 import shutil
 import signal
 from statistics import median
 import subprocess
 import tempfile
-from threading import Event, Timer
-from time import perf_counter, sleep
+from time import perf_counter
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 from PIL import Image, ImageCms
 
 from benchlib import CASES, CORPUS, HERE, identity, parse_receipt, save, sha, verify_fixture
 
+CACHE_CATEGORIES = ("cache-v1", "review-cache-v1", "inspection-v1")
 SETTINGS = {"OPENRETOUCH_CACHE_MIB": "512", "OPENRETOUCH_MEMORY_MIB": "3072",
             "RAYON_NUM_THREADS": "4"}
 SUPPLEMENT = json.loads((HERE / "r18-fixtures.json").read_text())
@@ -34,13 +38,38 @@ PORTRAITS = {
 }
 
 
+def wait_for_exit(pid, timeout):
+    """Observe exit without reaping: wait4 still owns status and resource usage."""
+    if hasattr(select, "kqueue"):
+        with closing(select.kqueue()) as queue:
+            event = select.kevent(pid, filter=select.KQ_FILTER_PROC,
+                                  flags=select.KQ_EV_ADD, fflags=select.KQ_NOTE_EXIT)
+            try:
+                events = queue.control([event], 1, timeout)
+            except ProcessLookupError:
+                return False  # Registration lost the exit race; check wait4(WNOHANG).
+            if events and events[0].flags & select.KQ_EV_ERROR and events[0].data:
+                if events[0].data == errno.ESRCH:
+                    return False
+                raise OSError(events[0].data, "cannot observe replay process exit")
+            return bool(events)
+    fd = os.pidfd_open(pid)
+    try:
+        with selectors.DefaultSelector() as selector:
+            selector.register(fd, selectors.EVENT_READ)
+            return bool(selector.select(timeout))
+    finally:
+        os.close(fd)
+
+
 class Replay:
     def __init__(self, exe, directory, timeout=600):
         self.exe = exe
         self.directory = directory
         self.directory.mkdir(parents=True)
         self.project = directory / "profile.orp"
-        self.env = os.environ | SETTINGS
+        self.cache = (directory / "cache").resolve()
+        self.env = os.environ | SETTINGS | {"OPENRETOUCH_CACHE_DIR": str(self.cache)}
         self.timeout = timeout
         self.events = {}
 
@@ -62,7 +91,6 @@ class Replay:
             with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
                 process = subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL,
                                            stdout=stdout, stderr=stderr, start_new_session=True)
-                expired = Event()
 
                 def stop():
                     try:
@@ -70,22 +98,33 @@ class Replay:
                     except ProcessLookupError:
                         pass
 
-                def expire():
-                    expired.set()
-                    stop()
-
-                deadline = Timer(self.timeout, expire)
-                deadline.start()
                 try:
-                    _, status, usage = os.wait4(process.pid, 0)
+                    ready = wait_for_exit(process.pid, self.timeout)
                 except BaseException:
+                    # Observation never reaps. Kill descendants before releasing the PID.
                     stop()
                     _, status, _ = os.wait4(process.pid, 0)
-                    process.returncode = os.waitstatus_to_exitcode(status)
+                    record["exit_status"] = process.returncode = os.waitstatus_to_exitcode(status)
                     raise
-                finally:
-                    deadline.cancel()
-                    deadline.join()
+                try:
+                    pid, status, usage = os.wait4(process.pid, 0 if ready else os.WNOHANG)
+                    expired = not pid
+                    if expired:
+                        stop()
+                        _, status, usage = os.wait4(process.pid, 0)
+                except BaseException:
+                    # An interruption can land just after wait4 reaps the child.
+                    # Never signal a process group by a potentially recycled PID.
+                    try:
+                        pid, status, _ = os.wait4(process.pid, os.WNOHANG)
+                    except ChildProcessError:
+                        pass
+                    else:
+                        if not pid:
+                            stop()
+                            _, status, _ = os.wait4(process.pid, 0)
+                        record["exit_status"] = process.returncode = os.waitstatus_to_exitcode(status)
+                    raise
                 process.returncode = os.waitstatus_to_exitcode(status)
                 record.update(wall_seconds=round(perf_counter() - start, 6),
                               cpu_seconds=round(usage.ru_utime + usage.ru_stime, 6),
@@ -93,7 +132,7 @@ class Replay:
                               fs_input_blocks=usage.ru_inblock, fs_output_blocks=usage.ru_oublock,
                               stdout_bytes=stdout.tell(), stderr_bytes=stderr.tell(),
                               exit_status=process.returncode)
-                if expired.is_set():
+                if expired:
                     raise TimeoutError(f"{phase} exceeded {self.timeout:g}s")
                 if process.returncode < 0:
                     raise RuntimeError(f"{phase} interrupted by signal {-process.returncode}")
@@ -168,14 +207,16 @@ class Replay:
 
     def cold(self):
         # Only this replay owns the disposable cache, and no child is active.
-        for name in ("cache-v1", "review-cache-v1"):
-            cache = self.project / name
-            if cache.is_dir():
-                shutil.rmtree(cache)
+        for name in CACHE_CATEGORIES:
+            for root in (self.cache, self.project):
+                cache = root / name
+                if cache.is_dir():
+                    shutil.rmtree(cache)
 
     def cache_bytes(self):
-        return {name: sum(f.stat().st_size for f in (self.project / name).glob("*") if f.is_file())
-                for name in ("cache-v1", "review-cache-v1")}
+        return {name: sum(f.stat().st_size for root in (self.cache, self.project)
+                          for f in (root / name).glob("*") if f.is_file())
+                for name in CACHE_CATEGORIES}
 
 
 def contact_panel_digest(path, artifact):
@@ -279,36 +320,43 @@ def require_same_output(replay, first, second):
     replay.check(second, a and a == b, f"output differs from {first}")
 
 
+def running_job(replay, path, running):
+    command = [str(replay.exe), "--json", "--project", str(replay.project), "jobs", "list"]
+    deadline = perf_counter() + min(replay.timeout, 10)
+    polls = 0
+    while True:
+        if running.done():
+            running.result()
+            raise RuntimeError("render finished before cancellation could be requested")
+        remaining = deadline - perf_counter()
+        if remaining <= 0:
+            raise TimeoutError(f"no running export for {path} after {polls} job lookups")
+        polls += 1
+        try:
+            proc = subprocess.run(command, capture_output=True, timeout=remaining, env=replay.env)
+        except subprocess.TimeoutExpired as error:
+            raise TimeoutError(f"no running export for {path} after {polls} job lookups") from error
+        envelope = parse_receipt(proc.stdout, proc.returncode, "cancellation job lookup")
+        if proc.returncode:
+            raise RuntimeError(f"could not find the running job: {envelope['error']}")
+        matching = [job for job in envelope["result"]["data"]["items"]
+                    if job["status"] == "running" and job["plan"].get("path") == str(path)]
+        if matching and not running.done():
+            job, = matching
+            return job, polls
+        wait([running], timeout=.025)
+
+
 def cancel_and_recover(replay, photo, revision):
     path = replay.directory / "interrupted.png"
     worker = Replay(replay.exe, replay.directory / "cancel-worker", min(replay.timeout, 60))
     worker.project = replay.project
-    command = [str(replay.exe), "--json", "--project", str(replay.project), "jobs", "list", "--limit", "2"]
+    worker.env = replay.env.copy()
+    worker.cache = replay.cache
     with ThreadPoolExecutor(max_workers=1) as pool:
         running = pool.submit(worker.call, "cancel-render", "export", photo["short_id"],
                               "--revision", revision, "-o", path, cache=0, expect_error="canceled")
-        deadline = perf_counter() + min(replay.timeout, 10)
-        polls = 0
-        while True:
-            if running.done():
-                running.result()
-                raise RuntimeError("render finished before cancellation could be requested")
-            proc = subprocess.run(command, capture_output=True, timeout=5, env=replay.env)
-            envelope = parse_receipt(proc.stdout, proc.returncode, "cancellation job lookup")
-            polls += 1
-            if proc.returncode:
-                raise RuntimeError(f"could not find the running job: {envelope['error']}")
-            matching = [job for job in envelope["result"]["data"]["items"]
-                        if job["plan"]["path"] == str(path) and job["status"] == "running"]
-            if matching:
-                job, = matching
-                break
-            if perf_counter() >= deadline:
-                raise TimeoutError("timed out waiting for the running render")
-            sleep(.025)
-
-        # Let the process begin upstream work before issuing cancellation.
-        sleep(.25)
+        job, polls = running_job(replay, path, running)
         canceled = replay.call("cancel-request", "jobs", "cancel", job["id"], kind="job")
         acknowledged = perf_counter()
         replay.check("cancel-request", canceled["id"] == job["id"] and canceled["status"] == "canceled",
@@ -322,7 +370,8 @@ def cancel_and_recover(replay, photo, revision):
     replay.check("cancel-render", error["job_id"] == job["id"] and not path.exists(),
                  "canceled job unexpectedly published or identified a different job")
     recovered = replay.call("cancel-retry", "jobs", "retry", job["id"], kind="job")
-    replay.check("cancel-retry", recovered["status"] == "succeeded" and recovered["attempt"] == job["attempt"] + 1,
+    replay.check("cancel-retry", recovered["id"] == job["id"] and recovered["status"] == "succeeded"
+                 and recovered["attempt"] == job["attempt"] + 1,
                  "retry did not complete a new attempt")
     check_image(path, recovered["artifact"], icc=True)
     replay.events["cancel-retry"].update(sha256=sha(path), artifact_bytes=path.stat().st_size)
