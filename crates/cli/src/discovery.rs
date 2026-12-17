@@ -512,3 +512,91 @@ impl OperationDefinition {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::commands::{Cli, run};
+    use clap::Parser;
+    use serde_json::{Value, json};
+
+    fn query(args: &[&str]) -> Value {
+        let cli = Cli::try_parse_from(
+            ["openretouch", "--json"]
+                .into_iter()
+                .chain(args.iter().copied()),
+        )
+        .unwrap();
+        let response = run(cli).unwrap();
+        serde_json::to_value(response).unwrap()["data"].take()
+    }
+
+    #[test]
+    fn capability_categories_advertise_working_commands_and_schemas() {
+        let index = query(&["capabilities"]);
+        let details = query(&["capabilities", "--details"]);
+        let mut help = std::collections::BTreeSet::new();
+        let mut schemas = std::collections::BTreeSet::new();
+        for command in details["commands"].as_array().unwrap() {
+            help.insert(vec![command.as_str().unwrap().to_owned()]);
+        }
+        let categories = index["categories"].as_array().unwrap();
+        assert!(categories.contains(&json!("regions")));
+        for category in categories {
+            let category = category.as_str().unwrap();
+            let report = query(&["capabilities", "--category", category]);
+            assert_eq!(report["category"], category);
+            if category == "regions" {
+                assert!(
+                    report["details"]["regions"]
+                        .as_array()
+                        .unwrap()
+                        .contains(&json!("neck"))
+                );
+            }
+            for workflow in report["workflows"].as_array().unwrap() {
+                help.insert(
+                    workflow
+                        .as_str()
+                        .unwrap()
+                        .split_whitespace()
+                        .map(str::to_owned)
+                        .collect(),
+                );
+            }
+            for contract in report["schemas"].as_array().unwrap() {
+                schemas.insert(contract.as_str().unwrap().to_owned());
+            }
+        }
+        for command in help {
+            let error = Cli::try_parse_from(
+                ["openretouch"]
+                    .into_iter()
+                    .chain(command.iter().map(String::as_str))
+                    .chain(["--help", "--json"]),
+            )
+            .err()
+            .unwrap_or_else(|| panic!("expected help for {command:?}"));
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::DisplayHelp,
+                "{command:?}: {error}"
+            );
+        }
+        assert!(schemas.contains("photographic"));
+        for contract in schemas {
+            let full = query(&["schema", &contract]);
+            assert!(full["$schema"].is_string(), "{contract}");
+            if contract == "photographic" {
+                let single = query(&["schema", "photographic", "--variant", "curve"]);
+                assert_eq!(single["oneOf"].as_array().unwrap().len(), 1);
+                assert_eq!(
+                    single["oneOf"][0]["properties"]["operator"]["const"],
+                    "curve"
+                );
+                assert!(single["$defs"]["CurvePoint"].is_object());
+                assert!(full["oneOf"].as_array().unwrap().len() > 1);
+                assert!(single.to_string().len() * 2 < full.to_string().len());
+            }
+        }
+    }
+}

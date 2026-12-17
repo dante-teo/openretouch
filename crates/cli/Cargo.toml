@@ -13,11 +13,38 @@ serde_json.workspace = true
 schemars.workspace = true
 uuid.workspace = true
 tempfile = "3"
+jsonschema = { version = "0.38", default-features = false, optional = true }
 
 [dev-dependencies]
-jsonschema = { version = "0.38", default-features = false }
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "tiff"] }
 wait-timeout = "0.2"
 
 [target.'cfg(unix)'.dev-dependencies]
 libc = "0.2"
+
+[features]
+e2e = ["dep:jsonschema"]
+
+[[test]]
+name = "compound_preflight"
+required-features = ["e2e"]
+
+[[test]]
+name = "portrait_session"
+required-features = ["e2e"]
+
+[[test]]
+name = "project_workflows"
+required-features = ["e2e"]
+
+[[test]]
+name = "render_workflows"
+required-features = ["e2e"]
+
+[[test]]
+name = "retouch_workflows"
+required-features = ["e2e"]
+
+[[test]]
+name = "review_workflows"
+required-features = ["e2e"]

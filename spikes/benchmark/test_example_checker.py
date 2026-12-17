@@ -16,6 +16,8 @@ CHECKER = Path(__file__).resolve().parents[1] / 'check-examples.py'
 
 
 class ExampleCheckerTests(unittest.TestCase):
+    integration = True
+
     def test_timeout_drains_diagnostic_tails(self):
         invoke = runpy.run_path(str(CHECKER))['invoke']
         communicate = subprocess.Popen.communicate

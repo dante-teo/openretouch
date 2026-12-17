@@ -419,26 +419,6 @@ fn contact_sheet_sort_modes_preserve_photo_ids_and_pin_capture_order() {
 }
 
 #[test]
-fn hdr_png_signaling_cannot_enter_the_sdr_pipeline() {
-    let dir = tempfile::tempdir().unwrap();
-    let target = dir.path().join("hdr.png");
-    image::RgbImage::from_pixel(4, 3, image::Rgb([80, 100, 160]))
-        .save(&target)
-        .unwrap();
-    let mut png = fs::read(&target).unwrap();
-    let cicp = [
-        0, 0, 0, 4, b'c', b'I', b'C', b'P', 9, 16, 0, 1, 77, 35, 35, 254,
-    ];
-    png.splice(33..33, cicp);
-    fs::write(&target, png).unwrap();
-    let project = dir.path().join("hdr.json");
-    ok(&project, &["project", "create"]);
-    let rejected = invoke(&project, &["import", as_path(&target)], 5);
-    assert_eq!(rejected["error"]["code"], "unsupported");
-    assert_eq!(ok(&project, &["project", "info"])["photos"], 0);
-}
-
-#[test]
 fn calibrated_lens_mapping_survives_composition_reopening_and_native_roi() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

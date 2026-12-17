@@ -1,0 +1,149 @@
+name: Functional regressions
+on:
+  schedule:
+    - cron: '23 3 * * *'
+  workflow_dispatch:
+    inputs:
+      suite:
+        type: choice
+        required: true
+        description: Functional suite
+        default: all
+        options: [all, integration, e2e, package, examples, vision, raw]
+
+permissions:
+  contents: read
+
+jobs:
+  functional:
+    if: inputs.suite != 'raw'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, macos-15]
+        exclude:
+          - os: ${{ inputs.suite == 'vision' && 'ubuntu-22.04' || 'none' }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      SUITE: ${{ inputs.suite || 'all' }}
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      VECLIB_MAXIMUM_THREADS: '1'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - id: checkout
+        uses: actions/checkout@v4
+      - id: python
+        if: env.SUITE == 'all' || env.SUITE == 'integration' || env.SUITE == 'examples'
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: spikes/benchmark/requirements.txt
+      - id: rust
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: |
+          rustup default stable
+          echo "version=$(rustc --version | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
+      - if: ${{ !cancelled() && steps.rust.outcome == 'success' }}
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target/debug
+            target/release
+          key: functional-${{ matrix.os }}-${{ runner.arch }}-${{ steps.rust.outputs.version }}-${{ env.SUITE }}-${{ hashFiles('Cargo.lock', 'crates/vision/Cargo.lock') }}
+      - id: deps
+        if: ${{ !cancelled() && steps.python.outcome == 'success' }}
+        run: python3 -m pip install -r spikes/benchmark/requirements.txt
+      - if: ${{ !cancelled() && steps.rust.outcome == 'success' && steps.deps.outcome == 'success' && (env.SUITE == 'all' || env.SUITE == 'integration') }}
+        run: bash spikes/test.sh integration
+      - if: ${{ !cancelled() && steps.rust.outcome == 'success' && (env.SUITE == 'all' || env.SUITE == 'e2e') }}
+        run: |
+          if [[ $RUNNER_OS == Linux ]]; then
+            bash spikes/test.sh e2e
+          else
+            # Native cache, competing publication and worker boundaries.
+            RUST_TEST_THREADS=2 RAYON_NUM_THREADS=2 cargo test --locked -p openretouch \
+              --features e2e --test project_workflows --test render_workflows
+          fi
+      - name: Verify native archives without publishing
+        id: package
+        if: ${{ !cancelled() && steps.rust.outcome == 'success' && (env.SUITE == 'all' || env.SUITE == 'package') }}
+        run: |
+          dist=$(mktemp -d)
+          bash spikes/build-release.sh "$dist"
+          if [[ $RUNNER_OS == macOS ]]; then
+            ls "$dist"/*-macos-arm64.tar.gz "$dist"/*-macos-arm64-homebrew.tar.gz
+          else
+            ls "$dist"/*-linux-x86_64.tar.gz
+          fi
+          for archive in "$dist"/*.tar.gz; do
+            root=$(mktemp -d)
+            tar -xzf "$archive" -C "$root"
+            (cd "$root" && bash "$GITHUB_WORKSPACE/spikes/check-archive.sh")
+          done
+      - name: Synthetic workflows
+        if: ${{ !cancelled() && steps.rust.outcome == 'success' && steps.deps.outcome == 'success' && (env.SUITE == 'all' || env.SUITE == 'examples') }}
+        run: |
+          if [[ ${{ steps.package.outcome }} != success ]]; then cargo build --locked --release -p openretouch; fi
+          export PATH="$PWD/target/release:$PATH"
+          work=$(mktemp -d)
+          export OPENRETOUCH_CACHE_DIR="$work/cache"
+          jq --version
+          if [[ $RUNNER_OS == Linux ]]; then
+            python3 spikes/check-examples.py target/release/openretouch
+          else
+            if ! command -v magick; then brew install imagemagick; fi
+            python3 -c 'from PIL import Image; import sys; Image.linear_gradient("L").convert("RGB").save(sys.argv[1])' "$work/input.png"
+            bash examples/external-workflow.sh "$work/input.png" "$work/external" 32,32,128,128
+            bash examples/retouch-workflow.sh "$work/input.png" "$work/heal" 80 80 130 130
+          fi
+      - name: Apple Silicon analysis tests (LiteRT only)
+        if: ${{ !cancelled() && steps.rust.outcome == 'success' && (runner.os == 'macOS' && (env.SUITE == 'all' || env.SUITE == 'vision')) }}
+        run: |
+          export LITERT_NO_DOWNLOAD=1 LITERT_LIB_DIR="$RUNNER_TEMP/runtime/litert"
+          bash spikes/vision/fetch-models.sh "$RUNNER_TEMP/runtime" --runtime-only
+          DYLD_LIBRARY_PATH="$LITERT_LIB_DIR" cargo test --locked --manifest-path crates/vision/Cargo.toml --bin openretouch-vision
+
+  raw:
+    if: github.event_name == 'schedule' || inputs.suite == 'all' || inputs.suite == 'raw'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install RAW dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y jq libgtkmm-3.0-dev libiptcdata0-dev liblensfun-dev \
+            libfftw3-dev liblcms2-dev libtiff-dev libjpeg-dev libpng-dev libexiv2-dev \
+            libcanberra-gtk3-dev librsvg2-dev libraw-dev libjxl-dev libatomic1 libexpat1-dev libglibmm-2.4-dev
+      - id: backend
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/rt
+          key: rawtherapee-5.13-ubuntu24-x64-v1
+      - uses: actions/checkout@v4
+        if: steps.backend.outputs.cache-hit != 'true'
+        with:
+          repository: RawTherapee/RawTherapee
+          ref: refs/tags/5.13
+          path: target/rt-source
+          persist-credentials: false
+      - name: Build pinned RawTherapee
+        if: steps.backend.outputs.cache-hit != 'true'
+        run: |
+          cmake -S target/rt-source -B target/rt-build -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/rt" -DBUILD_SHARED=OFF -DWITH_LTO=OFF
+          cmake --build target/rt-build --parallel 2
+          cmake --install target/rt-build
+      - name: Qualify nine checksummed camera fixtures and offline replay
+        run: |
+          rustup default stable
+          cargo build --release --locked -p openretouch
+          work=$(mktemp -d)
+          export OPENRETOUCH_RAWTHERAPEE="$RUNNER_TEMP/rt/bin/rawtherapee-cli"
+          export OPENRETOUCH_CACHE_DIR="$work/cache"
+          PATH="$PWD/target/release:$PATH" bash spikes/qualify-raw-matrix.sh "$work/results" "$work/fixtures" --fetch
