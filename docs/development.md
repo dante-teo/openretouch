@@ -22,6 +22,60 @@ python3 -m pip install -r spikes/benchmark/requirements.txt
 python3 -m unittest discover -s spikes/benchmark -p 'test_*.py'
 ```
 
+### Test consolidation assessment
+
+**The suite had localized duplication, not 50% redundant coverage.** Comparing
+`a46be9b` with the combined consolidation, Core validation discovers **181 → 171**
+entry points on Linux x86-64 and macOS arm64: 10 fewer, or **5.52%** of the
+original inventory. A 50%
+reduction would require removing at least 91. The evidence supports sharing a
+few workflows and fixtures, not removing another 81 independent results.
+
+| Core command above | Baseline | Combined | Change |
+| --- | ---: | ---: | ---: |
+| Locked workspace tests: CLI + engine | 70 + 82 = 152 | 66 + 81 = 147 | −5 |
+| Model-free upscaler binary | 1 | 1 | 0 |
+| Benchmark unittest discovery | 28 | 23 | −5 |
+| **Total** | **181** | **171** | **−10** |
+
+The baseline uses the suite inventories in the three reviews below. All three
+commands passed on the combined checkout on macOS, with Python 3.12 and the
+pinned dependencies; no failures, ignores, skips or filtered tests. Counts are
+Rust test functions and Python test methods, not subprocess invocations, matrix
+rows or platform runs. Core runs each suite once on Linux; running it again on
+Mac does not double the inventory. The Unix symlink test counts on both.
+Other targets can discover different totals under the unchanged platform gates:
+some CLI tests require an Apple or Linux target, and the upscaler-strength
+CLI test requires little-endian Linux or macOS. The
+optional full vision run repeats the upscaler and adds two distinct analysis
+tests (unchanged): counting all test declarations would give 183 → 173, not the
+Core denominator. Downloaded-model, photographic and RAW qualification runs
+are separate from discovery and were not run for this comparison.
+
+- [CLI mapping](cli-test-consolidation.md): skill show/install shared a byte
+  oracle (2 → 1); capability, help and schema checks repeated read-only queries
+  (3 → 1); contact-sheet order and pinning shared project setup (2 → 1).
+  Import direction and pinned replay still run. A successful render cannot
+  stand in for rollback, historical export pixels or protected mask geometry.
+- [Engine mapping](task-2-engine-test-review.md): two fusion tests now use one
+  rotation chain (2 → 1), retaining both the double-resampling counterexample
+  and exact cold/warm results after no-op edits. The moved detail test is not a
+  deletion. Pixel tolerances, cache recovery and cross-connection cancellation
+  constrain different failures even when they start with similar images.
+- [Benchmark mapping](../spikes/benchmark/task-3-test-review.md): metric and
+  tolerance, case availability, and timing environment each combine two methods
+  into one; command failure and artifact failure likewise each combine two
+  into one. Isolated, labelled rows still exercise different statuses, signals,
+  missing files and corrupt profiles. This saves duplicated fixture code, not
+  five failure scenarios. Licensing, timing history and qualification gates
+  still need their own oracles.
+
+Review against the baseline found no new exclusions, relaxed expectations or
+changes to CI discovery, features or dependency pins. The mappings track the
+retained behavioral assertions; the project has no configured line or branch
+coverage measurement. Neither coverage percentages nor runtime savings can be
+inferred from the reduction in names.
+
 ## Release archives
 
 1. Check that **Core validation** passed for the revision you intend to ship.

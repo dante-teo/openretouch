@@ -282,6 +282,29 @@ fn enhance(
 mod tests {
     use super::*;
 
+    fn check_flat_edge(kind: DetailKind) {
+        let original = [0.2, 0.2, 0.22, 0.2, 0.2, 0.8, 0.8, 0.8];
+        let mut raster = Raster {
+            width: 8,
+            height: 1,
+            pixels: original.map(|v| [v, v, v, 1.0]).to_vec(),
+        };
+        apply(&mut raster, kind, 1.0, 0.8, 0.03, None);
+        assert!(
+            (raster.pixels[5][0] - original[5]).abs() <= 4.0 * f32::EPSILON,
+            "{kind:?} flat edge"
+        );
+        if matches!(kind, DetailKind::LuminanceNoiseReduction) {
+            assert!(raster.pixels[2][0] < original[2]);
+        }
+    }
+
+    #[test]
+    fn unmasked_detail_preserves_flat_edge() {
+        check_flat_edge(DetailKind::Sharpening);
+        check_flat_edge(DetailKind::LuminanceNoiseReduction);
+    }
+
     #[test]
     fn sharpens_sampled_edges_without_new_extrema_and_keeps_masked_pixels_exact() {
         let values = [0.10, 0.10, 0.10, 0.22, 0.60, 0.70, 0.70, 0.70];
@@ -351,7 +374,10 @@ mod tests {
                     })
                     .sum::<f32>()
             };
-            assert!(error(&raster.pixels) < error(&before) * 0.4);
+            assert!(
+                error(&raster.pixels) < error(&before) * 0.4,
+                "chromatic={chromatic}"
+            );
             if chromatic {
                 for (a, b) in before.into_iter().zip(raster.pixels) {
                     assert!(

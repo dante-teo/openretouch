@@ -973,23 +973,4 @@ mod tests {
             }
         }
     }
-
-    #[test]
-    fn spatial_detail_separates_noise_and_edges() {
-        let original = [0.2, 0.2, 0.22, 0.2, 0.2, 0.8, 0.8, 0.8];
-        let run = |kind| {
-            let mut raster = Raster {
-                width: 8,
-                height: 1,
-                pixels: original.map(|v| [v, v, v, 1.0]).to_vec(),
-            };
-            detail::apply(&mut raster, kind, 1.0, 0.8, 0.03, None);
-            raster.pixels
-        };
-        let denoised = run(DetailKind::LuminanceNoiseReduction);
-        let sharpened = run(DetailKind::Sharpening);
-        assert!(denoised[2][0] < original[2]);
-        assert!((denoised[5][0] - original[5]).abs() <= 4.0 * f32::EPSILON);
-        assert!((sharpened[5][0] - original[5]).abs() <= 4.0 * f32::EPSILON);
-    }
 }

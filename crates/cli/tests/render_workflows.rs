@@ -335,18 +335,34 @@ fn photographic_neutrals_are_exact_and_projective_roi_matches_full_render() {
 }
 
 #[test]
-fn explicit_contact_sheet_import_sort_uses_project_order_in_both_directions() {
+fn contact_sheet_sort_modes_preserve_photo_ids_and_pin_capture_order() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let project = root.join("contact.json");
-    let source = root.join("photo.png");
-    image::RgbImage::from_pixel(6, 4, image::Rgb([120, 91, 76]))
-        .save(&source)
-        .unwrap();
+    let encode = |name: &str, date: &[u8; 19], gray| {
+        let path = root.join(name);
+        let mut exif = vec![
+            b'I', b'I', 42, 0, 8, 0, 0, 0, 1, 0, 0x69, 0x87, 4, 0, 1, 0, 0, 0, 26, 0, 0, 0, 0, 0,
+            0, 0, 1, 0, 3, 0x90, 2, 0, 20, 0, 0, 0, 44, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        exif.extend(date);
+        exif.push(0);
+        let mut encoder = PngEncoder::new(fs::File::create(&path).unwrap());
+        encoder.set_exif_metadata(exif).unwrap();
+        encoder
+            .write_image(&[gray; 24], 6, 4, image::ExtendedColorType::L8)
+            .unwrap();
+        path
+    };
+    let later = encode("aaa.png", b"2024:01:02 18:25:30", 182);
+    let earlier = encode("zzz.png", b"2022:03:05 08:09:10", 49);
     ok(&project, &["project", "create"]);
-    let photos = ok(&project, &["import", as_path(&source), as_path(&source)]);
-    let first = as_str(&photos[0]["short_id"]);
-    let second = as_str(&photos[1]["id"]);
+    let photos = ok(&project, &["import", as_path(&later), as_path(&earlier)]);
+    // Use two imports of the same source to distinguish photo identity from path.
+    let duplicate = ok(&project, &["import", as_path(&later)]);
+    let explicit = [&photos[0], &duplicate[0]];
+    let first = as_str(&explicit[0]["short_id"]);
+    let second = as_str(&explicit[1]["id"]);
     let forward = format!("{first},{second}");
     let reverse = format!("{second},{first}");
 
@@ -373,35 +389,10 @@ fn explicit_contact_sheet_import_sort_uses_project_order_in_both_directions() {
         args.extend_from_slice(sort);
         let sheet = ok(&project, &args);
         let panels = sheet["artifact"]["mappings"].as_array().unwrap();
-        assert_eq!(panels[0]["photo_id"], photos[first_panel]["id"]);
-        assert_eq!(panels[1]["photo_id"], photos[1 - first_panel]["id"]);
+        assert_eq!(panels[0]["photo_id"], explicit[first_panel]["id"]);
+        assert_eq!(panels[1]["photo_id"], explicit[1 - first_panel]["id"]);
     }
-}
 
-#[test]
-fn contact_sheet_orders_capture_times_and_pins_its_photo_ids() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    let project = root.join("contact.json");
-    let encode = |name: &str, date: &[u8; 19], gray| {
-        let path = root.join(name);
-        let mut exif = vec![
-            b'I', b'I', 42, 0, 8, 0, 0, 0, 1, 0, 0x69, 0x87, 4, 0, 1, 0, 0, 0, 26, 0, 0, 0, 0, 0,
-            0, 0, 1, 0, 3, 0x90, 2, 0, 20, 0, 0, 0, 44, 0, 0, 0, 0, 0, 0, 0,
-        ];
-        exif.extend(date);
-        exif.push(0);
-        let mut encoder = PngEncoder::new(fs::File::create(&path).unwrap());
-        encoder.set_exif_metadata(exif).unwrap();
-        encoder
-            .write_image(&[gray; 24], 6, 4, image::ExtendedColorType::L8)
-            .unwrap();
-        path
-    };
-    let later = encode("aaa.png", b"2024:01:02 18:25:30", 182);
-    let earlier = encode("zzz.png", b"2022:03:05 08:09:10", 49);
-    ok(&project, &["project", "create"]);
-    let photos = ok(&project, &["import", as_path(&later), as_path(&earlier)]);
     let first = photos[0]["short_id"].as_str().unwrap();
     let second = photos[1]["short_id"].as_str().unwrap();
     let sheet = root.join("sheet.png");
