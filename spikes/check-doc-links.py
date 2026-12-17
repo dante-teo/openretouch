@@ -14,7 +14,7 @@ HEADING = re.compile(r"^#{1,6}\s+(.+?)\s*#*\s*$")
 
 def prose(path):
     fence = None
-    for number, line in enumerate(path.read_text().splitlines(), 1):
+    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
         marker = re.match(r"^\s*(`{3,}|~{3,})", line)
         if marker:
             token = marker[1]

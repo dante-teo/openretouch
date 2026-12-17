@@ -1,8 +1,20 @@
 use crate::{Error, ErrorCode, Result};
 
+// Unit fixtures use the built-in defaults unless a case supplies its own budget.
+// Never mutate the process environment: render work can run on other threads.
+#[cfg(test)]
+fn setting(_: &str) -> Option<std::ffi::OsString> {
+    None
+}
+
+#[cfg(not(test))]
+fn setting(name: &str) -> Option<std::ffi::OsString> {
+    std::env::var_os(name)
+}
+
 pub(crate) fn budget() -> Result<u64> {
     const MIB: u64 = 1024 * 1024;
-    let Some(value) = std::env::var_os("OPENRETOUCH_MEMORY_MIB") else {
+    let Some(value) = setting("OPENRETOUCH_MEMORY_MIB") else {
         return Ok(3072 * MIB);
     };
     value
@@ -42,7 +54,7 @@ pub(crate) fn stage_limit() -> Result<Option<u64>> {
 }
 
 fn storage_limit(name: &str) -> Result<Option<u64>> {
-    std::env::var_os(name)
+    setting(name)
         .map(|value| {
             value
                 .to_str()
@@ -117,4 +129,18 @@ pub(crate) fn stop_process_group(group: u32, child: &mut std::process::Child) {
         libc::kill(-(group as i32), libc::SIGKILL);
     }
     let _ = child.wait();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fixtures_start_with_default_resource_limits() {
+        assert_eq!(budget().unwrap(), 3072 * 1024 * 1024);
+        assert_eq!(cache_limit().unwrap(), Some(crate::cache::CACHE_LIMIT));
+        assert_eq!(review_cache_limit().unwrap(), crate::cache::CACHE_LIMIT);
+        assert_eq!(inspection_limit().unwrap(), crate::cache::CACHE_LIMIT);
+        assert_eq!(stage_limit().unwrap(), None);
+    }
 }

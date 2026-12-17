@@ -1,4 +1,5 @@
 mod common;
+use common::BoundedOutput;
 #[path = "common/orientation.rs"]
 mod orientation;
 use orientation::png_orientation;
@@ -660,7 +661,13 @@ fn import_edit_inspect_undo_reopen_export() {
     let raw_alias = root.join("camera.3fr");
     fs::copy(&tif, &raw_alias).unwrap();
     let bytes = fs::read(&photo_path).unwrap();
-    let versioned_schema = decode(cli().args(["schema", "--json"]).output().unwrap(), 0);
+    let versioned_schema = decode(
+        cli(root)
+            .args(["schema", "--json"])
+            .bounded_output()
+            .unwrap(),
+        0,
+    );
     let schema = jsonschema::validator_for(&versioned_schema["result"]["data"]).unwrap();
     assert!(schema.is_valid(&versioned_schema));
     assert!(schema.is_valid(&invoke(&project, &["project", "create"], 0)));
@@ -967,8 +974,85 @@ fn import_edit_inspect_undo_reopen_export() {
     assert_eq!(invalid["error"]["code"], "invalid_argument");
 }
 
+// Cover both legal completion orders explicitly in addition to the real race.
+#[derive(Clone, Copy)]
+enum Schedule {
+    Concurrent,
+    FirstThenSecond,
+    SecondThenFirst,
+}
+
+impl Schedule {
+    fn run(
+        self,
+        project: &std::path::Path,
+        mut a: std::process::Command,
+        mut b: std::process::Command,
+        asset_dir: &str,
+    ) -> [std::process::Output; 2] {
+        match self {
+            Self::Concurrent => common::competing(project, &mut a, &mut b, asset_dir).unwrap(),
+            Self::FirstThenSecond => [a.bounded_output().unwrap(), b.bounded_output().unwrap()],
+            Self::SecondThenFirst => {
+                let second = b.bounded_output().unwrap();
+                [a.bounded_output().unwrap(), second]
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn blocked_cli_is_terminated_and_reaped() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("project.json");
+    ok(&project, &["project", "create"]);
+    let source = dir.path().join("source.png");
+    png_orientation(&source, 1);
+    let gate = fs::File::open(&project).unwrap();
+    gate.try_lock().unwrap();
+    let mut child =
+        common::Running::start(command(&project).args(["import", as_path(&source)])).unwrap();
+    let temp = child.temp_path().to_owned();
+    child
+        .wait_until("workspace", |root| {
+            fs::read_dir(root)
+                .unwrap()
+                .flatten()
+                .any(|w| w.path().join("originals").is_dir())
+        })
+        .unwrap();
+    let pid = child.id();
+    // Completion is impossible until gate is dropped, independent of scheduling.
+    let err = child.finish(std::time::Duration::ZERO).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+    assert!(!temp.exists());
+    assert!(err.to_string().contains("import"));
+    assert!(err.to_string().contains(&format!("pid {pid}")));
+    assert_eq!(
+        unsafe { libc::waitpid(pid as i32, std::ptr::null_mut(), libc::WNOHANG) },
+        -1
+    );
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ECHILD)
+    );
+    drop(gate);
+    assert_eq!(ok(&project, &["project", "info"])["photos"], 0);
+}
+
 #[test]
 fn modified_reference_and_competing_edit_are_reported() {
+    for schedule in [
+        Schedule::Concurrent,
+        Schedule::FirstThenSecond,
+        Schedule::SecondThenFirst,
+    ] {
+        competing_edit(schedule);
+    }
+}
+
+fn competing_edit(schedule: Schedule) {
     let folder = tempfile::tempdir().unwrap();
     let project = folder.path().join("lock.json");
     let source = folder.path().join("ref.png");
@@ -977,28 +1061,25 @@ fn modified_reference_and_competing_edit_are_reported() {
     let photo = ok(&project, &["import", as_path(&source)]);
     let id = as_str(&photo[0]["short_id"]);
     let initial = as_str(&photo[0]["current_revision"]);
-    use std::process::Stdio;
-    let start = |ev| {
-        command(&project)
-            .args([
-                "op",
-                "exposure",
-                id,
-                "--ev",
-                ev,
-                "--expect-revision",
-                initial,
-            ])
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap()
+    let edit = |ev| {
+        let mut cmd = command(&project);
+        cmd.args([
+            "op",
+            "exposure",
+            id,
+            "--ev",
+            ev,
+            "--expect-revision",
+            initial,
+        ]);
+        cmd
     };
-    let first = start("1");
-    let second = start("2");
-    let statuses = [
-        first.wait_with_output().unwrap(),
-        second.wait_with_output().unwrap(),
-    ];
+    // An embedded asset is materialized only after the original document
+    // snapshot has been read. Keep the edited photo referenced, not copied.
+    let sentinel = folder.path().join("embedded.png");
+    png_orientation(&sentinel, 8);
+    ok(&project, &["import", "--copy", as_path(&sentinel)]);
+    let statuses = schedule.run(&project, edit("1"), edit("2"), "originals");
     assert_eq!(statuses.iter().filter(|o| o.status.success()).count(), 1);
     assert_eq!(
         statuses
@@ -1007,6 +1088,18 @@ fn modified_reference_and_competing_edit_are_reported() {
             .count(),
         1
     );
+    match schedule {
+        Schedule::FirstThenSecond => assert!(statuses[0].status.success()),
+        Schedule::SecondThenFirst => assert!(statuses[1].status.success()),
+        Schedule::Concurrent => (),
+    }
+    for output in statuses {
+        if output.status.success() {
+            decode(output, 0);
+        } else {
+            assert_eq!(decode(output, 4)["error"]["code"], "revision_conflict");
+        }
+    }
     png_orientation(&source, 8);
     assert_eq!(
         invoke(&project, &["project", "validate"], 6)["error"]["code"],
@@ -1817,6 +1910,16 @@ fn compound_guarded_edits_resolve_steps_and_keep_independent_operations() {
 
 #[test]
 fn concurrent_compound_shape_preparation_commits_one_receipt() {
+    for schedule in [
+        Schedule::Concurrent,
+        Schedule::FirstThenSecond,
+        Schedule::SecondThenFirst,
+    ] {
+        duplicate_compound(schedule);
+    }
+}
+
+fn duplicate_compound(schedule: Schedule) {
     let dir = tempfile::tempdir().unwrap();
     let project = dir.path().join("project.json");
     let source = dir.path().join("source.png");
@@ -1842,17 +1945,13 @@ fn concurrent_compound_shape_preparation_commits_one_receipt() {
         }),
     );
     let apply = || {
-        command(&project)
-            .args(["op", "apply", as_path(&request), "--request-id", "shared"])
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .unwrap()
+        let mut cmd = command(&project);
+        cmd.args(["op", "apply", as_path(&request), "--request-id", "shared"]);
+        cmd
     };
-    let first = apply();
-    let second = apply();
-    let first = decode(first.wait_with_output().unwrap(), 0);
-    let second = decode(second.wait_with_output().unwrap(), 0);
+    let [first, second] = schedule
+        .run(&project, apply(), apply(), "masks-v1")
+        .map(|out| decode(out, 0));
     assert_eq!(first, second);
     assert_eq!(first["result"]["data"]["completed_steps"], 2);
     let saved = ok(&project, &["masks", "list", photo]);

@@ -1,4 +1,5 @@
 mod common;
+use common::BoundedOutput;
 #[path = "common/texture.rs"]
 mod texture;
 use texture::{texture_regression_mask, texture_regression_project};
@@ -1275,7 +1276,7 @@ fn boundary_memory_budget_counts_resident_masks_and_tile_scratch() {
             command(&project)
                 .args(args)
                 .env("OPENRETOUCH_MEMORY_MIB", "64")
-                .output()
+                .bounded_output()
                 .unwrap(),
             status,
         )
@@ -1762,7 +1763,7 @@ fn first_texture_review_checks_pinned_masks_even_when_the_donor_raster_is_cached
             command(&project)
                 .env("OPENRETOUCH_CACHE_MIB", "64")
                 .args(args)
-                .output()
+                .bounded_output()
                 .unwrap(),
             0,
         )["result"]["data"]

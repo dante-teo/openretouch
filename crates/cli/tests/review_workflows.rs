@@ -1,4 +1,5 @@
 mod common;
+use common::BoundedOutput;
 
 use common::{as_path, as_str, command, decode, extract_asset, invoke, json_file, ok, set_asset};
 use image::{DynamicImage, ImageBuffer, Rgba};
@@ -684,7 +685,7 @@ fn review_masked_detail_budgets_the_input_output_and_blur() {
         command(&project)
             .args(args)
             .env("OPENRETOUCH_MEMORY_MIB", "64")
-            .output()
+            .bounded_output()
             .unwrap(),
         0,
     );
@@ -695,7 +696,7 @@ fn review_masked_detail_budgets_the_input_output_and_blur() {
         command(&project)
             .args(args)
             .env("OPENRETOUCH_MEMORY_MIB", "96")
-            .output()
+            .bounded_output()
             .unwrap(),
         0,
     );
@@ -1059,11 +1060,7 @@ fn correction_trial_preserves_history_and_rechecks_changed_operations() {
         accepted_and_verified["verification"]["verification"][0]["status"],
         "no_longer_detected"
     );
-    let stale = command(&project)
-        .args(["review", "accept", as_path(&definition)])
-        .output()
-        .unwrap();
-    let envelope: Value = serde_json::from_slice(&stale.stdout).unwrap();
+    let envelope = invoke(&project, &["review", "accept", as_path(&definition)], 4);
     assert_eq!(envelope["error"]["code"], "revision_conflict");
     assert_eq!(
         ok(&project, &["photos", "show", photo])["current_revision"],

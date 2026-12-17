@@ -13,10 +13,13 @@ Rust and Python 3.12. The second Cargo command tests the upscaler in its
 separate workspace without downloading the optional vision models.
 
 ```bash
+export CARGO_INCREMENTAL=0 CARGO_TARGET_DIR="$PWD/target"
+export CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2 RAYON_NUM_THREADS=2
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1
 cargo test --workspace --locked --tests
 CARGO_TARGET_DIR="$PWD/target" cargo test --manifest-path crates/vision/Cargo.toml \
   --no-default-features --bin openretouch-upscale --locked
-python3 -m venv target/test-env
+python3.12 -m venv target/test-env
 source target/test-env/bin/activate
 python3 -m pip install -r spikes/benchmark/requirements.txt
 python3 -m unittest discover -s spikes/benchmark -p 'test_*.py'
@@ -25,7 +28,7 @@ python3 -m unittest discover -s spikes/benchmark -p 'test_*.py'
 ### Test consolidation assessment
 
 **The suite had localized duplication, not 50% redundant coverage.** Comparing
-`a46be9b` with the combined consolidation, Core validation discovers **181 → 171**
+`a46be9b` with the consolidation revision alone, Core validation discovered **181 → 171**
 entry points on Linux x86-64 and macOS arm64: 10 fewer, or **5.52%** of the
 original inventory. A 50%
 reduction would require removing at least 91. The evidence supports sharing a
@@ -38,6 +41,7 @@ few workflows and fixtures, not removing another 81 independent results.
 | Benchmark unittest discovery | 28 | 23 | −5 |
 | **Total** | **181** | **171** | **−10** |
 
+These are historical consolidation counts, before the reliability additions.
 The baseline uses the suite inventories in the three reviews below. All three
 commands passed on the combined checkout on macOS, with Python 3.12 and the
 pinned dependencies; no failures, ignores, skips or filtered tests. Counts are
@@ -75,6 +79,65 @@ changes to CI discovery, features or dependency pins. The mappings track the
 retained behavioral assertions; the project has no configured line or branch
 coverage measurement. Neither coverage percentages nor runtime savings can be
 inferred from the reduction in names.
+
+These are functional-test worker budgets, not benchmark settings. Change the
+exported values locally to exercise other schedules. Use private temporary
+projects, wait for operation completion, and apply timeouts only as hang
+guards; compare performance only under comparable benchmark conditions.
+
+For a repeatability check, activate the pinned environment once and run the
+three test commands above consecutively, stopping on any failure. Repeat with
+`RUST_TEST_THREADS` and `RAYON_NUM_THREADS` both set to 1, then both set to 2;
+keep build and numeric-library budgets unchanged. This varies harness and
+engine scheduling, not the explicit budgets of child-process fixtures.
+To measure execution rather than compilation, first run each Cargo test
+command with `--no-run`; compare warm commands at the **same** worker counts.
+Never turn these measurements into functional latency assertions.
+
+If a hang guard fires, retain the command, phase, status and captured output.
+Run the named case alone. For Cargo, keep the original package or manifest and
+feature options. Select `--lib` for library unit tests, `--bin <binary>` for
+binary unit tests, or `--test <target>` for integration tests. Follow that
+selector with `<full-test-name> -- --exact --nocapture`; `--exact` requires
+the full name including any module path (use `-- --list` to find it).
+For Python, run `python3 -m unittest module.Class.case` from `spikes/benchmark`.
+Check fixture ownership, readiness and cleanup before varying concurrency;
+look for blocked pipes, missing receipts and surviving descendants. A deadline
+is not a completion signal. Do not increase it or retry until a case passes.
+See the [cross-suite qualification](task-6-qualification.md) for results.
+
+### CLI workflow fixtures
+
+Give each test an owned temporary root. Use `common::command` for project
+commands and `common::cli(root)` for protocol-only commands. The helpers share
+a cache within the fixture, discard inherited OpenRetouch settings and disable
+implicit RAW/upscale worker discovery. Set overrides after constructing the
+command. Use `bounded_output()` for both success and error cases; the deadline
+is a hang guard, not a latency assertion. Keep JSON stderr empty except where a
+test explicitly enables and checks profiling. For competing project writes,
+`common::competing` holds the document lock until each private workspace contains the expected loaded original or prepared mask.
+Spawning both processes is not a readiness signal.
+Test both completion orders without replacing the concurrent case.
+
+Check isolation with `cargo test --locked -p openretouch -- --test-threads=1`
+and with concurrent test threads under hostile inherited settings, e.g.:
+
+```sh
+OPENRETOUCH_CACHE_DIR=/dev/null OPENRETOUCH_RENDER_PROFILE=1 \
+OPENRETOUCH_MEMORY_MIB=0 OPENRETOUCH_UPSCALE_WORKER=/dev/null \
+cargo test --locked -p openretouch -- --test-threads=4
+```
+
+### Engine and vision unit fixtures
+
+Engine unit tests use project-local cache roots and default resource settings,
+not the caller’s memory or storage limits. Exercise budget boundaries with
+explicit byte counts; exercise environment configuration in a child process.
+Use named cache keys and explicitly distinct modification times for eviction
+checks, not directory iteration order or delays between writes. Check
+cancellation at an explicit poll checkpoint after the other connection commits.
+Keep model-independent vision tests on synthetic local arrays; the native
+qualification commands below test runtime integration separately.
 
 ## Release archives
 
@@ -164,10 +227,12 @@ python3 spikes/benchmark/benchmark.py run --required-suite core \
 python3 -m pip install 'mediapipe==0.10.35' 'onnxruntime==1.24.4'
 bash spikes/vision/fetch-models.sh target/vision-models
 export LITERT_NO_DOWNLOAD=1 LITERT_LIB_DIR="$PWD/target/vision-models/litert"
+export CARGO_TARGET_DIR="$PWD/target"
 cargo build --manifest-path crates/vision/Cargo.toml --release --locked
 cargo test --manifest-path crates/vision/Cargo.toml --locked
 python3 - <<'PY'
 import json
+import os
 from pathlib import Path
 import site
 
@@ -175,7 +240,7 @@ root = Path.cwd()
 site_packages = Path(site.getsitepackages()[0])
 models = root / 'target/vision-models'
 settings = {
-    'worker': root / 'crates/vision/target/release/openretouch-vision',
+    'worker': Path(os.environ['CARGO_TARGET_DIR']) / 'release/openretouch-vision',
     'models': models / 'models',
     'litert': models / 'litert/libLiteRt.dylib',
     'onnx': site_packages / 'onnxruntime/capi/libonnxruntime.1.24.4.dylib',
