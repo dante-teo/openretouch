@@ -494,17 +494,6 @@ fn bounds(raster: &Raster) -> PixelRegion {
     }
 }
 
-pub(super) fn expand(area: PixelRegion, context: u32, bounds: PixelRegion) -> PixelRegion {
-    let x = area.x.saturating_sub(context);
-    let y = area.y.saturating_sub(context);
-    PixelRegion {
-        x,
-        y,
-        width: (area.x + area.width + context).min(bounds.width) - x,
-        height: (area.y + area.height + context).min(bounds.height) - y,
-    }
-}
-
 pub(super) fn map_point(geometry: Geometry, transform: Homography, point: Point) -> Result<Point> {
     let point = transform.map(point)?;
     geometry.lens.map_or(Ok(point), |lens| lens.distort(point))
@@ -544,20 +533,9 @@ struct Cell {
     details: BTreeMap<&'static str, f64>,
 }
 
-fn union(a: PixelRegion, b: PixelRegion) -> PixelRegion {
-    let x = a.x.min(b.x);
-    let y = a.y.min(b.y);
-    PixelRegion {
-        x,
-        y,
-        width: (a.x + a.width).max(b.x + b.width) - x,
-        height: (a.y + a.height).max(b.y + b.height) - y,
-    }
-}
-
 impl Cell {
     fn add(&mut self, region: PixelRegion, value: f32, details: &[(&'static str, f64)]) {
-        self.region = Some(self.region.map_or(region, |bounds| union(bounds, region)));
+        self.region = Some(self.region.map_or(region, |bounds| bounds.union(region)));
         self.samples += 1;
         self.sum += f64::from(value);
         self.peak = self.peak.max(value);
@@ -568,7 +546,7 @@ impl Cell {
 
     fn merge(&mut self, other: Self) {
         if let Some(region) = other.region {
-            self.region = Some(self.region.map_or(region, |bounds| union(bounds, region)));
+            self.region = Some(self.region.map_or(region, |bounds| bounds.union(region)));
         }
         self.samples += other.samples;
         self.sum += other.sum;
@@ -650,7 +628,7 @@ impl Observations {
                         if let Some(next) = self.cells.get(&key)
                             && let (Some(current), Some(neighbor)) = (cell.region, next.region)
                         {
-                            let combined = union(current, neighbor);
+                            let combined = current.union(neighbor);
                             if combined.width <= max_edge && combined.height <= max_edge {
                                 cell.merge(self.cells.remove(&key).expect("observed tile exists"));
                                 queue.push_back((u, v));
@@ -809,7 +787,7 @@ pub(super) fn scan(review: &OperationReview<'_>, intent: Option<IntentMasks<'_>>
     // R4 skin and frequency operations render only the target support on the source grid.
     // Compare the expected mask too, including parts lying entirely outside that support.
     let area = if matches!(&review.op.adjustment, Adjustment::Retouch { .. }) {
-        expected_bounds.map_or(patch.area, |expected| union(patch.area, expected))
+        expected_bounds.map_or(patch.area, |expected| patch.area.union(expected))
     } else {
         patch.area
     };
@@ -1591,7 +1569,7 @@ fn merge_alignment(alignment: BTreeMap<(u32, u32), Alignment>, stride: u32) -> V
                 for column in x.saturating_sub(1)..=x + 1 {
                     let key = (column, row);
                     if let Some(tile) = tiles.get(&key) {
-                        let bounds = union(item.region, tile.region);
+                        let bounds = item.region.union(tile.region);
                         if bounds.width > 512 || bounds.height > 512 || !same_offset(&item, tile) {
                             continue;
                         }
@@ -1688,7 +1666,7 @@ impl Alignment {
             width: 1,
             height: 1,
         };
-        self.region = Some(self.region.map_or(pixel, |r| union(r, pixel)));
+        self.region = Some(self.region.map_or(pixel, |r| r.union(pixel)));
         self.samples += 1;
     }
 

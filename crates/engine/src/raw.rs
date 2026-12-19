@@ -157,8 +157,7 @@ impl RawSettings {
                     || !(1..=100).contains(&v.strength)
             })
         {
-            return Err(Error::new(
-                ErrorCode::InvalidArgument,
+            return Err(Error::argument(
                 "RAW settings are outside their documented ranges",
             ));
         }
@@ -230,10 +229,7 @@ fn key(asset_hash: &str, backend: &str, profile: &str, format: Option<&str>) -> 
 impl RawDevelopment {
     pub(crate) fn validate(&self, asset_hash: &str, width: u32, height: u32) -> Result<()> {
         if self.version != 1 || self.backend != "RawTherapee" || self.backend_version != VERSION {
-            return Err(Error::new(
-                ErrorCode::Unsupported,
-                "unsupported RAW development version",
-            ));
+            return Err(Error::unsupported("unsupported RAW development version"));
         }
         if (self.width, self.height) != (width, height)
             || self.profile_name != PROFILE
@@ -280,8 +276,7 @@ fn probe_version(backend: &Path, work: &Path) -> Result<Output> {
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn probe_version(_backend: &Path, _work: &Path) -> Result<Output> {
-    Err(Error::new(
-        ErrorCode::Unsupported,
+    Err(Error::unsupported(
         "the RAW backend is not supported on this platform",
     ))
 }
@@ -460,8 +455,7 @@ fn limited_output(mut command: Command, _directory: &Path, budget: u64) -> Resul
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn limited_output(_command: Command, _directory: &Path, _budget: u64) -> Result<Output> {
-    Err(Error::new(
-        ErrorCode::Unsupported,
+    Err(Error::unsupported(
         "RAW memory limiting requires macOS or Linux",
     ))
 }
@@ -530,8 +524,7 @@ pub(crate) fn develop(
     source.rewind()?;
     io::copy(source, &mut snapshot)?;
     if hash_file(&mut snapshot)? != asset_hash {
-        return Err(Error::new(
-            ErrorCode::SourceModified,
+        return Err(Error::source_modified(
             "RAW source changed during development",
         ));
     }
@@ -642,10 +635,7 @@ fn open_materialized(directory: &Path, record: &RawDevelopment) -> Result<File> 
         })
         .map_err(|e| {
             if e.kind() == io::ErrorKind::NotFound {
-                Error::new(
-                    ErrorCode::InvalidProject,
-                    "materialized RAW TIFF is missing",
-                )
+                Error::invalid_project("materialized RAW TIFF is missing")
             } else {
                 e.into()
             }

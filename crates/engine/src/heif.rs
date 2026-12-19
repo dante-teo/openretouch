@@ -205,10 +205,7 @@ fn dimensions(width: c_int, height: c_int) -> Result<(u32, u32)> {
         || h > MAX_DIMENSION
         || u64::from(w) * u64::from(h) > MAX_PIXELS
     {
-        return Err(Error::new(
-            ErrorCode::Unsupported,
-            "HEIC dimensions exceed image limits",
-        ));
+        return Err(Error::unsupported("HEIC dimensions exceed image limits"));
     }
     crate::resource::check_pixels(w, h, 48)?;
     Ok((w, h))
@@ -235,19 +232,13 @@ fn exif(api: &Heif, handle: Object) -> Result<Option<Vec<u8>>> {
         return Ok(None);
     }
     if count != 1 {
-        return Err(Error::new(
-            ErrorCode::Unsupported,
-            "HEIC contains multiple Exif blocks",
-        ));
+        return Err(Error::unsupported("HEIC contains multiple Exif blocks"));
     }
     let mut id = 0;
     let found = unsafe { (api.metadata_ids)(handle, kind, &mut id, 1) };
     let length = unsafe { (api.metadata_size)(handle, id) };
     if found != 1 || !(4..=16 * 1024 * 1024).contains(&length) {
-        return Err(Error::new(
-            ErrorCode::InvalidImage,
-            "invalid HEIC Exif block size",
-        ));
+        return Err(Error::invalid_image("invalid HEIC Exif block size"));
     }
     let mut bytes = vec![0; length];
     unsafe { (api.metadata)(handle, id, bytes.as_mut_ptr()) }.check()?;
@@ -262,10 +253,7 @@ fn exif(api: &Heif, handle: Object) -> Result<Option<Vec<u8>>> {
 
 fn reject_hdr(profile: &Nclx) -> Result<()> {
     if matches!(profile.transfer, 16 | 18) {
-        return Err(Error::new(
-            ErrorCode::Unsupported,
-            "HDR HEIC PQ and HLG are unsupported",
-        ));
+        return Err(Error::unsupported("HDR HEIC PQ and HLG are unsupported"));
     }
     Ok(())
 }
@@ -275,8 +263,7 @@ pub(crate) fn decode(file: &mut File) -> Result<(SourceInfo, Raster)> {
     let mut container = Vec::new();
     let length = file.metadata()?.len();
     if length > crate::resource::budget()? / 2 {
-        return Err(Error::new(
-            ErrorCode::Unsupported,
+        return Err(Error::unsupported(
             "HEIC container exceeds the configured memory budget",
         ));
     }
@@ -284,10 +271,7 @@ pub(crate) fn decode(file: &mut File) -> Result<(SourceInfo, Raster)> {
     file.take(length + 1).read_to_end(&mut container)?;
     let brand = container.get(8..12);
     if brand.is_some_and(|b| matches!(b, b"msf1" | b"hevc" | b"hevx")) {
-        return Err(Error::new(
-            ErrorCode::Unsupported,
-            "HEIC sequences are unsupported",
-        ));
+        return Err(Error::unsupported("HEIC sequences are unsupported"));
     }
 
     // The context borrows the container. Its handles and decoded image are released before the bytes drop.
@@ -299,10 +283,7 @@ pub(crate) fn decode(file: &mut File) -> Result<(SourceInfo, Raster)> {
         (api.read)(ctx, container.as_ptr(), container.len(), ptr::null_mut()).check()?;
     }
     if unsafe { (api.sequences)(ctx) } != 0 {
-        return Err(Error::new(
-            ErrorCode::Unsupported,
-            "HEIC sequences are unsupported",
-        ));
+        return Err(Error::unsupported("HEIC sequences are unsupported"));
     }
     let (mut handle_ptr, mut primary_id) = (ptr::null_mut(), 0);
     unsafe {
@@ -320,8 +301,7 @@ pub(crate) fn decode(file: &mut File) -> Result<(SourceInfo, Raster)> {
             )
         } != 0
         {
-            return Err(Error::new(
-                ErrorCode::Unsupported,
+            return Err(Error::unsupported(
                 "HEIC HDR mastering metadata is unsupported",
             ));
         }
@@ -330,10 +310,7 @@ pub(crate) fn decode(file: &mut File) -> Result<(SourceInfo, Raster)> {
     let source = handle.ptr();
     let count = unsafe { (api.item_count)(ctx) };
     if !(1..=65_536).contains(&count) {
-        return Err(Error::new(
-            ErrorCode::Unsupported,
-            "unsupported HEIC item count",
-        ));
+        return Err(Error::unsupported("unsupported HEIC item count"));
     }
     let mut items = vec![0; count as usize];
     let returned = unsafe { (api.items)(ctx, items.as_mut_ptr(), count) };
@@ -373,10 +350,7 @@ pub(crate) fn decode(file: &mut File) -> Result<(SourceInfo, Raster)> {
     }
     let icc_len = unsafe { (api.icc_size)(source) };
     if icc_len > 16 * 1024 * 1024 {
-        return Err(Error::new(
-            ErrorCode::Unsupported,
-            "HEIC ICC profile is too large",
-        ));
+        return Err(Error::unsupported("HEIC ICC profile is too large"));
     }
     let mut icc = vec![0; icc_len];
     if icc_len > 0 {
@@ -437,10 +411,7 @@ pub(crate) fn decode(file: &mut File) -> Result<(SourceInfo, Raster)> {
     let data = unsafe { (api.plane)(image, INTERLEAVED, &mut stride) };
     let row_bytes = width as usize * bytes_per_channel * channels;
     if data.is_null() || (stride.max(0) as usize) < row_bytes {
-        return Err(Error::new(
-            ErrorCode::InvalidImage,
-            "invalid HEIC RGB plane layout",
-        ));
+        return Err(Error::invalid_image("invalid HEIC RGB plane layout"));
     }
     let stride = stride as usize;
     let length = (height as usize - 1) * stride + row_bytes;

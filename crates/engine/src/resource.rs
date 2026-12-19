@@ -22,12 +22,7 @@ pub(crate) fn budget() -> Result<u64> {
         .and_then(|value| value.parse::<u64>().ok())
         .filter(|value| (64..=65_536).contains(value))
         .map(|value| value * MIB)
-        .ok_or_else(|| {
-            Error::new(
-                ErrorCode::InvalidArgument,
-                "OPENRETOUCH_MEMORY_MIB must be 64–65536",
-            )
-        })
+        .ok_or_else(|| Error::argument("OPENRETOUCH_MEMORY_MIB must be 64–65536"))
 }
 
 pub(crate) fn cache_limit() -> Result<Option<u64>> {

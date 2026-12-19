@@ -264,10 +264,7 @@ fn project_path(path: &Path) -> Result<PathBuf> {
         ));
     }
     if extension != Some("json") {
-        return Err(Error::new(
-            ErrorCode::InvalidArgument,
-            "project file must end in .json",
-        ));
+        return Err(Error::argument("project file must end in .json"));
     }
     path_text(path)?;
     let absolute = std::path::absolute(path)?;
@@ -319,8 +316,7 @@ fn flag_text(flag: Flag) -> &'static str {
 
 pub(crate) fn validate_page(offset: u32, limit: u32) -> Result<()> {
     if !(1..=200).contains(&limit) || offset > i32::MAX as u32 {
-        return Err(Error::new(
-            ErrorCode::InvalidArgument,
+        return Err(Error::argument(
             "use a limit of 1–200 and an offset of at most 2147483647",
         ));
     }
@@ -380,8 +376,7 @@ fn source_paths(input: &Path) -> Result<Vec<PathBuf>> {
                 ));
             }
             if raw::supported_extension(&format) && format != extension(&source) {
-                return Err(Error::new(
-                    ErrorCode::Unsupported,
+                return Err(Error::unsupported(
                     "RAW reference must retain its file extension",
                 ));
             }
@@ -389,8 +384,7 @@ fn source_paths(input: &Path) -> Result<Vec<PathBuf>> {
         return Ok(vec![source]);
     }
     if !source.is_dir() || source.extension().and_then(|e| e.to_str()) == Some("orp") {
-        return Err(Error::new(
-            ErrorCode::InvalidArgument,
+        return Err(Error::argument(
             "import requires a regular photo or a source directory",
         ));
     }
@@ -416,8 +410,7 @@ fn validate_request(request: Option<&str>) -> Result<()> {
         return Ok(());
     };
     if request.len() > 128 || request.trim().is_empty() || request.chars().any(char::is_control) {
-        return Err(Error::new(
-            ErrorCode::InvalidArgument,
+        return Err(Error::argument(
             "request ID must be 1–128 bytes without control characters",
         ));
     }
@@ -585,10 +578,7 @@ impl Project {
     /// Export a file embedded in the project to an explicit destination.
     pub fn extract_asset(&self, asset: &Path, output: &Path) -> Result<PathBuf> {
         if !crate::assets::asset_path_allowed(asset) {
-            return Err(Error::new(
-                ErrorCode::InvalidArgument,
-                "invalid project asset path",
-            ));
+            return Err(Error::argument("invalid project asset path"));
         }
         let mut source = crate::assets::open_regular(&self.root, asset).map_err(|error| {
             if error.kind() == io::ErrorKind::NotFound {
@@ -606,8 +596,7 @@ impl Project {
             .ok_or_else(|| Error::new(ErrorCode::InvalidArgument, "provide a file destination"))?
             .canonicalize()?;
         if parent.starts_with(self.cache_root()) {
-            return Err(Error::new(
-                ErrorCode::InvalidArgument,
+            return Err(Error::argument(
                 "choose an output outside the application cache",
             ));
         }
@@ -748,10 +737,7 @@ impl Project {
         request: Option<&str>,
     ) -> Result<Vec<Photo>> {
         if inputs.is_empty() {
-            return Err(Error::new(
-                ErrorCode::InvalidArgument,
-                "provide at least one import path",
-            ));
+            return Err(Error::argument("provide at least one import path"));
         }
         let args = inputs
             .iter()
@@ -801,17 +787,13 @@ impl Project {
     pub fn relink(&mut self, id: &str, source: &Path, request: Option<&str>) -> Result<Photo> {
         let source = source.canonicalize()?;
         if source.starts_with(self.cache_root()) || !source.is_file() {
-            return Err(Error::new(
-                ErrorCode::InvalidArgument,
-                "choose a retained original file",
-            ));
+            return Err(Error::argument("choose a retained original file"));
         }
         let key = signature("photos relink", &(id, &source))?;
         self.mutation(request, &key, |tx| {
             let photo = photo_in(tx, id)?;
             if photo.mode != ImportMode::Reference {
-                return Err(Error::new(
-                    ErrorCode::InvalidArgument,
+                return Err(Error::argument(
                     "embedded originals have no source path to relink",
                 ));
             }
@@ -945,10 +927,7 @@ impl Project {
                     || !photo.asset_hash.bytes().all(|c| c.is_ascii_hexdigit())
                     || photo.original_path != expected
                 {
-                    return Err(Error::new(
-                        ErrorCode::InvalidProject,
-                        "invalid stored asset path or hash",
-                    ));
+                    return Err(Error::invalid_project("invalid stored asset path or hash"));
                 }
                 self.root.join(&photo.original_path)
             }
@@ -1004,8 +983,7 @@ impl Project {
                 self.hash_render_file(&mut tiff)
             })? != development.tiff_blake3
             {
-                return Err(Error::new(
-                    ErrorCode::InvalidProject,
+                return Err(Error::invalid_project(
                     "RAW development changed while reading",
                 ));
             }
@@ -1017,10 +995,7 @@ impl Project {
             self.hash_render_file(original)
         })? != photo.asset_hash
         {
-            return Err(Error::new(
-                ErrorCode::SourceModified,
-                "source changed while reading",
-            ));
+            return Err(Error::source_modified("source changed while reading"));
         }
         Ok(result)
     }
@@ -1032,10 +1007,7 @@ impl Project {
     pub fn photos(&self, query: &PhotoQuery) -> Result<Page<Photo>> {
         validate_page(query.offset, query.limit)?;
         if query.min_rating.is_some_and(|rating| rating > 5) {
-            return Err(Error::new(
-                ErrorCode::InvalidArgument,
-                "rating must be between 0 and 5",
-            ));
+            return Err(Error::argument("rating must be between 0 and 5"));
         }
         let order = crate::collection::sort_order(query.sort, query.descending);
         let filter = "WHERE rating >= ?1 AND (?2 IS NULL OR flag = ?2)";
@@ -1059,6 +1031,14 @@ impl Project {
             offset: query.offset,
             limit: query.limit,
         })
+    }
+
+    pub(crate) fn list_records<T: DeserializeOwned>(&self, sql: &str) -> Result<Vec<T>> {
+        self.db
+            .prepare(sql)?
+            .query_map([], |row| row.get::<_, String>(0))?
+            .map(|row| serde_json::from_str(&row?).map_err(Into::into))
+            .collect()
     }
 
     pub(crate) fn mutation<T: DeserializeOwned + Serialize>(
@@ -1213,12 +1193,10 @@ impl Project {
         }
         let photo = self.photo(id)?;
         check_expected(&photo, expected)?;
-        let baseline = photo.raw_baseline.as_ref().ok_or_else(|| {
-            Error::new(
-                ErrorCode::Unsupported,
-                "RAW development requires an imported RAW source",
-            )
-        })?;
+        let baseline = photo
+            .raw_baseline
+            .as_ref()
+            .ok_or_else(|| Error::unsupported("RAW development requires an imported RAW source"))?;
         let current = revision_in(&self.db, photo.id, photo.current_revision)?;
         let active = current.graph.raw_develop.as_ref().unwrap_or(baseline);
         let mut source = self.open_verified_source(&photo)?;

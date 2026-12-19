@@ -300,16 +300,9 @@ pub(super) fn comparison(
     }
 
     let g = review.stage().geometry;
-    let area = detection::expand(
-        item.operation_region,
-        output.context,
-        PixelRegion {
-            x: 0,
-            y: 0,
-            width: g.width,
-            height: g.height,
-        },
-    );
+    let area = item
+        .operation_region
+        .grow(output.context, (g.width, g.height));
     let edge = if output.native {
         area.width.max(area.height)
     } else {

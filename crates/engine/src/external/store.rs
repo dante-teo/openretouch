@@ -52,15 +52,9 @@ pub(crate) fn validate_assets(project: &Project, db: &Connection) -> Result<()> 
             .root
             .join(relative(prepared.id))
             .join("manifest.json");
-        let saved: ExternalManifest = serde_json::from_reader(std::io::BufReader::new(File::open(
-            manifest_file,
-        )?))
-        .map_err(|_| {
-            Error::new(
-                ErrorCode::SourceModified,
-                "external input manifest is invalid",
-            )
-        })?;
+        let saved: ExternalManifest =
+            serde_json::from_reader(std::io::BufReader::new(File::open(manifest_file)?))
+                .map_err(|_| Error::source_modified("external input manifest is invalid"))?;
         if serde_json::to_vec(&saved)? != serde_json::to_vec(manifest)? {
             return Err(Error::new(
                 ErrorCode::SourceModified,
@@ -124,10 +118,7 @@ fn write_asset(
 fn open_asset(project: &Project, id: Uuid, asset: &ExternalAsset) -> Result<File> {
     let relative = relative(id);
     if asset.path.components().count() != 3 || !asset.path.starts_with(&relative) {
-        return Err(Error::new(
-            ErrorCode::InvalidProject,
-            "invalid external asset reference",
-        ));
+        return Err(Error::invalid_project("invalid external asset reference"));
     }
     let path = project
         .root
@@ -135,10 +126,7 @@ fn open_asset(project: &Project, id: Uuid, asset: &ExternalAsset) -> Result<File
         .canonicalize()
         .map_err(|error| {
             if error.kind() == std::io::ErrorKind::NotFound {
-                Error::new(
-                    ErrorCode::SourceModified,
-                    "required external patch asset is missing",
-                )
+                Error::source_modified("required external patch asset is missing")
             } else {
                 error.into()
             }
@@ -151,8 +139,7 @@ fn open_asset(project: &Project, id: Uuid, asset: &ExternalAsset) -> Result<File
     }
     let file = File::open(path)?;
     if file.metadata()?.len() != asset.bytes {
-        return Err(Error::new(
-            ErrorCode::SourceModified,
+        return Err(Error::source_modified(
             "external patch asset has changed size",
         ));
     }
@@ -162,8 +149,7 @@ fn open_asset(project: &Project, id: Uuid, asset: &ExternalAsset) -> Result<File
 pub(super) fn verify(project: &Project, id: Uuid, asset: &ExternalAsset) -> Result<()> {
     let mut file = open_asset(project, id, asset)?;
     if project::hash_file(&mut file)? != asset.blake3 {
-        return Err(Error::new(
-            ErrorCode::SourceModified,
+        return Err(Error::source_modified(
             "external patch asset checksum differs",
         ));
     }
@@ -174,10 +160,7 @@ pub(super) fn mask_samples(project: &Project, id: Uuid, asset: &ExternalAsset) -
     pipeline::check_size(asset.width, asset.height)?;
     let mut file = open_asset(project, id, asset)?;
     if project::hash_file(&mut file)? != asset.blake3 {
-        return Err(Error::new(
-            ErrorCode::SourceModified,
-            "external mask checksum differs",
-        ));
+        return Err(Error::source_modified("external mask checksum differs"));
     }
     use std::io::{Seek, SeekFrom};
     file.seek(SeekFrom::Start(0))?;
@@ -185,8 +168,7 @@ pub(super) fn mask_samples(project: &Project, id: Uuid, asset: &ExternalAsset) -
     if decoder.dimensions() != (asset.width, asset.height)
         || decoder.color_type() != image::ColorType::L16
     {
-        return Err(Error::new(
-            ErrorCode::InvalidProject,
+        return Err(Error::invalid_project(
             "external mask grid or format is invalid",
         ));
     }
@@ -218,8 +200,7 @@ pub(super) fn pixels(project: &Project, id: Uuid, record: &ExternalAsset) -> Res
     pipeline::check_size(record.width, record.height)?;
     resource::check_pixels(record.width, record.height, 16)?;
     if record.bytes != u64::from(record.width) * u64::from(record.height) * 16 {
-        return Err(Error::new(
-            ErrorCode::InvalidProject,
+        return Err(Error::invalid_project(
             "external raster size does not match its grid",
         ));
     }
@@ -229,8 +210,7 @@ pub(super) fn pixels(project: &Project, id: Uuid, record: &ExternalAsset) -> Res
     let data: &mut [u8] = bytemuck::cast_slice_mut(&mut pixels);
     file.read_exact(data)?;
     if blake3::hash(data).to_string() != record.blake3 {
-        return Err(Error::new(
-            ErrorCode::SourceModified,
+        return Err(Error::source_modified(
             "external patch asset checksum differs",
         ));
     }
@@ -528,13 +508,7 @@ impl Project {
     }
 
     pub fn external_preparations(&self) -> Result<Vec<ExternalPreparation>> {
-        let mut statement = self
-            .db
-            .prepare("SELECT record FROM external_preparations ORDER BY rowid")?;
-        statement
-            .query_map([], |row| row.get::<_, String>(0))?
-            .map(|record| Ok(serde_json::from_str(&record?)?))
-            .collect()
+        self.list_records("SELECT record FROM external_preparations ORDER BY rowid")
     }
 
     pub fn import_external(
@@ -551,8 +525,7 @@ impl Project {
         let source_blake3 = project::hash_file(&mut file)?;
         let (source, raster) = color::decode(&mut file)?;
         if project::hash_file(&mut file)? != source_blake3 {
-            return Err(Error::new(
-                ErrorCode::SourceModified,
+            return Err(Error::source_modified(
                 "external input changed during import",
             ));
         }

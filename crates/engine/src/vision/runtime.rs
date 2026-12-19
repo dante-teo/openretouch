@@ -142,9 +142,6 @@ impl VisionCapabilities {
     }
 }
 
-fn invalid(message: impl Into<String>) -> Error {
-    Error::new(ErrorCode::InvalidArgument, message)
-}
 fn failure(message: impl Into<String>) -> Error {
     Error::new(ErrorCode::Inference, message)
 }
@@ -260,10 +257,7 @@ fn analysis_by(db: &Connection, column: &str, value: &str) -> Result<Option<Visi
 fn decode_analysis(record: &str) -> Result<VisionAnalysis> {
     let analysis: VisionAnalysis = serde_json::from_str(record)?;
     if analysis.version != 1 {
-        return Err(Error::new(
-            ErrorCode::Unsupported,
-            "unsupported vision analysis version",
-        ));
+        return Err(Error::unsupported("unsupported vision analysis version"));
     }
     Ok(analysis)
 }
@@ -331,7 +325,7 @@ impl WorkerPrompt {
         if prompt.positive.len() + prompt.negative.len() > 32
             || (prompt.bounds.is_none() && prompt.positive.is_empty())
         {
-            return Err(invalid(
+            return Err(Error::argument(
                 "each subject prompt needs a box or positive point and at most 32 points",
             ));
         }
@@ -340,7 +334,9 @@ impl WorkerPrompt {
             p.iter()
                 .map(|p| {
                     if !(0.0..w).contains(&p.x) || !(0.0..h).contains(&p.y) {
-                        Err(invalid("segmentation prompt is outside the source image"))
+                        Err(Error::argument(
+                            "segmentation prompt is outside the source image",
+                        ))
                     } else {
                         Ok([(p.x / w) as f32, (p.y / h) as f32])
                     }
@@ -354,7 +350,7 @@ impl WorkerPrompt {
                 ((rect.x + rect.width) / w) as f32,
                 ((rect.y + rect.height) / h) as f32,
             ]),
-            Some(_) => return Err(invalid("prompt box is outside the source image")),
+            Some(_) => return Err(Error::argument("prompt box is outside the source image")),
             None => None,
         };
         Ok(Self {
@@ -816,8 +812,7 @@ impl Project {
         }
         let capabilities = VisionCapabilities::discover();
         if !capabilities.compatible_platform {
-            return Err(Error::new(
-                ErrorCode::Unsupported,
+            return Err(Error::unsupported(
                 "vision CPU worker is qualified on macOS Apple Silicon",
             ));
         }
@@ -827,7 +822,9 @@ impl Project {
         config.onnx = canonical(config.onnx, false)?;
         config.mediapipe = canonical(config.mediapipe, false)?;
         if config.litert.file_name().and_then(|s| s.to_str()) != Some("libLiteRt.dylib") {
-            return Err(invalid("LiteRT runtime filename must be libLiteRt.dylib"));
+            return Err(Error::argument(
+                "LiteRT runtime filename must be libLiteRt.dylib",
+            ));
         }
         let installation = VisionInstallation {
             id: Uuid::new_v4(),
@@ -851,13 +848,7 @@ impl Project {
     }
 
     pub fn vision_installations(&self) -> Result<Vec<VisionInstallation>> {
-        let mut statement = self
-            .db
-            .prepare("SELECT record FROM vision_installations ORDER BY rowid")?;
-        statement
-            .query_map([], |r| r.get::<_, String>(0))?
-            .map(|r| Ok(serde_json::from_str(&r?)?))
-            .collect()
+        self.list_records("SELECT record FROM vision_installations ORDER BY rowid")
     }
 
     pub fn vision_check(&self, id: Uuid) -> Result<VisionInstallation> {
@@ -881,7 +872,7 @@ impl Project {
             || !(1..=120).contains(&command.timeout_seconds)
             || command.cancel_id.is_some_and(|id| id.is_nil())
         {
-            return Err(invalid(
+            return Err(Error::argument(
                 "vision requires at most 12 prompts, a non-nil cancellation ID and timeout of 1–120 seconds",
             ));
         }
@@ -1043,10 +1034,7 @@ impl Project {
             .join(format!("running-{id}"));
         fs::remove_file(path).map_err(|e| {
             if e.kind() == io::ErrorKind::NotFound {
-                Error::new(
-                    ErrorCode::NotFound,
-                    "no active analysis with that cancellation ID",
-                )
+                Error::not_found("no active analysis with that cancellation ID")
             } else {
                 e.into()
             }

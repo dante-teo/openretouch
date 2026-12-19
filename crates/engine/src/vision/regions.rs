@@ -77,12 +77,8 @@ pub(crate) fn region_binding(
         )
         .optional()?;
     raw.map(|id| {
-        Uuid::parse_str(&id).map_err(|_| {
-            Error::new(
-                ErrorCode::InvalidProject,
-                "invalid mask in anatomical binding",
-            )
-        })
+        Uuid::parse_str(&id)
+            .map_err(|_| Error::invalid_project("invalid mask in anatomical binding"))
     })
     .transpose()
 }
@@ -98,10 +94,6 @@ pub(crate) fn subject_laterality(db: &Connection, subject: Uuid) -> Result<Later
     raw.map_or(Ok(Laterality::Unknown), |v| Ok(serde_json::from_str(&v)?))
 }
 
-fn invalid(message: impl Into<String>) -> Error {
-    Error::new(ErrorCode::InvalidArgument, message)
-}
-
 pub(crate) fn validate_role(name: &str) -> Result<()> {
     if name.is_empty()
         || name.len() > 64
@@ -109,7 +101,7 @@ pub(crate) fn validate_role(name: &str) -> Result<()> {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
     {
-        return Err(invalid(
+        return Err(Error::argument(
             "subject role needs 1–64 ASCII letters, digits, underscores or hyphens",
         ));
     }
@@ -497,7 +489,9 @@ fn check_analysis(photo: &Photo, analysis: &VisionAnalysis) -> Result<()> {
         || analysis.width != photo.source.width
         || analysis.height != photo.source.height
     {
-        return Err(invalid("analysis belongs to a different photo source"));
+        return Err(Error::argument(
+            "analysis belongs to a different photo source",
+        ));
     }
     Ok(())
 }
@@ -663,7 +657,7 @@ pub(crate) fn resolve_scene(
     let analysis = analysis_in(&project.db, id)?;
     check_analysis(photo, &analysis)?;
     if ![Region::Foreground, Region::Background].contains(&region) {
-        return Err(invalid(
+        return Err(Error::argument(
             "scene selection supports background and foreground",
         ));
     }
@@ -775,7 +769,9 @@ impl Project {
         request: Option<&str>,
     ) -> Result<SubjectInspection> {
         if [Region::Background, Region::Foreground].contains(&input.region) {
-            return Err(invalid("scene regions cannot be bound to a subject"));
+            return Err(Error::argument(
+                "scene regions cannot be bound to a subject",
+            ));
         }
         let key = signature("subjects bind-region", &(photo, &input))?;
         self.mutation(request, &key, |tx| {
@@ -786,7 +782,7 @@ impl Project {
                 let mask = mask_in(tx, id)?;
                 check_photo(&mask, &photo)?;
                 if mask.nonzero_pixels == 0 {
-                    return Err(invalid("verified region mask is empty"));
+                    return Err(Error::argument("verified region mask is empty"));
                 }
                 tx.execute(
                     "INSERT INTO subject_regions(subject_id,region,mask_id) VALUES (?1,?2,?3)

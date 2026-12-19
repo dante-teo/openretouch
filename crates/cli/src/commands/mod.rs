@@ -233,20 +233,21 @@ pub(super) struct NativeRoi {
     pub(super) roi: Option<PixelRegion>,
 }
 
+fn coordinates<T: std::str::FromStr>(value: &str) -> Option<[T; 4]> {
+    let mut parts = value.split(',');
+    let mut next = || parts.next()?.parse().ok();
+    let values = [next()?, next()?, next()?, next()?];
+    parts.next().is_none().then_some(values)
+}
+
 fn parse_roi(value: &str) -> std::result::Result<PixelRegion, &'static str> {
-    let parts: Vec<_> = value
-        .split(',')
-        .map(str::parse::<u32>)
-        .collect::<std::result::Result<_, _>>()
-        .map_err(|_| "use x,y,width,height in integer pixels")?;
-    let [x, y, width, height] = parts.as_slice() else {
-        return Err("use x,y,width,height in integer pixels");
-    };
+    let [x, y, width, height] =
+        coordinates(value).ok_or("use x,y,width,height in integer pixels")?;
     Ok(PixelRegion {
-        x: *x,
-        y: *y,
-        width: *width,
-        height: *height,
+        x,
+        y,
+        width,
+        height,
     })
 }
 
@@ -258,19 +259,12 @@ pub(super) struct Guard {
 }
 
 fn parse_rect(value: &str) -> std::result::Result<Rect, &'static str> {
-    let values: Vec<f64> = value
-        .split(',')
-        .map(str::parse)
-        .collect::<std::result::Result<_, _>>()
-        .map_err(|_| "use four numbers: x,y,width,height")?;
-    let [x, y, width, height] = values.as_slice() else {
-        return Err("use four numbers: x,y,width,height");
-    };
+    let [x, y, width, height] = coordinates(value).ok_or("use four numbers: x,y,width,height")?;
     Ok(Rect {
-        x: *x,
-        y: *y,
-        width: *width,
-        height: *height,
+        x,
+        y,
+        width,
+        height,
     })
 }
 
@@ -355,5 +349,27 @@ pub(crate) fn run(cli: Cli) -> Result<Response> {
         Command::Watermarks { command } => delivery::watermarks(&context, command),
         Command::Batch { command } => delivery::batch(&context, command),
         Command::Jobs { command } => delivery::jobs(&context, command),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_rect, parse_roi};
+
+    #[test]
+    fn coordinate_parsers_keep_distinct_numeric_domains() {
+        assert_eq!(parse_roi("2,3,4,5").unwrap().height, 5);
+        assert_eq!(parse_rect("-0.5,3,4,5").unwrap().x, -0.5);
+        assert!(parse_roi("-0.5,3,4,5").is_err());
+        for input in ["1,2,3", "1,2,3,4,", "1,,3,4", "1,2,3,4,5"] {
+            assert_eq!(
+                parse_rect(input).unwrap_err(),
+                "use four numbers: x,y,width,height"
+            );
+            assert_eq!(
+                parse_roi(input).unwrap_err(),
+                "use x,y,width,height in integer pixels"
+            );
+        }
     }
 }

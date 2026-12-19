@@ -170,10 +170,7 @@ impl ExportOptions {
             ));
         }
         if !(0.0..=1.0).contains(&self.upscale_strength.unwrap_or(1.)) {
-            return Err(Error::new(
-                ErrorCode::InvalidArgument,
-                "upscale strength must be between 0 and 1",
-            ));
+            return Err(Error::argument("upscale strength must be between 0 and 1"));
         }
         if self.upscale_regions.len() > 64 || self.upscale_regions.iter().any(|r| !r.valid()) {
             return Err(Error::new(
@@ -184,8 +181,7 @@ impl ExportOptions {
         if self.gamut_mapping == GamutMapping::Compress
             && matches!(self.profile, ExportProfile::Custom { .. })
         {
-            return Err(Error::new(
-                ErrorCode::Unsupported,
+            return Err(Error::unsupported(
                 "gamut compression requires a built-in output profile",
             ));
         }
@@ -199,18 +195,14 @@ impl ExportOptions {
             ));
         }
         if !(0.0..=2.0).contains(&self.sharpening) || self.watermarks.len() > 16 {
-            return Err(Error::new(
-                ErrorCode::InvalidArgument,
+            return Err(Error::argument(
                 "use sharpening from 0 to 2 and up to 16 watermarks",
             ));
         }
         if let Some(resize) = &self.resize {
             resize.validate()?;
             if self.upscale.is_some() && resize.mode != ResizeMode::Fit {
-                return Err(Error::new(
-                    ErrorCode::InvalidArgument,
-                    "AI upscaling requires fit resize mode",
-                ));
+                return Err(Error::argument("AI upscaling requires fit resize mode"));
             }
         }
         self.watermarks.iter().try_for_each(Watermark::validate)
@@ -284,17 +276,13 @@ impl ExportProfile {
         }
         if let Self::Custom { icc } = self {
             if !(128..=1024 * 1024).contains(&icc.len()) {
-                return Err(Error::new(
-                    ErrorCode::InvalidArgument,
+                return Err(Error::argument(
                     "custom ICC size must be 128 bytes to 1 MiB",
                 ));
             }
             let profile = color::parse_icc(icc)?;
             if profile.color_space() != ColorSpaceSignature::RgbData {
-                return Err(Error::new(
-                    ErrorCode::Unsupported,
-                    "custom output ICC must describe RGB",
-                ));
+                return Err(Error::unsupported("custom output ICC must describe RGB"));
             }
             output_transform(&profile)?;
             return Ok(icc.clone());
@@ -332,8 +320,7 @@ impl ExportProfile {
                     .map_err(color::cms_error)?,
             ),
             Self::Custom { .. } => {
-                return Err(Error::new(
-                    ErrorCode::Unsupported,
+                return Err(Error::unsupported(
                     "custom ICC has no built-in linear equivalent",
                 ));
             }
@@ -471,8 +458,7 @@ impl ColorSamples {
             if rgb.iter().all(|value| value.is_finite()) {
                 Ok(quantize(rgb.map(|v| v.clamp(0.0, 1.0)), alpha))
             } else {
-                Err(Error::new(
-                    ErrorCode::InvalidImage,
+                Err(Error::invalid_image(
                     "ICC conversion produced a non-finite sample",
                 ))
             }
@@ -731,8 +717,7 @@ fn exif_value(buffer: &mut ValueBuffer) -> Result<Value> {
         Type::FLOAT => Value::Float(native_values(bytes).collect()),
         Type::DOUBLE => Value::Double(native_values(bytes).collect()),
         _ => {
-            return Err(Error::new(
-                ErrorCode::Unsupported,
+            return Err(Error::unsupported(
                 "TIFF metadata field has an unsupported value type",
             ));
         }
@@ -829,10 +814,7 @@ impl Metadata {
                     let mut bytes = Vec::new();
                     for text in values {
                         if !text.is_ascii() || text.contains(&0) {
-                            return Err(Error::new(
-                                ErrorCode::Unsupported,
-                                "invalid TIFF metadata ASCII text",
-                            ));
+                            return Err(Error::unsupported("invalid TIFF metadata ASCII text"));
                         }
                         bytes.extend_from_slice(text);
                         bytes.push(0);
@@ -899,17 +881,13 @@ impl Metadata {
                 .find(|field| field.tag == tag && field.ifd_num == In::PRIMARY)
         };
         if primary(Tag::Orientation).is_some_and(|field| field.value.get_uint(0) != Some(1)) {
-            return Err(Error::new(
-                ErrorCode::InvalidImage,
+            return Err(Error::invalid_image(
                 "export has stale orientation metadata",
             ));
         }
         for field in data.iter().filter(|field| field.tag != Tag::Orientation) {
             if !self.0.iter().any(|expected| expected.tag == field.tag) {
-                return Err(Error::new(
-                    ErrorCode::InvalidImage,
-                    "export contains unrequested metadata",
-                ));
+                return Err(Error::invalid_image("export contains unrequested metadata"));
             }
         }
         let mut tags = Vec::with_capacity(self.0.len());
@@ -1128,10 +1106,7 @@ pub(crate) fn encode(
         .par_iter()
         .any(|p| p.iter().any(|value| !value.is_finite()))
     {
-        return Err(Error::new(
-            ErrorCode::InvalidImage,
-            "render contains a non-finite sample",
-        ));
+        return Err(Error::invalid_image("render contains a non-finite sample"));
     }
     let position = file.stream_position()?;
     let mut writer = BufWriter::new(StagedOutput {
@@ -1214,12 +1189,7 @@ fn set_metadata(encoder: &mut impl ImageEncoder, metadata: &Metadata, icc: &[u8]
 
 pub(crate) fn verify_subsampling(path: &Path, sampling: JpegSubsampling) -> Result<()> {
     // The explicit sampling encoder emits a baseline SOF0 before the first scan.
-    let error = || {
-        Error::new(
-            ErrorCode::InvalidImage,
-            "encoded JPEG chroma sampling does not match the request",
-        )
-    };
+    let error = || Error::invalid_image("encoded JPEG chroma sampling does not match the request");
     let mut reader = BufReader::new(File::open(path)?);
     let mut marker = [0u8; 2];
     reader.read_exact(&mut marker)?;

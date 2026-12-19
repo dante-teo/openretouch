@@ -439,25 +439,11 @@ impl Area {
     }
 
     fn union(self, other: Self) -> Self {
-        let x = self.x.min(other.x);
-        let y = self.y.min(other.y);
-        Self {
-            x,
-            y,
-            width: (self.x + self.width).max(other.x + other.width) - x,
-            height: (self.y + self.height).max(other.y + other.height) - y,
-        }
+        PixelRegion::from(self).union(other.into()).into()
     }
 
     fn grow(self, margin: u32, size: (u32, u32)) -> Self {
-        let x = self.x.saturating_sub(margin);
-        let y = self.y.saturating_sub(margin);
-        Self {
-            x,
-            y,
-            width: (self.x + self.width + margin).min(size.0) - x,
-            height: (self.y + self.height + margin).min(size.1) - y,
-        }
+        PixelRegion::from(self).grow(margin, size).into()
     }
 
     fn len(self) -> usize {

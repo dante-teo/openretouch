@@ -169,10 +169,7 @@ pub struct StyleRevision {
 
 pub(crate) fn check_strength(strength: f64) -> Result<()> {
     if !(0.0..=1.0).contains(&strength) {
-        return Err(Error::new(
-            ErrorCode::InvalidArgument,
-            "style strength must be in [0, 1]",
-        ));
+        return Err(Error::argument("style strength must be in [0, 1]"));
     }
     Ok(())
 }
@@ -192,8 +189,7 @@ fn validate_adjustment(adjustment: &Adjustment) -> Result<()> {
 
 pub(crate) fn validate_preset(preset: &Preset) -> Result<()> {
     if !preset.reshapes.is_empty() {
-        return Err(Error::new(
-            ErrorCode::Unsupported,
+        return Err(Error::unsupported(
             "mapped reshapes have no style strength semantics",
         ));
     }
@@ -264,10 +260,7 @@ impl Graph {
                 || group.edition == 0
                 || !groups.insert(group.shared.id)
             {
-                return Err(Error::new(
-                    ErrorCode::InvalidGraph,
-                    "invalid or duplicate style group",
-                ));
+                return Err(Error::invalid_graph("invalid or duplicate style group"));
             }
             check_strength(group.shared.strength)?;
             if let Some(strength) = group.strength_override {
@@ -355,10 +348,7 @@ fn inspect_instance(revision: &Revision, id: Uuid) -> Result<StyleInstance> {
 
 fn selected(db: &Connection, targets: &[PresetTarget]) -> Result<Vec<Photo>> {
     if !(1..=200).contains(&targets.len()) {
-        return Err(Error::new(
-            ErrorCode::InvalidArgument,
-            "select 1–200 photos",
-        ));
+        return Err(Error::argument("select 1–200 photos"));
     }
     let mut seen = HashSet::with_capacity(targets.len());
     targets
@@ -366,8 +356,7 @@ fn selected(db: &Connection, targets: &[PresetTarget]) -> Result<Vec<Photo>> {
         .map(|target| {
             let photo = photo_in(db, &target.photo)?;
             if !seen.insert(photo.id) {
-                return Err(Error::new(
-                    ErrorCode::InvalidArgument,
+                return Err(Error::argument(
                     "style targets contain the same photo twice",
                 ));
             }
@@ -441,10 +430,7 @@ impl Project {
                 .map(|slot| (slot.operation, &slot.semantic))
                 .collect();
             if selected.len() != slots.len() || !(1..=128).contains(&slots.len()) {
-                return Err(Error::new(
-                    ErrorCode::InvalidArgument,
-                    "name 1–128 distinct operations to capture",
-                ));
+                return Err(Error::argument("name 1–128 distinct operations to capture"));
             }
             let id = Uuid::new_v4();
             let mut items = Vec::with_capacity(slots.len());
@@ -504,10 +490,7 @@ impl Project {
                 });
             }
             if !selected.is_empty() {
-                return Err(Error::new(
-                    ErrorCode::NotFound,
-                    "one or more capture operations were not found",
-                ));
+                return Err(Error::not_found("one or more capture operations were not found"));
             }
             let preset = Preset {
                 version: 1,
@@ -569,10 +552,7 @@ impl Project {
                     defaults.strength = strength;
                     defaults.enabled = enabled;
                     defaults.generation = defaults.generation.checked_add(1).ok_or_else(|| {
-                        Error::new(
-                            ErrorCode::InvalidProject,
-                            "style generation counter overflow",
-                        )
+                        Error::invalid_project("style generation counter overflow")
                     })?;
                     defaults.store(tx)?;
                 }
