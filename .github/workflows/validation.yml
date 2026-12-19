@@ -9,12 +9,13 @@ on:
   pull_request:
     paths-ignore: *docs
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
 
 concurrency:
-  group: validation-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -45,7 +46,5 @@ jobs:
           key: tests-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock', 'crates/vision/Cargo.lock') }}
           restore-keys: |
             tests-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.version }}-
-      - run: cargo test --workspace --locked --tests
-      - run: cargo test --manifest-path crates/vision/Cargo.toml --no-default-features --bin openretouch-upscale --locked
       - run: python3 -m pip install -r spikes/benchmark/requirements.txt
-      - run: python3 -m unittest discover -s spikes/benchmark -p 'test_*.py'
+      - run: bash spikes/validate.sh

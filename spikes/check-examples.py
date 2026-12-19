@@ -129,6 +129,7 @@ def main():
            "OPENRETOUCH_CACHE_MIB": "0", "RAYON_NUM_THREADS": "2"}
     with tempfile.TemporaryDirectory(prefix="openretouch-examples-") as temporary:
         directory = Path(temporary)
+        env["OPENRETOUCH_CACHE_DIR"] = str(directory / "cache")
         photo = directory / "original photo.png"
         image = Image.new("RGB", (72, 48))
         image.putdata([(70 + x, 65 + y, 60 + (x + y) // 2)

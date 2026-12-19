@@ -256,7 +256,14 @@ fn new_database() -> Result<Connection> {
 }
 
 fn project_path(path: &Path) -> Result<PathBuf> {
-    if path.extension().and_then(|extension| extension.to_str()) != Some("json") {
+    let extension = path.extension().and_then(|extension| extension.to_str());
+    if extension == Some("orp") && path.is_dir() {
+        return Err(Error::new(
+            ErrorCode::InvalidArgument,
+            "Open this .orp folder in its original OpenRetouch release and export the edits you need before creating a .json project.",
+        ));
+    }
+    if extension != Some("json") {
         return Err(Error::new(
             ErrorCode::InvalidArgument,
             "project file must end in .json",

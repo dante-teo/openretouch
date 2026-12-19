@@ -7,7 +7,10 @@ permissions:
   contents: read
 
 jobs:
+  validate:
+    uses: ./.github/workflows/validation.yml
   package:
+    needs: validate
     name: Package ${{ matrix.platform }}
     strategy:
       fail-fast: false
