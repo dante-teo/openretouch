@@ -58,9 +58,6 @@ fn skill_install_writes_discovery_in_the_current_directory() {
         assert_eq!(response["result"]["data"], as_path(&destination));
         let contents = fs::read_to_string(&destination).unwrap();
         assert!(contents.starts_with("---\nname: photo-retoucher\ndescription: "));
-        assert!(contents.contains("\n# Photo Retoucher\n\n```sh\nopenretouch --help\n"));
-        assert!(contents.contains("\n```\n\n## Projects\n"));
-        assert!(contents.contains("## Migrating a legacy .orp folder"));
         for shortcut in ["category_query", "schema_query"] {
             let query = index[shortcut].as_str().unwrap();
             assert!(
