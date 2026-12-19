@@ -44,7 +44,6 @@ fn diffuse_skin(
     }
     samples.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
     let n = samples.len();
-    // Use the lower-middle band of the target when no clean skin was specified.
     let (lo, hi) = if explicit {
         (n / 8, n * 7 / 8)
     } else {
@@ -136,8 +135,6 @@ pub(super) fn apply(
                 return;
             }
 
-            // A smooth, monotone shoulder retains the shape of the light. Apply only
-            // the low-band luminance change so pores and other detail stay in place.
             let shoulder = (reference.knee * 0.45).max(0.018);
             let removed = (0.94 * weight * excess * (excess / (excess + shoulder))).min(y * 0.75);
             let target_y = y - removed;
@@ -148,8 +145,6 @@ pub(super) fn apply(
                 let length = ref_a.hypot(ref_b);
                 let projection = (base_a * ref_a + base_b * ref_b) / (base_l * length);
                 let off_axis = (base_a * ref_b - base_b * ref_a).abs() / (base_l * length);
-                // Restore missing chroma along the reference hue. Fade the estimate
-                // where existing color disagrees, and retain the original color residual.
                 let agreement =
                     (1.0 - smooth(off_axis / 0.065)) * smooth((projection + 0.025) / 0.025);
                 let missing = (length - projection).clamp(0.0, 0.085);

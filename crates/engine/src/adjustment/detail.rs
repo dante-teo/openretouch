@@ -26,8 +26,6 @@ pub(crate) fn scratch_bytes(width: u32, height: u32, radius: f32) -> u64 {
     16 * u64::from(width) * rows as u64
 }
 
-// Each input row only contributes to its own horizontal pass. Keep the
-// horizontally filtered halo until both adjacent output bands have used it.
 fn filter_bands(
     raster: &mut Raster,
     kernel: &[(isize, f32)],
@@ -62,7 +60,6 @@ fn filter_bands(
 }
 
 fn range_weight(delta: f32, threshold: f32) -> f32 {
-    // Compact range kernel. Opposite sides of strong edges have zero influence.
     (1.0 - (delta / threshold).powi(2)).max(0.0).powi(2)
 }
 
@@ -97,8 +94,6 @@ fn denoise(
 ) {
     let (width, height) = (raster.width as usize, raster.height as usize);
     let chroma = kind == DetailKind::ChromaNoiseReduction;
-    // The horizontal pass retains original working luminance as an edge guide for
-    // the vertical pass. Filter the perceptual color components independently.
     filter_bands(
         raster,
         kernel,
@@ -241,8 +236,6 @@ fn enhance(
                 }
                 let residual = y - sum / total;
                 let scale = noise_scale(y, threshold);
-                // Taper detail gain in the deepest shadows where small
-                // undershoots can quantize previously resolved tones to black.
                 let signal = smooth(0.15 * scale, scale, residual.abs()) * smooth(0.0, 0.008, y);
                 let protection = 1.0 - smooth(scale, 4.0 * scale, residual.abs());
                 let gain = signal
@@ -262,8 +255,6 @@ fn enhance(
                     lower = lower.min(local_min);
                     upper = upper.max(local_max);
                 }
-                // Avoid new extrema at hard edges. Limit any permitted growth
-                // to a fraction of the original 3x3 luminance range.
                 let limit = (upper - lower) * 0.33;
                 let proposed = (residual * gain).clamp(-limit, limit);
                 let target = (y + proposed * strength).clamp(lower, upper);

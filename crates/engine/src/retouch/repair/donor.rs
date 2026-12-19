@@ -75,8 +75,6 @@ fn signature(raster: &Raster, center: Point, radius: f64, donor: bool) -> Option
         result.boundary[i] = inner[0];
         *radial_delta = inner[0] - outer[0];
 
-        // The destination core may contain the defect. Compare gradients just outside
-        // it to gradients measured both outside and within the donor footprint.
         let p = if donor && i % 2 == 0 {
             at(radius * 0.6)
         } else {
@@ -91,8 +89,6 @@ fn signature(raster: &Raster, center: Point, radius: f64, donor: bool) -> Option
             result.orientation[1] += dx * dy / (24.0 * magnitude);
         }
     }
-    // Affine illumination is restored by healing. Compare the residual shape,
-    // so an evenly lit donor can still match a gently shaded destination.
     remove_lighting_trend(&mut result.boundary);
     remove_lighting_trend(&mut radial);
     result.coarse = radial.into_iter().map(f32::abs).sum::<f32>() / 24.0;

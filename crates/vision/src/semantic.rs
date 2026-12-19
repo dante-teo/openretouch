@@ -36,7 +36,6 @@ pub fn run(photo: &RgbImage, path: &str) -> Result<Vec<f32>> {
     if scores.iter().any(|score| !score.is_finite()) {
         return Err("non-finite segmentation score".into());
     }
-    // Save signed class margins rather than pretending they are calibrated probabilities.
     let margins = scores
         .chunks_exact(6)
         .flat_map(|classes| {

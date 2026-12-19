@@ -32,7 +32,6 @@ impl Rect {
     }
 
     pub(crate) fn fits(self, bounds: Self) -> bool {
-        // Mapping corners and reconstructing their far edge can round in opposite directions.
         let edge_at_most = |edge: f64, limit: f64| {
             edge <= limit || edge - limit <= 4.0 * f64::EPSILON * limit.abs().max(1.0)
         };
@@ -342,7 +341,6 @@ pub enum Adjustment {
 }
 
 impl Adjustment {
-    // Checks that do not need a photo or the result of earlier edits.
     pub(crate) fn validate_parameters(&self, strength: f64) -> Result<()> {
         if !(0.0..=1.0).contains(&strength) {
             return Err(Error::invalid_graph("strength must be between 0 and 1"));
@@ -707,7 +705,9 @@ pub struct RenderPlan {
     pub path: PathBuf,
     pub format: OutputFormat,
     pub quality: u8,
-    /// Absent on legacy jobs, which retain their original bilinear preview.
+    #[schemars(
+        description = "Absent on legacy jobs, which retain their original bilinear preview."
+    )]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview_filter: Option<PreviewFilter>,
     #[serde(default, skip_serializing_if = "crate::ExportOptions::is_default")]
@@ -907,7 +907,6 @@ fn operation_stage(previous: &Stage, op: &Operation, strength: f64) -> Result<St
     operation_stage_with_identity(previous, op, strength, &op.adjustment)
 }
 
-// A migration supplies the exact saved adjustment bytes to resolve existing anchors.
 pub(crate) fn operation_stage_with_identity(
     previous: &Stage,
     op: &Operation,
@@ -1073,7 +1072,6 @@ pub(crate) fn operation_stage_with_identity(
             hash.update(b"harmonize-v2-continuous-limit");
         }
         if let Some(step) = stage.step {
-            // Old geometry caches could contain extra resampling across a neutral edit.
             hash.update(b"geometry-fusion-v2");
             hash.update(&serde_json::to_vec(&step)?);
         }

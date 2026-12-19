@@ -119,7 +119,6 @@ impl Grid {
         if x1 <= x0 || y1 <= y0 {
             return Err(argument("path has empty bounds"));
         }
-        // Scan each of the four subpixel rows once. Only crossing edges are sorted.
         let bounds = Rect {
             x: x0,
             y: y0,
@@ -221,7 +220,6 @@ fn ellipse(grid: &Grid, rect: Rect, degrees: f64, feather: f64) -> Result<Vec<f3
         if feather == 0.0 || (q - 1.0) * a.min(b) >= feather {
             return 0.0;
         }
-        // Find the closest point on the ellipse using the nonnegative Lagrange multiplier.
         let mut lo = 0.0;
         let mut hi = u.hypot(v) * (1.0 - 1.0 / q) * a.max(b);
         let closest = |t| [u / (1.0 + t / (a * a)), v / (1.0 + t / (b * b))];
@@ -252,7 +250,6 @@ pub(super) fn evaluate(
             if !rect.fits(grid.frame()) {
                 return Err(argument("selection bounds must fit the source grid"));
             }
-            // Exact area for axis-aligned rectangles, including subpixel edges.
             let (x0, x1, y0, y1) = grid.edges(*rect);
             let mut out = vec![0.0; grid.len()];
             out.par_chunks_mut(grid.width)
@@ -669,7 +666,6 @@ fn filter(grid: &Grid, input: Vec<f32>, radius: u32, kind: Filter) -> Result<Vec
     }
     let mut columns = vec![0.0; grid.len()];
     let mut out = vec![0.0; grid.len()];
-    // Transpose in tiles to keep both passes sequential within each line.
     out.par_chunks_mut(grid.width)
         .zip(input.par_chunks(grid.width))
         .for_each(|(out, row)| {
@@ -914,8 +910,6 @@ pub(super) fn guided(
         })
         .collect();
     drop(mean_guide);
-    // Limit the filter to the original uncertain boundary. Uniform interiors and
-    // exteriors keep their original value exactly, including protected zeros.
     a = average(a)?;
     b = average(b)?;
     Ok(values

@@ -37,8 +37,6 @@ fn corresponding_region(from: &Stage, to: &Stage, region: PixelRegion) -> Option
     {
         (0.0, 0.0)
     } else {
-        // Integer crops preserve exact pixel correspondence. Other transforms
-        // can resample or move the observations within their original bounds.
         if from.deformation_key.is_some()
             || to.deformation_key.is_some()
             || a.lens.is_some()

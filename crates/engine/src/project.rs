@@ -366,7 +366,6 @@ fn source_paths(input: &Path) -> Result<Vec<PathBuf>> {
                 .unwrap_or("")
                 .to_ascii_lowercase()
         };
-        // Several RAW formats use TIFF containers and may carry an ordinary preview as their first IFD.
         for path in [input, source.as_path()] {
             let format = extension(path);
             if raw::raw_extension(&format) && !raw::supported_extension(&format) {
@@ -522,7 +521,6 @@ impl Project {
         Self::open_with_access(path, false)
     }
 
-    /// Open a snapshot for review without allowing edits.
     pub fn open_for_review(path: &Path) -> Result<Self> {
         Self::open_with_access(path, true)
     }
@@ -575,7 +573,6 @@ impl Project {
         return crate::cache::root();
     }
 
-    /// Export a file embedded in the project to an explicit destination.
     pub fn extract_asset(&self, asset: &Path, output: &Path) -> Result<PathBuf> {
         if !crate::assets::asset_path_allowed(asset) {
             return Err(Error::argument("invalid project asset path"));

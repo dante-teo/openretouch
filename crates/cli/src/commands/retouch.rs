@@ -12,7 +12,7 @@ use crate::protocol::{Response, read_json};
 
 #[derive(Subcommand)]
 pub(super) enum MasksCommand {
-    /// Save a new immutable mask and a version of its selection recipe.
+    #[command(about = "Save a new immutable mask and a version of its selection recipe")]
     Resolve {
         photo: String,
         definition: PathBuf,
@@ -20,19 +20,19 @@ pub(super) enum MasksCommand {
     List {
         photo: String,
     },
-    /// Show parameters and dependency status against a photo revision.
+    #[command(about = "Show parameters and dependency status against a photo revision")]
     Show {
         id: Uuid,
         #[arg(long, default_value = "current")]
         revision: Selection,
     },
-    /// Locate coverage transitions and threshold edges on the native mask grid.
+    #[command(about = "Locate coverage transitions and threshold edges on the native mask grid")]
     Boundary {
         id: Uuid,
         #[command(flatten)]
         area: NativeRoi,
     },
-    /// Export a native 16-bit grayscale PNG with linear coverage samples.
+    #[command(about = "Export a native 16-bit grayscale PNG with linear coverage samples")]
     Export {
         id: Uuid,
         #[arg(short, long)]
@@ -40,20 +40,22 @@ pub(super) enum MasksCommand {
         #[command(flatten)]
         area: NativeRoi,
     },
-    /// Render a tint overlay or a transparent view through the normal job system.
+    #[command(about = "Render a tint overlay or a transparent view through the normal job system")]
     Overlay {
         id: Uuid,
         #[command(flatten)]
         area: NativeRoi,
         #[arg(long)]
         transparent: bool,
-        /// Highlight the fractional-coverage band and the 50% contour.
+        #[arg(help = "Highlight the fractional-coverage band and the 50% contour")]
         #[arg(long)]
         boundary: bool,
         #[command(flatten)]
         output: Output,
     },
-    /// Inspect the effective weight of a localized operation after protection and strength.
+    #[command(
+        about = "Inspect the effective weight of a localized operation after protection and strength"
+    )]
     Effective {
         #[command(flatten)]
         target: Target,
@@ -65,7 +67,7 @@ pub(super) enum MasksCommand {
         #[command(flatten)]
         output: Output,
     },
-    /// Arrange mask overlays from multiple photographs on a mapped contact sheet.
+    #[command(about = "Arrange mask overlays from multiple photographs on a mapped contact sheet")]
     Contact {
         #[arg(value_delimiter = ',', required = true)]
         masks: Vec<Uuid>,
@@ -80,9 +82,11 @@ pub(super) enum MasksCommand {
 
 #[derive(Subcommand)]
 pub(super) enum VisionCommand {
-    /// List the qualified platform, models, providers and supported region proposals.
+    #[command(
+        about = "List the qualified platform, models, providers and supported region proposals"
+    )]
     Models,
-    /// Register exact user-supplied model files, runtimes and the native worker.
+    #[command(about = "Register exact user-supplied model files, runtimes and the native worker")]
     Install {
         config: PathBuf,
     },
@@ -103,14 +107,14 @@ pub(super) enum VisionCommand {
     Cancel {
         id: Uuid,
     },
-    /// Produce a color-coded subject, bounding box and landmark overlay.
+    #[command(about = "Produce a color-coded subject, bounding box and landmark overlay")]
     Overlay {
         analysis: Uuid,
         #[command(flatten)]
         area: NativeRoi,
         #[arg(long)]
         max_edge: Option<u32>,
-        /// Show semantic class colors instead of subject boxes and landmarks.
+        #[arg(help = "Show semantic class colors instead of subject boxes and landmarks")]
         #[arg(long)]
         semantic: bool,
         #[command(flatten)]
@@ -189,18 +193,20 @@ impl From<RetouchViewArg> for RetouchView {
 
 #[derive(Subcommand)]
 pub(super) enum RetouchCommand {
-    /// Detect, review and repair individual flyaway paths.
+    #[command(about = "Detect, review and repair individual flyaway paths")]
     Hair {
         #[command(subcommand)]
         command: HairCommand,
     },
-    /// Measure a retouch operation against its exact input stage.
+    #[command(about = "Measure a retouch operation against its exact input stage")]
     Report {
         #[command(flatten)]
         target: Target,
         operation: Uuid,
     },
-    /// Render before/after, mask, difference, donor, band or geometry evidence at native resolution.
+    #[command(
+        about = "Render before/after, mask, difference, donor, band or geometry evidence at native resolution"
+    )]
     Inspect {
         #[command(flatten)]
         target: Target,
@@ -212,14 +218,16 @@ pub(super) enum RetouchCommand {
         #[command(flatten)]
         output: Output,
     },
-    /// Suggest native contour segments and constraints from existing subject evidence.
+    #[command(
+        about = "Suggest native contour segments and constraints from existing subject evidence"
+    )]
     ProposeContour {
         #[command(flatten)]
         target: Target,
         #[arg(value_name = "FILE")]
         parameters: PathBuf,
     },
-    /// Compile a verified facial or body contour into editable liquify strokes.
+    #[command(about = "Compile a verified facial or body contour into editable liquify strokes")]
     Reshape {
         photo: String,
         #[arg(value_name = "FILE")]
@@ -227,7 +235,7 @@ pub(super) enum RetouchCommand {
         #[command(flatten)]
         guard: Guard,
     },
-    /// Compile a verified upper-arm contour into editable liquify strokes.
+    #[command(about = "Compile a verified upper-arm contour into editable liquify strokes")]
     UpperArm {
         photo: String,
         #[arg(value_name = "FILE")]
@@ -235,7 +243,9 @@ pub(super) enum RetouchCommand {
         #[command(flatten)]
         guard: Guard,
     },
-    /// Apply R13 reconstruction to an authored region exposed by the previous reshape.
+    #[command(
+        about = "Apply R13 reconstruction to an authored region exposed by the previous reshape"
+    )]
     RepairExposure {
         photo: String,
         #[arg(value_name = "FILE")]
@@ -243,14 +253,14 @@ pub(super) enum RetouchCommand {
         #[command(flatten)]
         guard: Guard,
     },
-    /// Save possible spots for review without editing the photograph.
+    #[command(about = "Save possible spots for review without editing the photograph")]
     Detect {
         #[command(flatten)]
         target: Target,
         #[arg(value_name = "FILE")]
         parameters: PathBuf,
     },
-    /// Overlay reviewed and unreviewed spots on the detector's input revision.
+    #[command(about = "Overlay reviewed and unreviewed spots on the detector's input revision")]
     CandidateOverlay {
         set: Uuid,
         #[command(flatten)]
@@ -258,15 +268,15 @@ pub(super) enum RetouchCommand {
         #[command(flatten)]
         output: Output,
     },
-    /// Read a saved set of blemish candidates.
+    #[command(about = "Read a saved set of blemish candidates")]
     Candidates { set: Uuid },
-    /// Assign acceptance, rejection or group to listed candidate IDs.
+    #[command(about = "Assign acceptance, rejection or group to listed candidate IDs")]
     Review {
         set: Uuid,
         #[arg(value_name = "FILE")]
         decisions: PathBuf,
     },
-    /// Heal listed accepted blemishes with explicit donor choices.
+    #[command(about = "Heal listed accepted blemishes with explicit donor choices")]
     Repair {
         set: Uuid,
         #[arg(value_name = "FILE")]
@@ -278,16 +288,16 @@ pub(super) enum RetouchCommand {
 
 #[derive(Subcommand)]
 pub(super) enum HairCommand {
-    /// Detect candidate strands on a pinned native revision.
+    #[command(about = "Detect candidate strands on a pinned native revision")]
     Detect {
         #[command(flatten)]
         target: Target,
         #[arg(value_name = "FILE")]
         parameters: PathBuf,
     },
-    /// Read saved strand paths, context, measurements and review status.
+    #[command(about = "Read saved strand paths, context, measurements and review status")]
     Candidates { set: Uuid },
-    /// Export candidate paths and bounds over the detector input.
+    #[command(about = "Export candidate paths and bounds over the detector input")]
     Overlay {
         set: Uuid,
         #[command(flatten)]
@@ -295,13 +305,13 @@ pub(super) enum HairCommand {
         #[command(flatten)]
         output: Output,
     },
-    /// Accept, reject or revise individual paths and widths.
+    #[command(about = "Accept, reject or revise individual paths and widths")]
     Review {
         set: Uuid,
         #[arg(value_name = "FILE")]
         decisions: PathBuf,
     },
-    /// Apply explicitly accepted strands as individually editable operations.
+    #[command(about = "Apply explicitly accepted strands as individually editable operations")]
     Repair {
         set: Uuid,
         #[arg(value_name = "FILE")]
@@ -313,15 +323,19 @@ pub(super) enum HairCommand {
 
 #[derive(Subcommand)]
 pub(super) enum ExternalCommand {
-    /// Export a pinned image or crop, masks, references, and a coordinate manifest.
+    #[command(
+        about = "Export a pinned image or crop, masks, references, and a coordinate manifest"
+    )]
     Prepare { definition: PathBuf },
-    /// Import an external image as an alternative without changing the active revision.
+    #[command(
+        about = "Import an external image as an alternative without changing the active revision"
+    )]
     Import { definition: PathBuf },
-    /// Show an input manifest and its imported alternatives.
+    #[command(about = "Show an input manifest and its imported alternatives")]
     Show { preparation: Uuid },
-    /// List saved preparations and alternatives.
+    #[command(about = "List saved preparations and alternatives")]
     List,
-    /// Render native, contextual, protection or difference evidence.
+    #[command(about = "Render native, contextual, protection or difference evidence")]
     Compare {
         preparation: Uuid,
         #[arg(long = "candidate")]
@@ -329,18 +343,20 @@ pub(super) enum ExternalCommand {
         #[arg(long, value_enum, default_value_t = ExternalViewArg::Native)]
         view: ExternalViewArg,
     },
-    /// Save a review decision without changing the active revision.
+    #[command(about = "Save a review decision without changing the active revision")]
     Decide {
         preparation: Uuid,
         candidate: Uuid,
         #[arg(value_enum)]
         decision: ExternalDecisionArg,
     },
-    /// Propose or inspect registration against the pinned input.
+    #[command(about = "Propose or inspect registration against the pinned input")]
     Align { definition: PathBuf },
-    /// Apply or replace an external patch using a JSON definition and expected revision.
+    #[command(
+        about = "Apply or replace an external patch using a JSON definition and expected revision"
+    )]
     Apply { definition: PathBuf },
-    /// Render an accepted patch's actual blend and restoration evidence.
+    #[command(about = "Render an accepted patch's actual blend and restoration evidence")]
     Evidence {
         #[command(flatten)]
         target: Target,
@@ -348,7 +364,7 @@ pub(super) enum ExternalCommand {
         #[arg(long, value_enum, default_value_t = ExternalViewArg::Native)]
         view: ExternalViewArg,
     },
-    /// Inspect an external patch's dependency state.
+    #[command(about = "Inspect an external patch's dependency state")]
     Inspect {
         #[command(flatten)]
         target: Target,

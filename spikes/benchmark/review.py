@@ -14,7 +14,6 @@ from benchlib import CLI, CORPUS, save, sha, verify_fixture
 SHOULDER = "marina-7885.jpg"
 NECK = "marina-7891.jpg"
 HAIR = "red-hair-boundary.jpg"
-# Shoulder edge against the bright post in the native R7 upper-arm crop.
 SHOULDER_OUTLINE = [
     (2900, 2190), (3135, 2190), (3160, 2275), (3175, 2385),
     (3190, 2510), (3205, 2635), (2910, 2635),

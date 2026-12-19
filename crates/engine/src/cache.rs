@@ -270,7 +270,6 @@ mod disk {
                 .as_ref()
                 .expect("scanned cache category");
             if same_entry(parent, &entry.name, &entry.stat) {
-                // Readers with an open descriptor can still finish reading an evicted file.
                 unlinkat(parent, &entry.name, AtFlags::empty())?;
                 total -= entry.bytes();
                 if entry.category == target {

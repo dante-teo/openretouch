@@ -974,7 +974,6 @@ fn import_edit_inspect_undo_reopen_export() {
     assert_eq!(invalid["error"]["code"], "invalid_argument");
 }
 
-// Cover both legal completion orders explicitly in addition to the real race.
 #[derive(Clone, Copy)]
 enum Schedule {
     Concurrent,
@@ -1023,7 +1022,6 @@ fn blocked_cli_is_terminated_and_reaped() {
         })
         .unwrap();
     let pid = child.id();
-    // Completion is impossible until gate is dropped, independent of scheduling.
     let err = child.finish(std::time::Duration::ZERO).unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
     assert!(!temp.exists());
@@ -1074,8 +1072,6 @@ fn competing_edit(schedule: Schedule) {
         ]);
         cmd
     };
-    // An embedded asset is materialized only after the original document
-    // snapshot has been read. Keep the edited photo referenced, not copied.
     let sentinel = folder.path().join("embedded.png");
     png_orientation(&sentinel, 8);
     ok(&project, &["import", "--copy", as_path(&sentinel)]);

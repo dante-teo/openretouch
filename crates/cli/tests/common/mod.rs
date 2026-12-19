@@ -21,7 +21,6 @@ pub fn cli(root: &Path) -> Command {
             cmd.env_remove(key);
         }
     }
-    // Workers start fresh process groups, but remain in the CLI session.
     #[cfg(unix)]
     unsafe {
         std::os::unix::process::CommandExt::pre_exec(&mut cmd, || {
@@ -31,7 +30,6 @@ pub fn cli(root: &Path) -> Command {
             Ok(())
         });
     }
-    // An explicit non-file also disables installed sibling/default worker discovery.
     cmd.current_dir(root)
         .env("OPENRETOUCH_CACHE_DIR", root.join(".openretouch-cache"))
         .env("RAYON_NUM_THREADS", "2")
@@ -46,7 +44,6 @@ pub fn command(project: &Path) -> Command {
     command
 }
 
-// Files cannot fill a pipe while the parent is starting or waiting for the peer.
 pub(crate) struct Running {
     child: Option<Child>,
     temp: tempfile::TempDir,
@@ -146,8 +143,6 @@ impl Drop for Running {
             let _ = child.wait();
             #[cfg(unix)]
             {
-                // The CLI can no longer launch new workers. Look up members of
-                // its private session rather than trusting worker-provided PIDs.
                 let session = child.id() as i32;
                 let list = Command::new("/bin/ps")
                     .args(["-A", "-o", "pid="])
@@ -189,9 +184,6 @@ pub fn competing(
     b: &mut Command,
     asset_dir: &str,
 ) -> io::Result<[Output; 2]> {
-    // The JSON writer locks this inode before it can commit. Neither child
-    // can publish its revision until both private workspaces contain the
-    // expected published asset (not just an in-progress staging file).
     let gate = fs::File::open(project)?;
     gate.try_lock().map_err(io::Error::from)?;
     let mut first = Running::start(a)?;

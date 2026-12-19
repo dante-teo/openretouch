@@ -53,14 +53,18 @@ pub enum WidthTarget {
 pub struct ContourReshape {
     pub subject: Uuid,
     pub region: ReshapeRegion,
-    /// Verified points on the visible outer edge in source pixels.
+    #[schemars(description = "Verified points on the visible outer edge in source pixels.")]
     #[schemars(length(min = 1, max = 5))]
     pub contour: Vec<Point>,
-    /// Positive moves inward, negative moves outward. Omit for a width target.
+    #[schemars(
+        description = "Positive moves inward, negative moves outward. Omit for a width target."
+    )]
     #[serde(default, skip_serializing_if = "is_zero")]
     #[schemars(range(min = -40.0, max = 40.0))]
     pub inward_pixels: f32,
-    /// A signed width delta across two opposing points at the same cross section.
+    #[schemars(
+        description = "A signed width delta across two opposing points at the same cross section."
+    )]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub width_target: Option<WidthTarget>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -68,7 +72,7 @@ pub struct ContourReshape {
     pub maximum_displacement: Option<f32>,
     #[schemars(range(min = 8.0, max = 512.0))]
     pub radius: f32,
-    /// The reviewed area where surrounding visible pixels can transition.
+    #[schemars(description = "The reviewed area where surrounding visible pixels can transition.")]
     pub masks: LocalMask,
 }
 
@@ -1034,7 +1038,6 @@ mod tests {
             .collect();
         assert_eq!(ops.len(), 2);
 
-        // Reordering the recipe definition leaves existing operation positions intact.
         edition.edition = 3;
         edition.reshapes.reverse();
         project.preset_import(edition, Some(2), None).unwrap();

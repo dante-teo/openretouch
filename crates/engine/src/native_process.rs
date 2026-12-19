@@ -79,7 +79,6 @@ fn capture_with_elapsed(
         }
     })();
     if result.is_err() {
-        // The worker and launchers it starts share the isolated process group.
         unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
         let _ = child.wait();
     }
@@ -88,7 +87,6 @@ fn capture_with_elapsed(
 
 fn drain(reader: &mut impl Read, output: &mut Vec<u8>, name: &str, limit: usize) -> Result<bool> {
     let mut buffer = [0; 8 * 1024];
-    // Alternate streams and revisit the deadline even when one producer is noisy.
     for _ in 0..16 {
         match reader.read(&mut buffer) {
             Ok(0) => return Ok(true),
@@ -111,7 +109,6 @@ fn drain(reader: &mut impl Read, output: &mut Vec<u8>, name: &str, limit: usize)
 mod tests {
     use super::*;
 
-    // Hang guard only; elapsed wall time is not a correctness assertion.
     const WATCHDOG: Duration = Duration::from_secs(60);
 
     #[test]
@@ -157,9 +154,6 @@ mod tests {
         let (mut controller, worker) = UnixStream::pair().unwrap();
         controller.set_read_timeout(Some(WATCHDOG)).unwrap();
         let mut command = Command::new("sh");
-        // Start the descendant only after the controller releases startup.
-        // Both shells retain the socket; closing the controller also unblocks
-        // the descendant if a termination assertion fails.
         command.args([
             "-c",
             "exec 3<&0; read -r start || exit 1; (printf R >&3; read -r release <&3) & wait",
@@ -174,8 +168,6 @@ mod tests {
         }
         let deadline = Duration::from_secs(1);
         let now = Cell::new(Duration::ZERO);
-        // Independent of capture polling: EOF releases either shell read, even
-        // if capture never calls check or advances the simulated clock.
         let release = controller.try_clone().unwrap();
         let (done, finished) = mpsc::channel::<()>();
         let guard = thread::spawn(move || {
@@ -200,8 +192,6 @@ mod tests {
                     ));
                 }
                 if !started {
-                    // Cancellation is clear. Allow work to continue; only the
-                    // descendant's readiness signal requests a later stop.
                     controller.write_all(b"start\n")?;
                     started = true;
                     return Ok(());
@@ -229,7 +219,7 @@ mod tests {
             },
             || now.get(),
         );
-        drop(command); // release the pre_exec closure's copy of the worker socket
+        drop(command);
         drop(done);
         assert!(guard.join().unwrap(), "watchdog released blocked worker");
         let error = result.unwrap_err();

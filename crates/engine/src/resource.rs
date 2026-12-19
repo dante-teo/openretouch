@@ -1,7 +1,5 @@
 use crate::{Error, ErrorCode, Result};
 
-// Unit fixtures use the built-in defaults unless a case supplies its own budget.
-// Never mutate the process environment: render work can run on other threads.
 #[cfg(test)]
 fn setting(_: &str) -> Option<std::ffi::OsString> {
     None
@@ -88,8 +86,6 @@ pub(crate) fn check_budget(estimate: u64, budget: u64) -> Result<()> {
 
 #[cfg(target_os = "macos")]
 pub(crate) fn resident_process_group(group: u32) -> u64 {
-    // Darwin proc_info.h, PROC_PGRP_ONLY. Include the backend payload when
-    // the app launcher starts it as a separate process in the same group.
     const PROC_PGRP_ONLY: u32 = 2;
     let mut pids = [0_i32; 32];
     let available = unsafe {
@@ -119,7 +115,6 @@ pub(crate) fn resident_process_group(group: u32) -> u64 {
 
 #[cfg(target_os = "macos")]
 pub(crate) fn stop_process_group(group: u32, child: &mut std::process::Child) {
-    // This group was created for this task. Killing it also stops a launcher child.
     unsafe {
         libc::kill(-(group as i32), libc::SIGKILL);
     }

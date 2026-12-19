@@ -40,7 +40,6 @@ impl Grid {
                         mass += weight;
                     }
                 }
-                // Log luminance limits the influence of highlights. NCC handles the remaining gain/bias.
                 ((0.02 + sum / mass).ln(), valid)
             })
             .collect();
@@ -98,7 +97,6 @@ impl Grid {
                         yy += gy * gy;
                     }
                 }
-                // Shi–Tomasi minimum eigenvalue rejects featureless windows and straight lines.
                 let score = 0.5 * (xx + yy - (xx - yy).hypot(2.0 * xy));
                 if score > 0.002 {
                     tiles[(y * 8 / self.height) * 8 + x * 8 / self.width]

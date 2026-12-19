@@ -243,7 +243,6 @@ def main():
                 record["attribution"] = {k: PHOTOS[source][k] for k in ("source", "author", "license", "license_url")
                                          if k in PHOTOS[source]}
 
-            # One unchanged crop and the three engine results at native pixel size.
             center, _ = case[2][0]
             crop_x, crop_y = (int(p - start) for p, start in zip(center, roi[:2]))
             x0, y0 = max(0, crop_x-80), max(0, crop_y-75)
@@ -290,7 +289,6 @@ def main():
             print(name, flush=True)
             return name, record
 
-        # Keep render timing and peak RSS independent of other benchmark cases.
         for item in selected.items():
             try:
                 name, record = run(item)

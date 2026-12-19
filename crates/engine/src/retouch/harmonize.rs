@@ -14,9 +14,13 @@ use super::{Area, Coverage, Patch, invalid, one, pixel, rgb, smooth, weights, wi
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum HarmonizationSource {
-    /// Derive a reference from this photo's target skin, for portable cast correction.
+    #[schemars(
+        description = "Derive a reference from this photo's target skin, for portable cast correction."
+    )]
     Target,
-    /// A verified per-photo region, resolved by semantic preset synchronization.
+    #[schemars(
+        description = "A verified per-photo region, resolved by semantic preset synchronization."
+    )]
     Semantic {
         region: crate::SemanticRegion,
     },
@@ -63,13 +67,15 @@ pub struct Harmonization {
     pub chroma: f32,
     #[schemars(range(min = 0.0, max = 1.0))]
     pub luminance: f32,
-    /// Native pixels before semantic preset scaling.
+    #[schemars(description = "Native pixels before semantic preset scaling.")]
     #[schemars(range(min = 8, max = 1024))]
     pub scale: u32,
-    /// Maximum movement in OKLab a/b at unchanged linear luminance.
+    #[schemars(description = "Maximum movement in OKLab a/b at unchanged linear luminance.")]
     #[schemars(range(min = 0.0, max = 0.12))]
     pub limit: f32,
-    /// Inset from a hard edge, in native pixels before semantic preset scaling.
+    #[schemars(
+        description = "Inset from a hard edge, in native pixels before semantic preset scaling."
+    )]
     #[schemars(range(min = 0, max = 128))]
     pub transition: u32,
     #[schemars(range(min = 0.0, max = 1.0))]
@@ -170,7 +176,7 @@ impl Harmonization {
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 pub struct SkinToneDistribution {
     pub count: usize,
-    /// OKLab L and exposure-normalized a/L and b/L at three percentiles.
+    #[schemars(description = "OKLab L and exposure-normalized a/L and b/L at three percentiles.")]
     pub p10: [f32; 3],
     pub median: [f32; 3],
     pub p90: [f32; 3],
@@ -228,7 +234,9 @@ pub struct HarmonizationReport {
     pub effective_scale: u32,
     pub target: Option<SkinDistribution>,
     pub references: Vec<SkinReferenceReport>,
-    /// Signed as a single exposure gain to retain the original lighting gradient.
+    #[schemars(
+        description = "Signed as a single exposure gain to retain the original lighting gradient."
+    )]
     pub requested_exposure_ev: f32,
     pub gamut_limited_pixels: u64,
     pub unresolved: Vec<PixelRegion>,
@@ -303,7 +311,6 @@ pub(crate) fn distribution(mut values: Vec<[f32; 3]>) -> Option<SkinDistribution
         values[third..2 * third].to_vec(),
         values[2 * third..].to_vec(),
     ];
-    // Measure chromatic outliers within each exposure band.
     for group in &mut groups {
         let stats = summary(group);
         let spread = (stats.p90[1] - stats.p10[1]).hypot(stats.p90[2] - stats.p10[2]);
@@ -521,8 +528,6 @@ impl Grid {
                 total += weight;
             }
         }
-        // Missing cells lean toward the broad, tone-specific estimate, without extrapolating
-        // their neighbors' color across a narrow mask, abrupt lighting change or protection.
         let confidence = total.min(1.0);
         let local = if total > 0.0 {
             sum.map(|value| value / total)
@@ -565,7 +570,6 @@ fn inset(coverage: &Coverage, radius: u32) -> Vec<u16> {
         .iter()
         .map(|&w| if w == 0.0 { 0 } else { far })
         .collect();
-    // Scan from both corners so each pass can use neighbors it already visited.
     for step in [-1, 1] {
         for row in 0..height {
             let y = if step < 0 { row } else { height - 1 - row };
@@ -594,8 +598,6 @@ pub(super) fn gamut_fraction(original: [f32; 3], candidate: [f32; 3]) -> f32 {
         .into_iter()
         .zip(rec2020_to_srgb_linear(candidate))
         .fold(1.0_f32, |fraction, (a, b)| {
-            // Reserve enough headroom to stay below the 16-bit sRGB white code
-            // after forward conversion and quantization.
             let low = a.min(0.000_002);
             let high = a.max(0.999_95);
             let available = if b > high {
@@ -635,7 +637,6 @@ fn correction(
             let gain = new_chroma / original_chroma;
             [(a * cos - b * sin) * gain, (a * sin + b * cos) * gain]
         } else {
-            // At a neutral pixel, use the local field's hue to add chroma.
             [new_chroma * local_h.cos(), new_chroma * local_h.sin()]
         }
     };
@@ -653,7 +654,6 @@ fn correction(
             let [wanted_a, wanted_b] = rotated(step);
             let candidate = from_oklab([l, wanted_a, wanted_b]);
             let candidate_y = luminance(candidate);
-            // Restoring linear luminance scales OKLab by the cube root of the RGB gain.
             let scale = (y / candidate_y).cbrt();
             ((wanted_a * scale - a).hypot(wanted_b * scale - b) <= settings.limit)
                 .then(|| set_luminance(candidate, candidate_y, y))
@@ -661,7 +661,6 @@ fn correction(
         if let Some(candidate) = within_limit(factor) {
             corrected = candidate;
         } else {
-            // Keep the last in-limit result so the soft mask and strength can approach the cap.
             let (mut low, mut high) = (0.0, factor);
             for _ in 0..16 {
                 let step = (low + high) * 0.5;
@@ -779,7 +778,6 @@ pub(super) fn apply(
             let (band, t) = tone_position(lab[0], anchors);
             let broad = blend3(anchors[band], anchors[band + 1], t);
             let local = grid.at(x, y, lab[0], broad);
-            // Preserve part of the illumination-dependent spread of the original subject.
             let reference = blend3(targets[band], targets[band + 1], t);
             let reference = blend3(reference, broad, 0.18);
             let (corrected, limited) =

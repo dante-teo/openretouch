@@ -103,7 +103,7 @@ pub enum Photographic {
         range: Option<HueRange>,
     },
     ChannelBalance {
-        /// Per-channel linear gain in stops, ordered red, green and blue.
+        #[schemars(description = "Per-channel linear gain in stops, ordered red, green and blue.")]
         #[serde(default)]
         ev: [f32; 3],
     },
@@ -120,7 +120,9 @@ pub enum Photographic {
     Curve {
         #[serde(default)]
         channel: Channel,
-        /// Also accepts a straight identity curve through (0,0) and (1,1).
+        #[schemars(
+            description = "Also accepts a straight identity curve through (0,0) and (1,1)."
+        )]
         #[schemars(length(min = 2, max = 64))]
         points: Vec<CurvePoint>,
     },
@@ -148,21 +150,27 @@ pub enum Photographic {
         #[serde(default)]
         #[schemars(range(min = 0.0, max = 1.0))]
         amount: f32,
-        /// Gaussian standard deviation, in pixels on the incoming revision grid.
+        #[schemars(
+            description = "Gaussian standard deviation, in pixels on the incoming revision grid."
+        )]
         #[serde(default = "one")]
         #[schemars(range(min = 0.4, max = 12.0))]
         radius: f32,
-        /// Edge protection in linear-light luminance.
+        #[schemars(description = "Edge protection in linear-light luminance.")]
         #[serde(default = "detail_threshold")]
         #[schemars(range(min = 0.001, max = 1.0))]
         threshold: f32,
     },
     Match {
-        /// Reference divided by subject median luminance, expressed in stops.
+        #[schemars(
+            description = "Reference divided by subject median luminance, expressed in stops."
+        )]
         #[serde(default)]
         #[schemars(range(min = -4.0, max = 4.0))]
         tone_ev: f32,
-        /// Reference minus subject exposure-normalized OKLab chromaticity.
+        #[schemars(
+            description = "Reference minus subject exposure-normalized OKLab chromaticity."
+        )]
         #[serde(default)]
         chroma_delta: [f32; 2],
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -172,8 +180,8 @@ pub enum Photographic {
     },
 }
 
-/// Contrast and selective color controls for reference matching.
 #[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[schemars(description = "Contrast and selective color controls for reference matching.")]
 #[serde(deny_unknown_fields)]
 pub struct MatchRefinement {
     #[schemars(range(min = 0.000001, max = 64.0))]
@@ -213,7 +221,7 @@ impl HueRange {
 pub struct HueRange {
     #[schemars(range(min = 0.0, max = 360.0))]
     pub center_degrees: f32,
-    /// Hue distance at which the effect reaches zero.
+    #[schemars(description = "Hue distance at which the effect reaches zero.")]
     #[schemars(range(min = 1.0, max = 180.0))]
     pub width_degrees: f32,
 }
@@ -505,7 +513,6 @@ impl<'a> SmoothCurve<'a> {
             if before * after <= 0.0 {
                 slopes.push(0.0);
             } else {
-                // PCHIP uses a weighted harmonic mean to avoid overshoot.
                 let a = 2.0 * width(i) + width(i - 1);
                 let b = width(i) + 2.0 * width(i - 1);
                 slopes.push((a + b) / (a / before + b / after));
@@ -520,7 +527,6 @@ impl<'a> SmoothCurve<'a> {
         if i == 0 || i == self.points.len() {
             let edge = i.saturating_sub(1);
             let distance = value - self.points[edge].input;
-            // Match the endpoint tangent, then return gradually to unit slope.
             return self.points[edge].output
                 + distance
                 + (self.slopes[edge] - 1.0) * distance / (1.0 + 20.0 * distance.abs());
@@ -552,8 +558,6 @@ impl Tone {
         if y <= 0.0 {
             return y;
         }
-        // Compose monotonic gain curves so even opposing full-strength zones
-        // preserve the ordering of neighboring luminances.
         if self.contrast != 0.0 {
             y *= (self.contrast * 0.9 * ((y - 0.18) / (y + 0.18))).exp2();
         }
@@ -567,8 +571,6 @@ impl Tone {
             }
         }
         if self.highlights != 0.0 {
-            // Reach the full highlight correction before display white while
-            // tapering the influence through the upper midtones.
             let weight = 1.8 / (1.0 + (0.70 / y).powi(3));
             y *= (self.highlights * weight).exp2();
         }
@@ -613,7 +615,6 @@ const BRADFORD_INV: Matrix = [
 ];
 
 fn planck_xy(kelvin: f32) -> [f32; 2] {
-    // Planckian locus fit in CIE xy over the supported temperature interval.
     let t = 1000.0 / kelvin;
     let x = if kelvin <= 4000.0 {
         ((-0.2661239 * t - 0.234_358) * t + 0.8776956) * t + 0.179910
@@ -642,7 +643,6 @@ fn display_white(kelvin: f32, tint: f32) -> [f32; 3] {
     let [d65_u, d65_v] = uv([0.3127, 0.3290]);
     let [a, b] = uv(planck_xy(kelvin - 30.0));
     let [c, d] = uv(planck_xy(kelvin + 30.0));
-    // Offset perpendicular to the Planckian locus in CIE 1960 UCS.
     let distance = 0.014 * tint / (d - b).hypot(c - a);
     let u = d65_u + u - ref_u + distance * (d - b);
     let v = d65_v + v - ref_v - distance * (c - a);

@@ -126,14 +126,16 @@ pub struct ExportOptions {
     pub profile: ExportProfile,
     #[serde(skip_serializing_if = "GamutMapping::is_clip")]
     pub gamut_mapping: GamutMapping,
-    /// Defaults to 8 for JPEG and 16 for PNG and TIFF.
+    #[schemars(description = "Defaults to 8 for JPEG and 16 for PNG and TIFF.")]
     pub bits: Option<u8>,
     pub metadata: MetadataPolicy,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resize: Option<ExportResize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub upscale: Option<ExportUpscale>,
-    /// AI fraction, default 1. Zero uses ordinary resampling at the same dimensions.
+    #[schemars(
+        description = "AI fraction, default 1. Zero uses ordinary resampling at the same dimensions."
+    )]
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 0.0, max = 1.0))]
     pub upscale_strength: Option<f32>,
@@ -382,7 +384,6 @@ impl Gamut {
         if self.fits(candidate(upper)) {
             return rgb;
         }
-        // Find the target profile boundary along a constant-OKLab hue ray.
         let mut lower = 0.0;
         for _ in 0..15 {
             let middle = 0.5 * (lower + upper);
@@ -417,7 +418,6 @@ pub(crate) fn clipping_samples(
         ..Default::default()
     };
     ColorSamples::new(&options, &profile.icc()?, false)?.convert(pixels, |rgb, _| {
-        // The sRGB transfer function represents white one float below 1.0.
         (
             rgb.iter().all(|&v| v <= 0.0),
             rgb.iter().any(|&v| v >= 1.0 - f32::EPSILON),
@@ -561,8 +561,6 @@ fn category(tag: Tag) -> Option<MetadataField> {
         .find_map(|(field, tags)| tags.contains(&tag).then_some(*field))
 }
 
-// Some RAW-backed TIFFs store tag 34855 as a signed TIFF integer. EXIF
-// requires SHORT, and standards-compliant readers otherwise drop the value.
 fn standardize_field(mut field: Field) -> Result<Field> {
     if field.tag != Tag::PhotographicSensitivity || matches!(field.value, Value::Short(_)) {
         return Ok(field);
@@ -603,7 +601,6 @@ fn read_metadata(
         };
     }
 
-    // The generic EXIF reader buffers an entire TIFF. Read its directories by offset.
     let mut decoder = Decoder::new(reader).map_err(tiff_error)?;
     let mut result = Vec::new();
     let mut index = In::PRIMARY;
@@ -724,7 +721,6 @@ fn exif_value(buffer: &mut ValueBuffer) -> Result<Value> {
     })
 }
 
-// The TIFF encoder's string type rejects embedded NULs, including valid ASCII separators.
 struct TiffAscii<'a>(&'a [u8]);
 
 impl TiffValue for TiffAscii<'_> {
@@ -995,8 +991,6 @@ where
         directory.write_tag(tag, offset).map_err(tiff_error)?;
     }
     metadata.tiff_fields(directory, Context::Tiff)?;
-    // The TIFF encoder configures compression inside write_data. Uncompressed
-    // output can use the same on-disk strip layout with bounded sample buffers.
     if compression == Compression::Uncompressed {
         let mut rest = raster.pixels.as_slice();
         while image.next_strip_sample_count() != 0 {
@@ -1188,7 +1182,6 @@ fn set_metadata(encoder: &mut impl ImageEncoder, metadata: &Metadata, icc: &[u8]
 }
 
 pub(crate) fn verify_subsampling(path: &Path, sampling: JpegSubsampling) -> Result<()> {
-    // The explicit sampling encoder emits a baseline SOF0 before the first scan.
     let error = || Error::invalid_image("encoded JPEG chroma sampling does not match the request");
     let mut reader = BufReader::new(File::open(path)?);
     let mut marker = [0u8; 2];
@@ -1272,8 +1265,6 @@ mod tests {
 
     #[test]
     fn builtin_icc_paths_preserve_in_gamut_color_and_map_high_chroma() {
-        // Reference encodings for linear Rec.2020 [0.23, 0.34, 0.45]
-        // from the CSS Color 4 matrices and transfer functions.
         for (profile, reference) in [
             (ExportProfile::Srgb, [0.42269435, 0.62846065, 0.7118551]),
             (ExportProfile::DisplayP3, [0.4678167, 0.62297845, 0.7024848]),
@@ -1356,8 +1347,6 @@ mod tests {
         let mut pixels = [[1.0, 0.0, 0.0, 1.0]];
         let profile = color::parse_icc(&p3).unwrap();
         color::interpret_pixels(&mut pixels, false, Some(&profile), false).unwrap();
-        // Display P3 and Rec.2020 both use D65. The matrix-only red conversion
-        // from their published chromaticities is approximately this triplet.
         for (actual, expected) in pixels[0].into_iter().zip([0.75383, 0.04574, -0.00121, 1.0]) {
             assert!((actual - expected).abs() < 0.0005, "{actual} vs {expected}");
         }
@@ -1440,7 +1429,6 @@ mod tests {
                 &mut file,
             )
             .unwrap();
-            // A sparse tail makes an eager read exceed the budget without writing a large fixture.
             file.set_len(128 * 1024 * 1024).unwrap();
             let limited_reader = || {
                 file.try_clone()

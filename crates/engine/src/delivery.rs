@@ -31,15 +31,15 @@ pub enum ExportResample {
 #[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExportUpscale {
-    /// NMKD Superscale 8× with a maximum output edge of 7,680 pixels.
+    #[schemars(description = "NMKD Superscale 8× with a maximum output edge of 7,680 pixels.")]
     #[serde(rename = "nmkd_superscale_8x", alias = "fast")]
     NmkdSuperscale8x,
-    /// SeedVR2 3B with the same fit and size limits.
+    #[schemars(description = "SeedVR2 3B with the same fit and size limits.")]
     Quality,
 }
 
-/// Fractional coordinates in the final image, measured from the top left.
 #[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[schemars(description = "Fractional coordinates in the final image, measured from the top left.")]
 #[serde(deny_unknown_fields)]
 pub struct UpscaleRegion {
     pub x: f64,
@@ -48,10 +48,10 @@ pub struct UpscaleRegion {
     pub height: f64,
     #[schemars(range(min = 0., max = 1.))]
     pub strength: f32,
-    /// Use an ellipse inscribed in the region bounds.
+    #[schemars(description = "Use an ellipse inscribed in the region bounds.")]
     #[serde(default)]
     pub ellipse: bool,
-    /// Inward fade as a fraction of the shorter region side.
+    #[schemars(description = "Inward fade as a fraction of the shorter region side.")]
     #[serde(default)]
     #[schemars(range(min = 0., max = 0.5))]
     pub feather: f64,
@@ -185,7 +185,6 @@ pub(crate) fn resample(
     let filter_bytes = u64::from(width + height + raster.width + raster.height) * 144;
     let extra = match &raster {
         Cow::Owned(_) => original.max(output),
-        // The caller accounts for the shared original throughout the delivery.
         Cow::Borrowed(_) => output,
     };
     project.check_render_bytes((intermediate + extra) * 16 + filter_bytes)?;

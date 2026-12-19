@@ -87,8 +87,6 @@ impl PatchBlend {
         if !(0.0..=1.0).contains(&self.opacity) {
             return Err(invalid("patch opacity must be between zero and one"));
         }
-        // Earlier releases accepted finite out-of-range values. Preserve their
-        // authored operation and stage identity when reading a saved revision.
         if !self.luminance_match.is_finite() {
             return Err(invalid("patch luminance_match must be finite"));
         }
@@ -912,7 +910,6 @@ fn render_patch(
                 .collect();
             feather(&mut transition, area.width as usize, settings.seam_radius);
             for (i, (weight, transition)) in weights.iter_mut().zip(&transition).enumerate() {
-                // Retain the declared hard cutoff and reduce feathering across existing edges.
                 let edge =
                     ((source.pixels[i][1] - low_pass(&source, i, 1)).abs() * 10.0).clamp(0.0, 0.75);
                 *weight *= 1.0 - (1.0 - *transition) * settings.seam_strength * (1.0 - edge);
@@ -957,7 +954,6 @@ fn render_patch(
         );
     }
     if !matches!(mode, RenderPatchMode::Apply) {
-        // Review measures how much of the current input the composite replaces.
         for (i, (weight, pixel)) in weights.iter_mut().zip(&external.pixels).enumerate() {
             let (external_weight, restored) =
                 composite_weights(*weight * strength, pixel[3].clamp(0.0, 1.0), restore, i);

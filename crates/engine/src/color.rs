@@ -24,7 +24,6 @@ pub(crate) type CmsTransform<const N: usize> =
 pub(crate) struct Raster {
     pub width: u32,
     pub height: u32,
-    // Linear-light Rec.2020 primaries, D65. Associated alpha; RGB retains finite out-of-range values.
     pub pixels: Vec<Pixel>,
 }
 
@@ -39,7 +38,6 @@ pub(crate) fn srgb_profile() -> Result<Vec<u8>> {
 }
 
 pub(crate) fn fix_profile_date(profile: &mut [u8]) {
-    // The generated profile has no profile ID. Fix its creation timestamp for reproducible output bytes.
     profile[24..36].copy_from_slice(&[0x07, 0xe8, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0]);
 }
 
@@ -309,8 +307,6 @@ fn decode_with_region(file: &mut File, roi: Option<PixelRegion>) -> Result<(Sour
         (None, Some([p, t, _, _])) => nclx_profile(i32::from(p), i32::from(t))?,
         (None, None) => None,
     };
-    // JPEG still requires a complete decode, but only the requested samples
-    // need expansion to working floats and ICC conversion.
     if let Some(roi) = roi {
         image = image.crop_imm(roi.x, roi.y, roi.width, roi.height);
     }
@@ -386,7 +382,6 @@ pub(crate) fn interpret_pixels(
     profile: Option<&Profile>,
     grayscale: bool,
 ) -> Result<()> {
-    // TIFF may store associated samples in its own transfer function. Untie alpha before interpreting color.
     let invalid = pixels.par_iter_mut().any(|pixel| {
         let [r, g, b, alpha] = *pixel;
         if ![r, g, b, alpha].into_iter().all(f32::is_finite) || !(0.0..=1.0).contains(&alpha) {

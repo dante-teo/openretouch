@@ -28,14 +28,14 @@ pub enum BodySide {
 pub struct UpperArmReshape {
     pub subject: Uuid,
     pub side: BodySide,
-    /// Points on the visible contour, verified by the operator.
+    #[schemars(description = "Points on the visible contour, verified by the operator.")]
     #[schemars(length(min = 1, max = 5))]
     pub contour: Vec<Point>,
     #[schemars(range(min = 0.5, max = 40.0))]
     pub inward_pixels: f32,
     #[schemars(range(min = 8.0, max = 512.0))]
     pub radius: f32,
-    /// The allowed transition can include nearby visible background.
+    #[schemars(description = "The allowed transition can include nearby visible background.")]
     pub masks: LocalMask,
 }
 
@@ -64,8 +64,10 @@ pub struct ArmMeasurement {
     pub after: Vec<Point>,
 }
 
-/// Untagged to keep the persisted upper-arm format and report fields readable.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[schemars(
+    description = "Untagged to keep the persisted upper-arm format and report fields readable."
+)]
 #[serde(untagged)]
 pub enum AnatomyGeometry {
     UpperArm(ArmGeometry),
@@ -206,8 +208,6 @@ pub(super) fn reshape_radius(
         .filter(|(i, _)| *i != index)
         .map(|(_, &point)| distance(center, point) as f32)
         .fold(f32::INFINITY, f32::min);
-    // Keep another target's translated position out of this brush, while
-    // allowing its taper to overlap between the two contours.
     let radius = radius.min(nearest - 2.0 * shift.abs() - 1.5);
     if radius < 8.0 || shift.abs() > 0.18 * radius {
         return Err(review(

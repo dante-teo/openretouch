@@ -258,7 +258,6 @@ fn write_evidence(
 }
 
 impl Project {
-    /// Check a compound request in the open project's private work area.
     pub fn preflight_compound(
         &self,
         input: CompoundRequest,
@@ -268,8 +267,6 @@ impl Project {
             return Err(invalid("compound requests require 1 to 200 photos"));
         }
         self.refresh()?;
-        // The catalog and assets in Project::root are private to this open project.
-        // Trial rows are rolled back without acquiring a project write lock.
         let trial = self.db.unchecked_transaction()?;
         let mut seen = HashSet::new();
         let mut photos = Vec::new();

@@ -87,7 +87,6 @@ def synthetic(kind, w, h):
     elif kind == "curtain":
         l = 100 + .22*y + 16*np.sin((x - .15*y) / 13) + 4*np.sin((x - .15*y)/1.9)
     else:
-        # Visible steps on the two sides terminate at incompatible heights.
         l = np.where(x < 95, np.where(y < 70, 20, 210), np.where(y < 100, 235, 36))
     pixels = np.clip(l[..., None] + np.array([0, -4, -9]), 0, 255)
     return np.rint(pixels).astype(np.uint8)
@@ -112,7 +111,6 @@ def inputs(case, source, temporary):
     if case.background == "preserve":
         return source, None, None, None, None
     if case.background == "annotated":
-        # Independently traced on the native crop before running any repair.
         traced = [(112,2,2.9),(121,4,3.0),(130,7,3.3),(140,10,3.2),(150,13,3.0),
                   (161,16,2.7),(171,19,2.6),(180,23,2.2),(190,29,2.0),
                   (200,34,1.7),(211,42,1.3),(220,48,1.0)]
@@ -144,7 +142,6 @@ def inputs(case, source, temporary):
         original = region
     inserted = temporary / "defect.png"
     original.save(inserted, compress_level=1)
-    # Protect an adjacent control and one small piece of the defect.
     protected = (x+86,y+68,7,9) if case.background != "occlusion" else (x+74,y+74,5,5)
     return inserted, clean, path, protected, alpha > 0
 
@@ -222,7 +219,6 @@ def detector_accuracy(data, path, case):
         return {"total":len(candidates), "unreviewed":sum(c["status"]=="unreviewed" for c in candidates)}
     x,y,w,h = case.roi
     target = np.array([(p[0],p[1]) for p in path])
-    # Uniform length samples along the independent authored ground-truth polyline.
     traced = np.concatenate([np.linspace(a,b,max(2,int(np.linalg.norm(b-a))+1)) for a,b in zip(target,target[1:])])
     distance, _ = distances(path,case.roi)
     points = [np.array([(p["x"],p["y"]) for p in c["path"]]) for c in candidates]

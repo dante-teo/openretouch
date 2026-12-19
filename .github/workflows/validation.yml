@@ -55,6 +55,7 @@ jobs:
       - run: python3 -m pip install -r spikes/benchmark/requirements.txt
       - name: Formatting and static checks
         run: |
+          python3 spikes/check_comments.py
           cargo fmt --all --check
           cargo fmt --manifest-path crates/vision/Cargo.toml --check
           cargo clippy --locked --workspace --tests -- -D warnings

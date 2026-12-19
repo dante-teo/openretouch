@@ -54,7 +54,7 @@ pub enum RawWhiteBalance {
     Custom {
         #[schemars(range(min = 1500, max = 25000))]
         kelvin: u32,
-        /// RawTherapee green multiplier.
+        #[schemars(description = "RawTherapee green multiplier.")]
         #[schemars(range(min = 0.02, max = 5.0))]
         green: f64,
     },
@@ -79,10 +79,10 @@ pub enum CameraProfile {
 #[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RawVignetting {
-    /// RawTherapee amount. Positive values brighten the edges.
+    #[schemars(description = "RawTherapee amount. Positive values brighten the edges.")]
     #[schemars(range(min = -100, max = 100))]
     pub amount: i8,
-    /// Radius control in native RawTherapee slider units.
+    #[schemars(description = "Radius control in native RawTherapee slider units.")]
     #[serde(default = "vignette_radius")]
     #[schemars(range(min = 0, max = 100))]
     pub radius: u8,
@@ -107,10 +107,10 @@ pub struct RawSettings {
     pub highlight_recovery: bool,
     pub demosaic: Demosaic,
     pub camera_profile: CameraProfile,
-    /// RawTherapee black offsets in sensor sample units.
+    #[schemars(description = "RawTherapee black offsets in sensor sample units.")]
     #[schemars(range(min = -1000.0, max = 1000.0))]
     pub black_level: f64,
-    /// Correct lateral chromatic aberration at the RAW sensor stage.
+    #[schemars(description = "Correct lateral chromatic aberration at the RAW sensor stage.")]
     pub chromatic_aberration: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lens_vignetting: Option<RawVignetting>,
@@ -119,8 +119,10 @@ pub struct RawSettings {
     pub hot_pixel_filter: bool,
 }
 
-/// Recorded separately from downstream operations because this stage always reads the original sensor file.
 #[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
+#[schemars(
+    description = "Recorded separately from downstream operations because this stage always reads the original sensor file."
+)]
 pub struct RawDevelopment {
     pub version: u32,
     pub settings: RawSettings,
@@ -415,7 +417,6 @@ fn limited_output(mut command: Command, _directory: &Path, budget: u64) -> Resul
 #[cfg(target_os = "linux")]
 fn limited_output(mut command: Command, _directory: &Path, budget: u64) -> Result<Output> {
     use std::os::unix::process::CommandExt;
-    // Linux enforces the address-space limit on allocations in the worker.
     unsafe {
         command.pre_exec(move || {
             let value = libc::rlimit {

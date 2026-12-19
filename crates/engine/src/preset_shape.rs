@@ -25,8 +25,10 @@ pub struct RecipeReshapeSlot {
     pub area: RecipeReshapeArea,
 }
 
-/// Reviewed, source-oriented coordinates and transition masks for exactly one photo.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[schemars(
+    description = "Reviewed, source-oriented coordinates and transition masks for exactly one photo."
+)]
 #[serde(deny_unknown_fields)]
 pub struct RecipeReshapeMapping {
     pub photo: Uuid,

@@ -55,9 +55,13 @@ pub struct CollectionFilter {
     pub max_rating: Option<u8>,
     pub flags: Vec<Flag>,
     pub formats: Vec<String>,
-    /// Inclusive source Exif DateTimeOriginal, written as YYYY:MM:DD HH:MM:SS.
+    #[schemars(
+        description = "Inclusive source Exif DateTimeOriginal, written as YYYY:MM:DD HH:MM:SS."
+    )]
     pub captured_from: Option<String>,
-    /// Inclusive source Exif DateTimeOriginal, written as YYYY:MM:DD HH:MM:SS.
+    #[schemars(
+        description = "Inclusive source Exif DateTimeOriginal, written as YYYY:MM:DD HH:MM:SS."
+    )]
     pub captured_through: Option<String>,
     pub edited: Option<bool>,
     pub review: Vec<ReviewStatus>,

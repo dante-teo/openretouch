@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Focused offline tests for CI entry points; no archives, models or builds.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 root=$PWD
@@ -13,7 +12,6 @@ reject() {
   fi
 }
 
-# Stub commit ancestry so this also works in shallow checkouts.
 export candidate=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 export ancestor=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 cat > "$work/git" <<'STUB'

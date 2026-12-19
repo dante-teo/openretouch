@@ -57,9 +57,11 @@ pub enum AlignmentMode {
 #[derive(Clone, Copy, Debug, Deserialize, JsonSchema, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PatchControlPoint {
-    /// Relative to the imported candidate's content rectangle, in oriented pixels.
+    #[schemars(
+        description = "Relative to the imported candidate's content rectangle, in oriented pixels."
+    )]
     pub candidate: XY,
-    /// Relative to the requested placement, in pinned-stage pixels.
+    #[schemars(description = "Relative to the requested placement, in pinned-stage pixels.")]
     pub reference: XY,
 }
 
@@ -71,7 +73,9 @@ pub struct ExternalAlignmentRequest {
     pub placement: Option<PixelRegion>,
     #[serde(default)]
     pub mode: AlignmentMode,
-    /// Crop-local pinned-stage rectangles. Intersect the prepared context mask.
+    #[schemars(
+        description = "Crop-local pinned-stage rectangles. Intersect the prepared context mask."
+    )]
     #[serde(default)]
     pub stable_regions: Vec<PixelRegion>,
     #[serde(default)]
@@ -105,7 +109,9 @@ pub enum AlignmentRegionStatus {
 
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct AlignmentRegion {
-    /// Placement-local bounds. Use the report's mapping for source coordinates.
+    #[schemars(
+        description = "Placement-local bounds. Use the report's mapping for source coordinates."
+    )]
     pub region: PixelRegion,
     pub source_center: Option<Point>,
     pub status: AlignmentRegionStatus,
@@ -717,7 +723,6 @@ impl Project {
         };
         if automatic {
             proposals.sort_by(|a, b| enough(b).cmp(&enough(a)).then(b.inliers.cmp(&a.inliers)));
-            // Always offer original placement as a comparison when there is no qualified fit.
             if proposals.is_empty() {
                 let (points, features) = reg.inspect(nominal);
                 proposals.push(reg.proposal(
@@ -730,7 +735,6 @@ impl Project {
         }
         let best = &proposals[0];
         let distinct = |other: &AlignmentProposal| {
-            // Compare outputs in native pixels, independent of the returned raster dimensions.
             fit::separation(
                 best.transform,
                 other.transform,

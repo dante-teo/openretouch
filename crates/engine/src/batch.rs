@@ -36,7 +36,7 @@ pub struct BatchRecipe {
 pub struct BatchDelivery {
     pub preset: Uuid,
     pub directory: PathBuf,
-    /// File name excluding the extension. Use {id}, {short_id} or {stem}.
+    #[schemars(description = "File name excluding the extension. Use {id}, {short_id} or {stem}.")]
     pub name: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub overrides: Vec<BatchDeliveryOverride>,
@@ -46,7 +46,9 @@ pub struct BatchDelivery {
 #[serde(deny_unknown_fields)]
 pub struct BatchDeliveryOverride {
     pub photo: String,
-    /// Replaces the preset's complete options for this photo and delivery.
+    #[schemars(
+        description = "Replaces the preset's complete options for this photo and delivery."
+    )]
     pub options: Option<ExportOptions>,
     #[schemars(range(min = 1, max = 100))]
     pub quality: Option<u8>,

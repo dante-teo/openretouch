@@ -14,8 +14,6 @@ struct AxisCoverage {
 
 impl AxisCoverage {
     fn new(index: u32, input: u32, output: u32) -> Self {
-        // Each destination cell spans exactly input/output source pixels.
-        // Keep the endpoints as integer numerators so adjacent areas join exactly.
         Self {
             start: index * input,
             end: (index + 1) * input,
@@ -46,7 +44,6 @@ pub(crate) fn area(
         .collect();
     let mut pixels = vec![[0.0; 4]; width as usize * height as usize];
     let normalization = 1.0 / (f64::from(source.width) * f64::from(source.height));
-    // Process bands without a second image-size intermediate and yield between bands.
     let rows_per_band =
         (262_144 * u64::from(height) / source.pixels.len() as u64).clamp(1, 32) as usize;
     for (band, output) in pixels

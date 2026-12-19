@@ -23,8 +23,10 @@ use super::{
     sample, usable, with_rgb, yes,
 };
 
-/// Choose the repair footprint. Strand repair follows narrow paths with optional local radii.
 #[derive(Clone, Copy, Debug, Default, Deserialize, JsonSchema, PartialEq, Eq, Serialize)]
+#[schemars(
+    description = "Choose the repair footprint. Strand repair follows narrow paths with optional local radii."
+)]
 #[serde(rename_all = "snake_case")]
 pub enum RepairMode {
     #[default]
@@ -208,7 +210,6 @@ pub(super) fn donor_footprint(entry: &RepairStroke, point: Point) -> Stroke {
     let transform = Transform::new(&stroke, point, aligned, rotation, scale);
     if !aligned {
         stroke.path.truncate(1);
-        // With unaligned stamping the widest dab determines the donor extent.
         stroke.path[0].radius = None;
     }
     stroke.brush.radius *= scale;

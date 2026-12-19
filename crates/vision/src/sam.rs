@@ -158,8 +158,6 @@ fn candidate(
     if ranked[best] >= 0.45 {
         return best;
     }
-    // Only reconsider a weak automatic proposal. Preserve the raw predicted IoU in
-    // metadata; agreement with another model is not a measured confidence score.
     (0..scores.len())
         .max_by(|&a, &b| (ranked[a] + 0.2 * scores[a]).total_cmp(&(ranked[b] + 0.2 * scores[b])))
         .expect("validated candidates")

@@ -17,8 +17,6 @@ from measure import lab, linear, luma, rgb16
 
 
 NECK_CASES = ("neck-chroma", "neck-chroma-feathered")
-# Source-relative coordinates on the upright image. These hand-placed selections
-# isolate the color operator from changes in semantic inference between releases.
 PORTRAITS = {
     "chest-directional": dict(
         source="bonanni.jpg", roi=(.345,.215,.49,.59),
@@ -112,7 +110,6 @@ def color_edge(before, after, support, protection):
     jumps = []
     for axis in (0, 1):
         crosses = np.diff(support, axis=axis)
-        # Quantify transitions at authored hard protections as well as the outer edge.
         crosses |= np.diff(protection, axis=axis)
         jumps.extend(np.linalg.norm(np.diff(after-before, axis=axis), axis=2)[crosses])
     return float(np.percentile(jumps, 95)) if jumps else None
@@ -181,7 +178,6 @@ def run(directory, cli, path, case, operator):
     operation = revision["graph"]["operations"][-1]["id"]
     roi = case["roi"]
     source.native("before", source.before, roi, directory/"before.png")
-    # Warm input stage, cold edited stage. Render first to measure the edit path.
     source.native("after", after, roi, directory/"after.png")
     timing = request.events[-1]
     report = request.run("report", "retouch", "report", source.photo, operation, "--revision", after)
@@ -283,7 +279,6 @@ def verify_style(args, root, adaptive_texture=False):
                 "type":"boundary", "profile":label, "roi":rect(case["roi"]),
             }})
         if name == "chest-directional":
-            # A hand-drawn guard covers the stray-hair area flagged during native R9 review.
             x, y, w, h = case["roi"]
             guard = resolve({"type":"rectangle", "rect":rect([
                 x, y, round(w*.15), h,

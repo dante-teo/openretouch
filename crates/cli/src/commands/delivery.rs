@@ -20,9 +20,9 @@ pub(super) enum UpscaleArg {
 
 #[derive(Args)]
 pub(super) struct Target {
-    /// Photo UUID or short ID.
+    #[arg(help = "Photo UUID or short ID")]
     pub(super) photo: String,
-    /// current, original, or a saved revision UUID.
+    #[arg(help = "current, original, or a saved revision UUID")]
     #[arg(long, default_value = "current")]
     pub(super) revision: Selection,
 }
@@ -56,31 +56,33 @@ pub(super) enum MetadataFieldArg {
 
 #[derive(Args)]
 pub(super) struct Output {
-    /// New path ending in .png, .jpg, .jpeg, .tif or .tiff; parent directory must exist.
+    #[arg(
+        help = "New path ending in .png, .jpg, .jpeg, .tif or .tiff; parent directory must exist"
+    )]
     #[arg(short, long, value_name = "FILE")]
     output: PathBuf,
-    /// JPEG encoding quality (1–100); PNG is lossless.
+    #[arg(help = "JPEG encoding quality (1–100); PNG is lossless")]
     #[arg(long, default_value_t = 90, value_parser = clap::value_parser!(u8).range(1..=100))]
     quality: u8,
-    /// Destination RGB profile. Defaults to sRGB.
+    #[arg(help = "Destination RGB profile. Defaults to sRGB")]
     #[arg(long, value_enum)]
     profile: Option<ProfileArg>,
-    /// Embed and convert into this compatible RGB ICC file.
+    #[arg(help = "Embed and convert into this compatible RGB ICC file")]
     #[arg(long, conflicts_with = "profile")]
     icc: Option<PathBuf>,
-    /// Output sample depth. Defaults to 8 for JPEG and 16 otherwise.
+    #[arg(help = "Output sample depth. Defaults to 8 for JPEG and 16 otherwise")]
     #[arg(long)]
     bits: Option<u8>,
-    /// Policy for copying selected Exif fields from the original.
-    /// Compress chroma near the built-in output profile's gamut boundary.
+    #[arg(help = "Policy for copying selected Exif fields from the original")]
+    #[arg(help = "Compress chroma near the built-in output profile's gamut boundary")]
     #[arg(long)]
     gamut_compression: bool,
     #[arg(long, value_enum, default_value = "strip")]
     metadata: MetadataArg,
-    /// Fields to copy when using custom metadata. GPS requires explicit selection.
+    #[arg(help = "Fields to copy when using custom metadata. GPS requires explicit selection")]
     #[arg(long, value_enum, value_delimiter = ',')]
     metadata_fields: Vec<MetadataFieldArg>,
-    /// Exact EXIF names, such as DateTimeOriginal or Artist, for custom metadata.
+    #[arg(help = "Exact EXIF names, such as DateTimeOriginal or Artist, for custom metadata")]
     #[arg(long, value_delimiter = ',')]
     metadata_tags: Vec<String>,
 }
@@ -181,17 +183,17 @@ pub(super) fn select_profile(
 
 #[derive(Subcommand)]
 pub(super) enum InspectCommand {
-    /// Fit a preview inside a square without upscaling.
+    #[command(about = "Fit a preview inside a square without upscaling")]
     Image {
         #[command(flatten)]
         target: Target,
-        /// Long edge limit in pixels (1–32768).
+        #[arg(help = "Long edge limit in pixels (1–32768)")]
         #[arg(long, default_value_t = 1600, value_parser = clap::value_parser!(u32).range(1..=32768))]
         max_edge: u32,
         #[command(flatten)]
         output: Output,
     },
-    /// Read an integer pixel rectangle from the native revision render.
+    #[command(about = "Read an integer pixel rectangle from the native revision render")]
     Roi {
         #[command(flatten)]
         target: Target,
@@ -206,37 +208,37 @@ pub(super) enum InspectCommand {
         #[command(flatten)]
         output: Output,
     },
-    /// Put two rendered revisions side by side, left then right.
+    #[command(about = "Put two rendered revisions side by side, left then right")]
     Compare {
         photo: String,
-        /// Left panel revision (current, original, or revision UUID).
+        #[arg(help = "Left panel revision (current, original, or revision UUID)")]
         #[arg(long, default_value = "original")]
         before: Selection,
-        /// Right panel revision (current, original, or revision UUID).
+        #[arg(help = "Right panel revision (current, original, or revision UUID)")]
         #[arg(long, default_value = "current")]
         after: Selection,
         #[arg(long, default_value_t = 1200, value_parser = clap::value_parser!(u32).range(1..=32768))]
         max_edge: u32,
-        /// Compare aligned pixels from the native revision grid.
+        #[arg(help = "Compare aligned pixels from the native revision grid")]
         #[arg(long, value_parser = parse_roi, conflicts_with = "max_edge")]
         roi: Option<PixelRegion>,
         #[command(flatten)]
         output: Output,
     },
-    /// Compare a saved revision with one operation bypassed on the left.
+    #[command(about = "Compare a saved revision with one operation bypassed on the left")]
     Operation {
         #[command(flatten)]
         target: Target,
         operation: Uuid,
         #[arg(long, default_value_t = 1200, value_parser = clap::value_parser!(u32).range(1..=32768))]
         max_edge: u32,
-        /// Compare aligned pixels from the native revision grid.
+        #[arg(help = "Compare aligned pixels from the native revision grid")]
         #[arg(long, value_parser = parse_roi, conflicts_with = "max_edge")]
         roi: Option<PixelRegion>,
         #[command(flatten)]
         output: Output,
     },
-    /// Measure tonal, gamut, color and detail changes on a native pixel rectangle.
+    #[command(about = "Measure tonal, gamut, color and detail changes on a native pixel rectangle")]
     Quality {
         #[command(flatten)]
         target: Target,
@@ -249,7 +251,7 @@ pub(super) enum InspectCommand {
         #[arg(long, value_enum, default_value = "srgb")]
         profile: ProfileArg,
     },
-    /// Show sRGB black clipping in blue and white/channel clipping in red.
+    #[command(about = "Show sRGB black clipping in blue and white/channel clipping in red")]
     Clipping {
         #[command(flatten)]
         target: Target,
@@ -258,16 +260,16 @@ pub(super) enum InspectCommand {
         #[command(flatten)]
         output: Output,
     },
-    /// Render 1–200 photos with their short IDs, in the supplied order by default.
+    #[command(about = "Render 1–200 photos with their short IDs, in the supplied order by default")]
     Contact {
         #[arg(required = true, value_delimiter = ',')]
         photos: Vec<String>,
-        /// Order panels by the selected field. Imported uses project import order.
+        #[arg(help = "Order panels by the selected field. Imported uses project import order")]
         #[arg(long, value_enum)]
         sort: Option<SortArg>,
         #[arg(long, requires = "sort")]
         descending: bool,
-        /// Revision selection for each photo (typically current or original).
+        #[arg(help = "Revision selection for each photo (typically current or original)")]
         #[arg(long, default_value = "current")]
         revision: Selection,
         #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u32).range(1..=20))]
@@ -287,14 +289,18 @@ pub(super) enum Direction {
 
 #[derive(Subcommand)]
 pub(super) enum CoordsCommand {
-    /// Map one subpixel point using a job panel or a saved mapping from any evidence.
+    #[command(
+        about = "Map one subpixel point using a job panel or a saved mapping from any evidence"
+    )]
     Map {
         #[arg(required_unless_present = "mapping")]
         job: Option<Uuid>,
-        /// JSON mapping object from review, mask, external or render evidence, or - for stdin.
+        #[arg(
+            help = "JSON mapping object from review, mask, external or render evidence, or - for stdin"
+        )]
         #[arg(long, conflicts_with_all = ["job", "panel"])]
         mapping: Option<PathBuf>,
-        /// Zero-based index in the artifact's panel order.
+        #[arg(help = "Zero-based index in the artifact's panel order")]
         #[arg(long, default_value_t = 0)]
         panel: usize,
         #[arg(long, value_enum, default_value_t = Direction::ToSource)]
@@ -308,89 +314,95 @@ pub(super) enum CoordsCommand {
 
 #[derive(Subcommand)]
 pub(super) enum BatchCommand {
-    /// Freeze the selected photographs, recipe edition, bindings and output paths.
+    #[command(about = "Freeze the selected photographs, recipe edition, bindings and output paths")]
     Plan {
         input: PathBuf,
-        /// Inspect the plan without storing it or altering edits or outputs.
+        #[arg(help = "Inspect the plan without storing it or altering edits or outputs")]
         #[arg(long, conflicts_with = "run")]
         dry_run: bool,
-        /// Run the persisted plan immediately. Inspect with --dry-run beforehand when needed.
+        #[arg(
+            help = "Run the persisted plan immediately. Inspect with --dry-run beforehand when needed"
+        )]
         #[arg(long)]
         run: bool,
-        /// Include full per-photo dependencies, issues, and deliverables.
+        #[arg(help = "Include full per-photo dependencies, issues, and deliverables")]
         #[arg(long)]
         details: bool,
     },
-    /// List batches with their overall status and photo counts.
+    #[command(about = "List batches with their overall status and photo counts")]
     List {
         #[command(flatten)]
         paging: Paging,
     },
-    /// Show saved batch status and incomplete photos.
+    #[command(about = "Show saved batch status and incomplete photos")]
     Show {
         batch: Uuid,
         #[arg(long)]
         details: bool,
     },
-    /// Page through the photo results of a batch.
+    #[command(about = "Page through the photo results of a batch")]
     Photos {
         batch: Uuid,
         #[command(flatten)]
         paging: Paging,
     },
-    /// Run a saved plan.
+    #[command(about = "Run a saved plan")]
     Run {
         batch: Uuid,
         #[arg(long)]
         details: bool,
     },
-    /// Resume a batch or retry one photo using the saved inputs.
+    #[command(about = "Resume a batch or retry one photo using the saved inputs")]
     Resume {
         batch: Uuid,
-        /// Full photo UUID or short ID.
+        #[arg(help = "Full photo UUID or short ID")]
         #[arg(long)]
         photo: Option<String>,
         #[arg(long)]
         details: bool,
     },
-    /// Ask a worker to stop between photos or deliverables.
+    #[command(about = "Ask a worker to stop between photos or deliverables")]
     Cancel { batch: Uuid },
 }
 
 #[derive(Subcommand)]
 pub(super) enum ExportPresetsCommand {
-    /// Validate a JSON definition without saving it.
+    #[command(about = "Validate a JSON definition without saving it")]
     Validate { input: PathBuf },
-    /// Save a validated preset under its JSON ID.
+    #[command(about = "Save a validated preset under its JSON ID")]
     Import { input: PathBuf },
-    /// List stored export presets.
+    #[command(about = "List stored export presets")]
     List,
-    /// Show one stored export preset.
+    #[command(about = "Show one stored export preset")]
     Show { preset: Uuid },
-    /// Write a preset definition to a new JSON file.
+    #[command(about = "Write a preset definition to a new JSON file")]
     Save { preset: Uuid, output: PathBuf },
 }
 
 #[derive(Subcommand)]
 pub(super) enum WatermarksCommand {
-    /// Import a PNG or an SVG with outlined lettering, then return its content hash.
+    #[command(
+        about = "Import a PNG or an SVG with outlined lettering, then return its content hash"
+    )]
     Import { input: PathBuf },
 }
 
 #[derive(Subcommand)]
 pub(super) enum JobsCommand {
-    /// List persisted jobs from most recent to oldest.
+    #[command(about = "List persisted jobs from most recent to oldest")]
     List {
         #[command(flatten)]
         paging: Paging,
     },
-    /// Read job state, plan and any artifact metadata or failure.
+    #[command(about = "Read job state, plan and any artifact metadata or failure")]
     Show { job: Uuid },
-    /// Check that the published artifact still matches its recorded checksum.
+    #[command(about = "Check that the published artifact still matches its recorded checksum")]
     Verify { job: Uuid },
-    /// Prevent a running job from publishing its artifact.
+    #[command(about = "Prevent a running job from publishing its artifact")]
     Cancel { job: Uuid },
-    /// Continue an interrupted publication or start another attempt at the same pinned revisions.
+    #[command(
+        about = "Continue an interrupted publication or start another attempt at the same pinned revisions"
+    )]
     Retry { job: Uuid },
 }
 

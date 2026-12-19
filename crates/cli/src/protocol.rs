@@ -16,7 +16,6 @@ use crate::{discovery, discovery::Capabilities, receipts};
 
 pub(crate) const PROTOCOL: u32 = 1;
 
-// Keep clap's display order and the schema dispatch in one registry.
 macro_rules! schemas {
     ($($name:ident => $ty:ty,)+) => {
         #[derive(Clone, Copy, ValueEnum)]

@@ -1,4 +1,3 @@
-//! Small runtime binding to libheif's public C API. The core CLI also works on hosts without libheif.
 use std::{
     ffi::{CStr, c_char, c_int, c_void},
     fs::File,
@@ -33,7 +32,6 @@ impl HeifError {
         if self.code == 0 {
             return Ok(());
         }
-        // The library owns a null-terminated diagnostic for the lifetime of the call's objects.
         let details = if self.message.is_null() {
             String::new()
         } else {
@@ -71,7 +69,6 @@ macro_rules! bind {
         }
         impl Heif {
             fn load(library: Library) -> std::result::Result<Self, libloading::Error> {
-                // Every signature matches the public libheif headers. Keep the handle alive.
                 unsafe {
                     Ok(Self {
                         $($field: *library.get(concat!(stringify!($symbol), "\0").as_bytes())?,)*
@@ -139,7 +136,6 @@ impl Owned {
 
 impl Drop for Owned {
     fn drop(&mut self) {
-        // All handles have unique ownership and were created by the same loaded library.
         unsafe { (self.1)(self.ptr()) }
     }
 }
@@ -161,7 +157,6 @@ fn api() -> Result<&'static Heif> {
             .into_iter()
             .chain(system_paths.iter().map(std::ffi::OsString::from))
         {
-            // The optional absolute path is supplied by the operator, never taken from a project.
             if let Ok(library) = unsafe { Library::new(location) }
                 && let Ok(api) = Heif::load(library)
             {
@@ -274,7 +269,6 @@ pub(crate) fn decode(file: &mut File) -> Result<(SourceInfo, Raster)> {
         return Err(Error::unsupported("HEIC sequences are unsupported"));
     }
 
-    // The context borrows the container. Its handles and decoded image are released before the bytes drop.
     let context = Owned::new(unsafe { (api.alloc)() }, api.free)?;
     let ctx = context.ptr();
     unsafe {
@@ -359,10 +353,10 @@ pub(crate) fn decode(file: &mut File) -> Result<(SourceInfo, Raster)> {
     let alpha = unsafe { (api.alpha)(source) } != 0;
     let wide = depth > 8;
     let chroma = match (wide, alpha) {
-        (false, false) => 10, // RGB
-        (false, true) => 11,  // RGBA
-        (true, false) => 14,  // RRGGBB little-endian
-        (true, true) => 15,   // RRGGBBAA little-endian
+        (false, false) => 10,
+        (false, true) => 11,
+        (true, false) => 14,
+        (true, true) => 15,
     };
     let mut image_ptr = ptr::null_mut();
     unsafe { (api.decode)(source, &mut image_ptr, 1, chroma, ptr::null_mut()) }.check()?;
@@ -415,7 +409,6 @@ pub(crate) fn decode(file: &mut File) -> Result<(SourceInfo, Raster)> {
     }
     let stride = stride as usize;
     let length = (height as usize - 1) * stride + row_bytes;
-    // The returned plane remains alive until we copy it. Read only the populated bytes of its last row.
     let bytes = unsafe { std::slice::from_raw_parts(data, length) };
     let max = ((1_u32 << actual_depth) - 1) as f32;
     let mut pixels: Vec<Pixel> = bytes

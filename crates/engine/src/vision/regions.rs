@@ -321,8 +321,6 @@ fn pose_shape(subject: &Subject, region: Region, side: Laterality) -> Option<Vec
                 .map(|i| subject.face_landmarks.get(i).map(point))
                 .collect::<Option<Vec<_>>>()?;
             let chin = point(subject.face_landmarks.get(152)?);
-            // Follow the jawline and taper toward the sternal notch along the body
-            // axis. The semantic body-skin map trims the hair and garment edges.
             if shoulder_width < 2.0 || distance(chin, neck_base) < shoulder_width * 0.025 {
                 return None;
             }
@@ -395,7 +393,6 @@ fn region_state(subject: &Subject, region: Region, side: Laterality) -> RegionSt
     {
         return RegionState::NeedsReview;
     }
-    // Missing evidence does not distinguish an occluded part from a missed detection.
     if subject.pose_landmarks.is_empty() && subject.face_landmarks.is_empty() {
         RegionState::Ambiguous
     } else {
@@ -457,10 +454,6 @@ pub(crate) fn subject_silhouette<'a>(
     })
 }
 
-// The worker stores each score minus its strongest competitor. When face
-// or body skin wins, every other stored margin is relative to that winner.
-// Compare the combined region against its strongest non-skin competitor
-// before interpolating so a face/body seam cannot create a gap in Skin.
 fn skin_margin(margins: &[f32]) -> f32 {
     let skin = margins[2].max(margins[3]);
     if skin < 0.0 {
@@ -470,7 +463,6 @@ fn skin_margin(margins: &[f32]) -> f32 {
     }
 }
 
-/// Linear transition across coarse signed model margins, without assigning confidence.
 fn coverage(signal: f32, width: f32) -> f32 {
     (0.5 + signal / width).clamp(0.0, 1.0)
 }

@@ -231,7 +231,6 @@ impl Project {
         execution.retained += bytes;
         self.render_execution.set(Some(execution));
         let result = operation();
-        // Keep the polling deadline advanced by work inside this scope.
         let mut execution = self.render_execution.get().expect("active render");
         execution.retained = retained;
         self.render_execution.set(Some(execution));
@@ -744,7 +743,6 @@ impl Project {
             ));
         }
         let key = signature("render", &request)?;
-        // Read the receipt and pin a consistent set of revisions without holding a write lock.
         let read = self.db.unchecked_transaction()?;
         if let Some(id) = receipt(&read, request_id, &key)? {
             let job = job_in(&read, id)?;
@@ -884,7 +882,6 @@ impl Project {
                 .checked_add(1)
                 .ok_or_else(|| error(ErrorCode::Internal, "job attempt counter overflow"))?;
             let abandoned = staging(&job);
-            // Finish removing the old stage before recording the replacement attempt.
             match fs::remove_file(&abandoned) {
                 Ok(()) => sync_dir(abandoned.parent().expect("staging path is absolute"))?,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -978,7 +975,6 @@ impl Project {
                     && mapping.photo_id == target.photo_id
                     && mapping.revision_id == target.revision_id
                 {
-                    // A later delivery revalidates mutable source and dependency assets.
                     let photo = self.photo(&target.photo_id.to_string())?;
                     let revision = revision_in(&self.db, photo.id, target.revision_id)?;
                     self.checked_stages(&photo, &revision)?;
@@ -996,8 +992,6 @@ impl Project {
                 {
                     return result;
                 }
-                // A delivery can fit after dropping its reusable base. Retry on an
-                // owned raster and let the original per-stage resource checks apply.
             }
             shared.0 = None;
         }

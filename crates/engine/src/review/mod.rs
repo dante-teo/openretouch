@@ -153,9 +153,13 @@ pub struct ReviewCheck {
 #[serde(deny_unknown_fields)]
 pub struct ReviewIntent {
     pub operation: Uuid,
-    /// A reference mask for the area intended to receive comparable treatment.
+    #[schemars(
+        description = "A reference mask for the area intended to receive comparable treatment."
+    )]
     pub expected: Option<Uuid>,
-    /// Independent evidence of surfaces that should be kept out of the adjustment.
+    #[schemars(
+        description = "Independent evidence of surfaces that should be kept out of the adjustment."
+    )]
     #[serde(default)]
     pub excluded: Vec<Uuid>,
 }
@@ -188,7 +192,6 @@ pub struct ReviewOutput {
 #[derive(Clone, Debug)]
 pub struct ReviewOptions {
     pub scope: ReviewScope,
-    /// Revision to use for the project-wide selection when targets is empty.
     pub revision: Selection,
     pub issues: Vec<ReviewIssue>,
     pub min_priority: ReviewPriority,
@@ -207,7 +210,7 @@ pub struct ReviewFinding {
     pub issue: ReviewIssue,
     pub priority: ReviewPriority,
     pub assessment: ReviewAssessment,
-    /// Integer pixel bounds in the orientation-corrected original.
+    #[schemars(description = "Integer pixel bounds in the orientation-corrected original.")]
     pub source_region: Option<PixelRegion>,
     pub source_mapping_limitation: Option<String>,
     pub operation_region: PixelRegion,
@@ -243,7 +246,7 @@ pub struct ReviewExternalPatch {
 
 #[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
 pub struct ReviewMeasurement {
-    /// Number of observations at the reported sampling stride.
+    #[schemars(description = "Number of observations at the reported sampling stride.")]
     pub samples: u64,
     pub sample_stride: u32,
     pub mean_magnitude: f64,
@@ -422,8 +425,6 @@ impl<'a> OperationReview<'a> {
             }));
         }
 
-        // Automatic intent follows semantic masks through refinements. Manual edits
-        // and mask algebra may have changed which area the operation should treat.
         let mut result = IntentMasks::default();
         if let Some(mut id) = self.masks.map(|m| m.target) {
             let mut seen = HashSet::new();
@@ -483,8 +484,6 @@ impl<'a> OperationReview<'a> {
             if let Adjustment::Retouch { parameters, .. } = &op.adjustment
                 && let Some(donor_masks) = parameters.donor_masks()
             {
-                // Donor masks may belong to a different photo. The dependency
-                // check above has already verified their photo and stage bindings.
                 for id in donor_masks.ids() {
                     let mask = selection::mask_in(&self.project.db, id)?;
                     if !verified.contains(&mask.asset_blake3) {
@@ -640,7 +639,6 @@ fn validate_scope(scope: &ReviewScope) -> Result<()> {
 fn priority(candidate: &Candidate) -> (ReviewPriority, f64) {
     let m = &candidate.measurement;
     let area = m.samples as f64 * f64::from(m.sample_stride).powi(2);
-    // Normalize to check-specific evidence floors before combining area and magnitude.
     let floor = detection::evidence_floor(candidate.issue);
     let context = match candidate.issue {
         ReviewIssue::ExternalPatchMisalignment => {
@@ -874,7 +872,6 @@ impl Project {
                     item.reused = true;
                     scan
                 } else {
-                    // A cached raster can bypass mask reads for both input prefixes.
                     let pinned_masks = review.pinned_mask_ids(op)?;
                     review.verify_dependencies(0..index, &pinned_masks, &mut verified_masks)?;
                     let scan = detection::scan(&review, intent)?;

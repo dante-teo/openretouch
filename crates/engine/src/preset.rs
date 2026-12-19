@@ -126,7 +126,9 @@ pub struct PresetItem {
     pub adjustment: Adjustment,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub semantic: Option<SemanticBinding>,
-    /// A captured mask is photo-specific. Retain its existing override or supply a semantic binding in a new edition.
+    #[schemars(
+        description = "A captured mask is photo-specific. Retain its existing override or supply a semantic binding in a new edition."
+    )]
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub local_only: bool,
     pub enabled: bool,
@@ -380,7 +382,6 @@ impl Preset {
                         "a retouch preset item requires a semantic binding",
                     ));
                 }
-                // A preset carries the region description. A photo mask is bound at synchronization.
                 let mut sample = item.adjustment.clone();
                 if let Adjustment::Retouch { masks, .. } = &mut sample {
                     *masks = Some(LocalMask {

@@ -263,7 +263,6 @@ def semantic_edit_probe(source, directory, result, rgb, ref_roi, refined_roi, *,
     references, metrics = result["references"], result["metrics"]
     boundary, refined = references["roi"], references["refined_mask"]
     size = tuple(boundary[2:])
-    # Probe pixel leakage with a real localized exposure adjustment at native size.
     adjustment = {"type": "localized", "parameters": {"operator": "exposure", "ev": .5},
                   "masks": {"target": refined, "accept_review": True}}
     after = source.cli.request("add-semantic-adjustment", ("op", "add", source.photo, "--parameters"),
@@ -281,8 +280,6 @@ def semantic_edit_probe(source, directory, result, rgb, ref_roi, refined_roi, *,
         metrics[name] = metric(float(value) if value is not None else None, "heuristic", direction,
                                abs_tol=.0001)
     changed = np.any(rgb != edited, axis=2)
-    # Quantized coverage of 0 or 1 can include an unquantized sub-LSB weight.
-    # The exact flat-field locality and hard protections are separately tested by R7.
     metrics["edit_no_visible_change"] = metric(int(not changed.any()), "correctness", "lower", bounds={"max": 0})
     save_rgb(directory / "native-edit-difference.png", np.repeat(np.clip(delta * 8, 0, 1)[..., None], 3, axis=2))
     save_rgb(directory / "native-edit-pair.png", np.concatenate([rgb, edited], axis=1) / 65535)
@@ -608,7 +605,6 @@ def execute(args):
         for key in ("worker", "models", "litert", "onnx", "mediapipe"):
             config[key] = str((args.vision_config.parent / config[key]).resolve())
     settings = os.environ | ENVIRONMENT
-    # The benchmark owns these controls so environment-specific overrides cannot silently change the workload.
     settings.pop("OPENRETOUCH_STAGE_MIB", None)
     os.environ.update(ENVIRONMENT)
     metadata = environment(cli, config, args.engine_commit, settings)
@@ -665,7 +661,6 @@ def execute(args):
             checked.update(status="failed", error=f"Preview failed: {error}")
         source.clear_cache()
         if not names:
-            # Keep the checked source identity and receipts. Only benchmark-case projects need to be reopened.
             shutil.rmtree(source.cli.project)
     for label, entries in (
         ("cases", [(name, root / data["evidence"]["full-pair"]["path"])

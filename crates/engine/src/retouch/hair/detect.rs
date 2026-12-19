@@ -325,7 +325,6 @@ pub(super) fn select(
             mean_contrast_oklab,
             mean_width_px,
             direction_agreement,
-            // Morphology and a semantic boundary do not establish artistic intent.
             possible_intentional_strand: true,
         };
         let score = mean_contrast_oklab * direction_agreement * (length as f32).ln_1p();
@@ -340,7 +339,6 @@ pub(super) fn select(
                 evidence: Some(evidence),
             },
         ));
-        // A bounded shortlist avoids retaining all paths in highly textured ROIs.
         if found.len() == settings.limit * 2 {
             found.sort_by(|(a, _), (b, _)| b.total_cmp(a));
             found.truncate(settings.limit);

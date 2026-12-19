@@ -15,10 +15,10 @@ use crate::protocol::{Response, read_json};
 
 #[derive(Args)]
 pub(super) struct AddOptions {
-    /// Independent operation strength (0–1).
+    #[arg(help = "Independent operation strength (0–1)")]
     #[arg(long, default_value_t = 1.0)]
     strength: f64,
-    /// Zero-based insertion index; omit to append.
+    #[arg(help = "Zero-based insertion index; omit to append")]
     #[arg(long)]
     index: Option<usize>,
     #[command(flatten)]
@@ -27,16 +27,16 @@ pub(super) struct AddOptions {
 
 #[derive(Args)]
 pub(super) struct CropArgs {
-    /// Source-oriented left edge in pixels.
+    #[arg(help = "Source-oriented left edge in pixels")]
     #[arg(long)]
     x: f64,
-    /// Source-oriented top edge in pixels.
+    #[arg(help = "Source-oriented top edge in pixels")]
     #[arg(long)]
     y: f64,
-    /// Source-oriented width (at least one pixel).
+    #[arg(help = "Source-oriented width (at least one pixel)")]
     #[arg(long)]
     width: f64,
-    /// Source-oriented height (at least one pixel).
+    #[arg(help = "Source-oriented height (at least one pixel)")]
     #[arg(long)]
     height: f64,
 }
@@ -53,12 +53,14 @@ impl From<CropArgs> for Rect {
 
 #[derive(Subcommand)]
 pub(super) enum PresetsCommand {
-    /// Capture portable adjustments and qualified reshape slot types from a revision.
+    #[command(
+        about = "Capture portable adjustments and qualified reshape slot types from a revision"
+    )]
     Create {
         name: String,
         #[command(flatten)]
         target: Target,
-        /// Comma-separated operation UUIDs. Omit to capture all portable operations.
+        #[arg(help = "Comma-separated operation UUIDs. Omit to capture all portable operations")]
         #[arg(long, value_delimiter = ',')]
         operations: Vec<Uuid>,
     },
@@ -68,7 +70,7 @@ pub(super) enum PresetsCommand {
         #[arg(long)]
         edition: Option<u32>,
     },
-    /// Validate a portable preset JSON file.
+    #[command(about = "Validate a portable preset JSON file")]
     Validate {
         file: PathBuf,
     },
@@ -84,14 +86,18 @@ pub(super) enum PresetsCommand {
         #[arg(short, long)]
         output: PathBuf,
     },
-    /// Resolve subject-role bindings and qualify explicit per-photo reshape mappings.
+    #[command(
+        about = "Resolve subject-role bindings and qualify explicit per-photo reshape mappings"
+    )]
     Synchronize {
         id: Uuid,
         input: PathBuf,
         #[arg(long)]
         edition: Option<u32>,
     },
-    /// Remove the recipe-owned slots from one photo, preserving overrides by default.
+    #[command(
+        about = "Remove the recipe-owned slots from one photo, preserving overrides by default"
+    )]
     Remove {
         id: Uuid,
         photo: String,
@@ -112,10 +118,10 @@ pub(super) enum PresetsCommand {
         photos: Vec<String>,
         #[arg(long)]
         expect_revision: Option<Uuid>,
-        /// JSON array of photos with optional expected revisions.
+        #[arg(help = "JSON array of photos with optional expected revisions")]
         #[arg(long)]
         targets: Option<PathBuf>,
-        /// JSON synchronization options for categories and override resets.
+        #[arg(help = "JSON synchronization options for categories and override resets")]
         #[arg(long)]
         sync: Option<PathBuf>,
     },
@@ -123,13 +129,13 @@ pub(super) enum PresetsCommand {
 
 #[derive(Args)]
 pub(super) struct StylePhotos {
-    /// Comma-separated photo UUIDs or short IDs.
+    #[arg(help = "Comma-separated photo UUIDs or short IDs")]
     #[arg(value_delimiter = ',', conflicts_with = "targets")]
     photos: Vec<String>,
-    /// JSON array of photos and optional expected revisions (schema preset-targets).
+    #[arg(help = "JSON array of photos and optional expected revisions (schema preset-targets)")]
     #[arg(long)]
     targets: Option<PathBuf>,
-    /// Guard one positional photo.
+    #[arg(help = "Guard one positional photo")]
     #[arg(long)]
     expect_revision: Option<Uuid>,
 }
@@ -173,7 +179,7 @@ fn preset_targets(
 
 #[derive(Subcommand)]
 pub(super) enum StylesCommand {
-    /// Group existing operations at their current strength and position.
+    #[command(about = "Group existing operations at their current strength and position")]
     Create {
         name: String,
         photo: String,
@@ -184,43 +190,49 @@ pub(super) enum StylesCommand {
             conflicts_with = "slots"
         )]
         operations: Vec<Uuid>,
-        /// Capture operations with optional portable semantic bindings (schema style-capture).
+        #[arg(
+            help = "Capture operations with optional portable semantic bindings (schema style-capture)"
+        )]
         #[arg(long)]
         slots: Option<PathBuf>,
         #[command(flatten)]
         guard: Guard,
     },
     List,
-    /// Show the definition or inspect one photo and its effective strengths.
+    #[command(about = "Show the definition or inspect one photo and its effective strengths")]
     Show {
         id: Uuid,
         photo: Option<String>,
         #[arg(long, default_value = "current")]
         revision: Selection,
     },
-    /// List saved collection-wide settings. Use photo history for instance undo and redo.
+    #[command(
+        about = "List saved collection-wide settings. Use photo history for instance undo and redo"
+    )]
     History {
         id: Uuid,
     },
-    /// Apply a compatible preset as a style or update the existing instance.
+    #[command(about = "Apply a compatible preset as a style or update the existing instance")]
     Apply {
         id: Uuid,
         #[command(flatten)]
         photos: StylePhotos,
         #[arg(long)]
         edition: Option<u32>,
-        /// Advanced target and synchronization options (schema semantic-preset-sync).
+        #[arg(help = "Advanced target and synchronization options (schema semantic-preset-sync)")]
         #[arg(long, conflicts_with_all = ["photos", "targets", "expect_revision", "reset_operation_overrides"])]
         input: Option<PathBuf>,
         #[arg(long)]
         reset_operation_overrides: bool,
     },
-    /// Assign absolute settings for all instances, or override them on selected photos.
+    #[command(
+        about = "Assign absolute settings for all instances, or override them on selected photos"
+    )]
     Set {
         id: Uuid,
         #[command(flatten)]
         photos: StylePhotos,
-        /// Strength from 0 to 1.
+        #[arg(help = "Strength from 0 to 1")]
         #[arg(long)]
         strength: Option<f64>,
         #[arg(long, value_parser = clap::value_parser!(bool))]
@@ -231,17 +243,17 @@ pub(super) enum StylesCommand {
         reset_enabled: bool,
         #[arg(long, conflicts_with_all = ["strength", "enabled", "reset_strength", "reset_enabled"])]
         change: Option<PathBuf>,
-        /// Reject a change if the shared settings have moved past this generation.
+        #[arg(help = "Reject a change if the shared settings have moved past this generation")]
         #[arg(long)]
         expect_generation: Option<u32>,
     },
-    /// Remove the style and its operations from selected photos.
+    #[command(about = "Remove the style and its operations from selected photos")]
     Remove {
         id: Uuid,
         #[command(flatten)]
         photos: StylePhotos,
     },
-    /// Render alternative strengths from pinned revisions without accepting edits.
+    #[command(about = "Render alternative strengths from pinned revisions without accepting edits")]
     Compare {
         id: Uuid,
         #[arg(
@@ -250,14 +262,14 @@ pub(super) enum StylesCommand {
             conflicts_with = "targets"
         )]
         photos: Vec<String>,
-        /// JSON with per-photo revision selections (schema style-render-targets).
+        #[arg(help = "JSON with per-photo revision selections (schema style-render-targets)")]
         #[arg(long, conflicts_with = "revision")]
         targets: Option<PathBuf>,
         #[arg(long, default_value = "current")]
         revision: Selection,
         #[arg(long, value_delimiter = ',', default_value = "0,0.3,0.5,0.7,1")]
         strengths: Vec<f64>,
-        /// Tile edge for full-image views, 128–1600.
+        #[arg(help = "Tile edge for full-image views, 128–1600")]
         #[arg(long, default_value_t = 480)]
         cell: u32,
         #[command(flatten)]
@@ -294,13 +306,13 @@ impl From<SampleSpaceArg> for SampleSpace {
 
 #[derive(Args)]
 pub(super) struct SamplingArgs {
-    /// JSON source descriptor selecting a project photo or reference.
+    #[arg(help = "JSON source descriptor selecting a project photo or reference")]
     #[arg(long)]
     input: PathBuf,
-    /// JSON native-resolution region. Omit to sample the full image.
+    #[arg(help = "JSON native-resolution region. Omit to sample the full image")]
     #[arg(long)]
     region: Option<PathBuf>,
-    /// Color space reported by the three channel distributions.
+    #[arg(help = "Color space reported by the three channel distributions")]
     #[arg(long, value_enum, default_value = "linear-rec2020")]
     space: SampleSpaceArg,
 }
@@ -336,7 +348,7 @@ pub(super) enum SamplesCommand {
     },
     Match {
         photo: String,
-        /// JSON match settings containing a named reference sample.
+        #[arg(help = "JSON match settings containing a named reference sample")]
         #[arg(long)]
         settings: PathBuf,
         #[command(flatten)]
@@ -346,7 +358,7 @@ pub(super) enum SamplesCommand {
 
 #[derive(Subcommand)]
 pub(super) enum RawCommand {
-    /// Develop a RAW photo with the complete settings in a JSON file.
+    #[command(about = "Develop a RAW photo with the complete settings in a JSON file")]
     Develop {
         photo: String,
         #[arg(long, value_name = "FILE")]
@@ -358,28 +370,32 @@ pub(super) enum RawCommand {
 
 #[derive(Subcommand)]
 pub(super) enum OpCommand {
-    /// List operations, or retrieve one editable definition with --operation.
+    #[command(about = "List operations, or retrieve one editable definition with --operation")]
     List {
         #[command(flatten)]
         target: Target,
         #[arg(long, conflicts_with = "details")]
         operation: Option<Uuid>,
-        /// Include the full editing graph and absolute parameters.
+        #[arg(help = "Include the full editing graph and absolute parameters")]
         #[arg(long)]
         details: bool,
     },
-    /// Apply ordered edits with explicit revision guards and one compact receipt.
+    #[command(about = "Apply ordered edits with explicit revision guards and one compact receipt")]
     Apply {
-        /// JSON file using the compound-request schema, or - for stdin.
+        #[arg(help = "JSON file using the compound-request schema, or - for stdin")]
         definition: PathBuf,
-        /// Trial-render the request and report readiness without saving edits or selections.
+        #[arg(
+            help = "Trial-render the request and report readiness without saving edits or selections"
+        )]
         #[arg(long)]
         preflight: bool,
-        /// Write native crops and mask overlays for failed regional skin samples here.
+        #[arg(help = "Write native crops and mask overlays for failed regional skin samples here")]
         #[arg(long, requires = "preflight", value_name = "DIRECTORY")]
         evidence_dir: Option<PathBuf>,
     },
-    /// Add an adjustment from JSON. Use schema adjustment to see the accepted parameters.
+    #[command(
+        about = "Add an adjustment from JSON. Use schema adjustment to see the accepted parameters"
+    )]
     Add {
         photo: String,
         #[arg(long, value_name = "FILE")]
@@ -387,37 +403,37 @@ pub(super) enum OpCommand {
         #[command(flatten)]
         options: AddOptions,
     },
-    /// Apply a calibrated Lensfun distortion profile before composition.
+    #[command(about = "Apply a calibrated Lensfun distortion profile before composition")]
     LensProfile {
         photo: String,
-        /// Lensfun database XML file or directory.
+        #[arg(help = "Lensfun database XML file or directory")]
         #[arg(long)]
         database: Option<PathBuf>,
-        /// Camera make override. Defaults to imported EXIF.
+        #[arg(help = "Camera make override. Defaults to imported EXIF")]
         #[arg(long)]
         camera_make: Option<String>,
-        /// Camera model override. Defaults to imported EXIF.
+        #[arg(help = "Camera model override. Defaults to imported EXIF")]
         #[arg(long)]
         camera_model: Option<String>,
-        /// Exact Lensfun lens model override. Defaults to imported EXIF.
+        #[arg(help = "Exact Lensfun lens model override. Defaults to imported EXIF")]
         #[arg(long)]
         lens_model: Option<String>,
-        /// Actual shot focal length in millimeters. Defaults to imported EXIF.
+        #[arg(help = "Actual shot focal length in millimeters. Defaults to imported EXIF")]
         #[arg(long)]
         focal_mm: Option<f64>,
-        /// Replace this lens operation and keep its operation ID.
+        #[arg(help = "Replace this lens operation and keep its operation ID")]
         #[arg(long, conflicts_with = "index")]
         replace: Option<Uuid>,
-        /// Lens correction strength (0–1).
+        #[arg(help = "Lens correction strength (0–1)")]
         #[arg(long, default_value_t = 1.0)]
         strength: f64,
-        /// Zero-based insertion index. Defaults to the start of the edit list.
+        #[arg(help = "Zero-based insertion index. Defaults to the start of the edit list")]
         #[arg(long)]
         index: Option<usize>,
         #[command(flatten)]
         guard: Guard,
     },
-    /// Add an exposure adjustment (−10 to +10 EV).
+    #[command(about = "Add an exposure adjustment (−10 to +10 EV)")]
     Exposure {
         photo: String,
         #[arg(long, allow_negative_numbers = true)]
@@ -425,7 +441,7 @@ pub(super) enum OpCommand {
         #[command(flatten)]
         options: AddOptions,
     },
-    /// Add a crop using source-oriented pixel edges.
+    #[command(about = "Add a crop using source-oriented pixel edges")]
     Crop {
         photo: String,
         #[command(flatten)]
@@ -433,20 +449,20 @@ pub(super) enum OpCommand {
         #[command(flatten)]
         options: AddOptions,
     },
-    /// Assign absolute adjustment parameters, strength or enabled state.
+    #[command(about = "Assign absolute adjustment parameters, strength or enabled state")]
     Update {
         photo: String,
         operation: Uuid,
-        /// JSON file containing an Adjustment object.
+        #[arg(help = "JSON file containing an Adjustment object")]
         #[arg(long, conflicts_with_all = ["ev", "rect"])]
         parameters: Option<PathBuf>,
-        /// Absolute exposure in EV (−10 to +10).
+        #[arg(help = "Absolute exposure in EV (−10 to +10)")]
         #[arg(long, allow_negative_numbers = true, conflicts_with = "rect")]
         ev: Option<f64>,
-        /// Absolute source-oriented crop x,y,width,height separated with commas.
+        #[arg(help = "Absolute source-oriented crop x,y,width,height separated with commas")]
         #[arg(long, value_name = "X,Y,WIDTH,HEIGHT", value_parser = parse_rect)]
         rect: Option<Rect>,
-        /// Independent operation strength (0–1).
+        #[arg(help = "Independent operation strength (0–1)")]
         #[arg(long)]
         strength: Option<f64>,
         #[arg(long, value_parser = clap::value_parser!(bool))]
@@ -454,7 +470,7 @@ pub(super) enum OpCommand {
         #[command(flatten)]
         guard: Guard,
     },
-    /// Move an operation to a zero-based index in the resulting graph.
+    #[command(about = "Move an operation to a zero-based index in the resulting graph")]
     Move {
         photo: String,
         operation: Uuid,
@@ -463,7 +479,7 @@ pub(super) enum OpCommand {
         #[command(flatten)]
         guard: Guard,
     },
-    /// Remove an operation from the current graph.
+    #[command(about = "Remove an operation from the current graph")]
     Remove {
         photo: String,
         operation: Uuid,
@@ -474,24 +490,24 @@ pub(super) enum OpCommand {
 
 #[derive(Subcommand)]
 pub(super) enum HistoryCommand {
-    /// List immutable revisions from most recent to oldest.
+    #[command(about = "List immutable revisions from most recent to oldest")]
     List {
         photo: String,
         #[command(flatten)]
         paging: Paging,
     },
-    /// Show one revision and its graph.
+    #[command(about = "Show one revision and its graph")]
     Show {
         #[command(flatten)]
         target: Target,
     },
-    /// Restore the parent revision for one photo.
+    #[command(about = "Restore the parent revision for one photo")]
     Undo {
         photo: String,
         #[command(flatten)]
         guard: Guard,
     },
-    /// Restore a revision saved by undo.
+    #[command(about = "Restore a revision saved by undo")]
     Redo {
         photo: String,
         #[command(flatten)]

@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Only build a full commit from the candidate's own history.
 set -euo pipefail
 baseline=${1:-f4ee0c87e98b066499c3cc93a27ee37b28b04c38}
 candidate=$(git rev-parse HEAD)

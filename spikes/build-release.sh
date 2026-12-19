@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Build native archives from the current checkout without modifying Cargo's binaries.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 host=$(uname -s)

@@ -14,16 +14,16 @@ use crate::receipts;
 
 #[derive(Args)]
 pub(super) struct ReviewFilters {
-    /// Only inspect these operation UUIDs.
+    #[arg(help = "Only inspect these operation UUIDs")]
     #[arg(long = "operation", value_delimiter = ',')]
     operations: Vec<Uuid>,
-    /// Only inspect these retouch group or preset UUIDs.
+    #[arg(help = "Only inspect these retouch group or preset UUIDs")]
     #[arg(long = "group", value_delimiter = ',')]
     groups: Vec<Uuid>,
-    /// JSON array of operation-specific expected and excluded reference mask UUIDs.
+    #[arg(help = "JSON array of operation-specific expected and excluded reference mask UUIDs")]
     #[arg(long)]
     intent: Option<PathBuf>,
-    /// Only return findings intersecting this orientation-corrected source ROI.
+    #[arg(help = "Only return findings intersecting this orientation-corrected source ROI")]
     #[arg(long, value_parser = parse_roi)]
     roi: Option<PixelRegion>,
 }
@@ -47,61 +47,65 @@ impl ReviewFilters {
 
 #[derive(Subcommand)]
 pub(super) enum ReviewCommand {
-    /// Review all current photos, or select photos and exact revisions.
+    #[command(about = "Review all current photos, or select photos and exact revisions")]
     #[command(group(clap::ArgGroup::new("review_output").args(["artifacts_dir", "temporary_artifacts"])))]
     Batch {
-        /// Photo UUID or short ID, repeatable or comma-separated.
+        #[arg(help = "Photo UUID or short ID, repeatable or comma-separated")]
         #[arg(long = "photo", value_delimiter = ',', conflicts_with = "targets")]
         photos: Vec<String>,
-        /// Explicit PHOTO=current, PHOTO=original or PHOTO=REVISION_UUID, repeatable.
+        #[arg(help = "Explicit PHOTO=current, PHOTO=original or PHOTO=REVISION_UUID, repeatable")]
         #[arg(long = "target", value_parser = parse_review_target)]
         targets: Vec<ReviewTarget>,
         #[arg(long, default_value = "current", conflicts_with = "targets")]
         revision: Selection,
         #[command(flatten)]
         filters: ReviewFilters,
-        /// Issue category, repeatable or comma-separated. Use the JSON issue names.
+        #[arg(help = "Issue category, repeatable or comma-separated. Use the JSON issue names")]
         #[arg(long = "issue", value_delimiter = ',', value_parser = parse_review_issue)]
         issues: Vec<ReviewIssue>,
-        /// Output RGB profile for final-image clipping. Defaults to sRGB.
+        #[arg(help = "Output RGB profile for final-image clipping. Defaults to sRGB")]
         #[arg(long, value_enum)]
         profile: Option<ProfileArg>,
-        /// Custom output ICC profile for final-image clipping.
+        #[arg(help = "Custom output ICC profile for final-image clipping")]
         #[arg(long, conflicts_with = "profile")]
         icc: Option<PathBuf>,
-        /// Apply the same built-in profile gamut compression as export.
+        #[arg(help = "Apply the same built-in profile gamut compression as export")]
         #[arg(long, conflicts_with = "icc")]
         gamut_compression: bool,
-        /// Lowest included priority, one of low, medium or high.
+        #[arg(help = "Lowest included priority, one of low, medium or high")]
         #[arg(long, default_value = "low", value_parser = parse_review_priority)]
         min_priority: ReviewPriority,
         #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u32).range(0..=10000))]
         limit: u32,
-        /// Write comparison PNGs for the highest ranked findings to this directory.
+        #[arg(help = "Write comparison PNGs for the highest ranked findings to this directory")]
         #[arg(long)]
         artifacts_dir: Option<PathBuf>,
-        /// Generate disposable project-managed evidence.
+        #[arg(help = "Generate disposable project-managed evidence")]
         #[arg(long, conflicts_with = "artifacts_dir")]
         temporary_artifacts: bool,
         #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u32).range(0..=24))]
         artifact_limit: u32,
-        /// Add this many surrounding native pixels on each side.
+        #[arg(help = "Add this many surrounding native pixels on each side")]
         #[arg(long, default_value_t = 24, value_parser = clap::value_parser!(u32).range(0..=1024))]
         context: u32,
-        /// Keep one pixel per operation-grid pixel in the evidence panels.
+        #[arg(help = "Keep one pixel per operation-grid pixel in the evidence panels")]
         #[arg(long, requires = "review_output")]
         native: bool,
-        /// Also write a labeled contact sheet of those findings.
+        #[arg(help = "Also write a labeled contact sheet of those findings")]
         #[arg(long, requires = "review_output")]
         contact_sheet: bool,
-        /// Add issue-specific diagnostic panels to generated finding artifacts.
+        #[arg(help = "Add issue-specific diagnostic panels to generated finding artifacts")]
         #[arg(long, requires = "review_output")]
         diagnostics: bool,
-        /// Include editable operation definitions for findings with generated artifacts.
+        #[arg(
+            help = "Include editable operation definitions for findings with generated artifacts"
+        )]
         #[arg(long, requires = "review_output")]
         include_operation: bool,
     },
-    /// Compare prior findings against the current or a pinned replacement revision.
+    #[command(
+        about = "Compare prior findings against the current or a pinned replacement revision"
+    )]
     Verify {
         #[command(flatten)]
         target: Target,
@@ -114,12 +118,16 @@ pub(super) enum ReviewCommand {
         #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u32).range(0..=10000))]
         limit: u32,
     },
-    /// Render and diagnose one proposed operation update without changing the current revision.
+    #[command(
+        about = "Render and diagnose one proposed operation update without changing the current revision"
+    )]
     Trial {
         definition: PathBuf,
         #[arg(long)]
         artifacts_dir: Option<PathBuf>,
-        /// Region on the final revision grid for a native comparison alongside the full preview.
+        #[arg(
+            help = "Region on the final revision grid for a native comparison alongside the full preview"
+        )]
         #[arg(long, value_parser = parse_roi)]
         compare_roi: Option<PixelRegion>,
         #[arg(long = "finding", value_delimiter = ',')]
@@ -127,7 +135,7 @@ pub(super) enum ReviewCommand {
         #[command(flatten)]
         filters: ReviewFilters,
     },
-    /// Commit a selected trial and optionally recheck it in the same call.
+    #[command(about = "Commit a selected trial and optionally recheck it in the same call")]
     Accept {
         definition: PathBuf,
         #[arg(long)]
@@ -137,40 +145,48 @@ pub(super) enum ReviewCommand {
         #[command(flatten)]
         filters: ReviewFilters,
     },
-    /// Preview ordered edits and compatible downstream re-anchors without committing.
+    #[command(
+        about = "Preview ordered edits and compatible downstream re-anchors without committing"
+    )]
     TrialEdits {
-        /// JSON file using the revision-trial-request schema, or - for stdin.
+        #[arg(help = "JSON file using the revision-trial-request schema, or - for stdin")]
         definition: PathBuf,
         #[arg(long)]
         artifacts_dir: Option<PathBuf>,
-        /// Native ROI on the final revision grid.
+        #[arg(help = "Native ROI on the final revision grid")]
         #[arg(long, value_parser = parse_roi)]
         compare_roi: Option<PixelRegion>,
     },
-    /// Commit explicitly reviewed edits and re-anchors against the expected revision.
+    #[command(
+        about = "Commit explicitly reviewed edits and re-anchors against the expected revision"
+    )]
     AcceptEdits {
-        /// JSON file using the revision-trial-request schema, or - for stdin.
+        #[arg(help = "JSON file using the revision-trial-request schema, or - for stdin")]
         definition: PathBuf,
     },
-    /// Regenerate evidence for one finding from its pinned photo and revision.
+    #[command(about = "Regenerate evidence for one finding from its pinned photo and revision")]
     Inspect {
         #[command(flatten)]
         target: Target,
         finding: String,
         #[command(flatten)]
         filters: ReviewFilters,
-        /// Output directory, defaulting to the project's review artifact directory.
+        #[arg(help = "Output directory, defaulting to the project's review artifact directory")]
         #[arg(long)]
         artifacts_dir: Option<PathBuf>,
         #[arg(long, default_value_t = 24, value_parser = clap::value_parser!(u32).range(0..=1024))]
         context: u32,
-        /// Fit the evidence panels inside 360 pixels instead of retaining native scale.
+        #[arg(
+            help = "Fit the evidence panels inside 360 pixels instead of retaining native scale"
+        )]
         #[arg(long)]
         preview: bool,
-        /// Include texture, color, displacement or registration evidence as applicable.
+        #[arg(
+            help = "Include texture, color, displacement or registration evidence as applicable"
+        )]
         #[arg(long)]
         diagnostics: bool,
-        /// Include the operation's saved editable definition in the response.
+        #[arg(help = "Include the operation's saved editable definition in the response")]
         #[arg(long)]
         include_operation: bool,
     },

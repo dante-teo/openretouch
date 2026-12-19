@@ -85,7 +85,6 @@ pub(super) fn apply(
     let mean = boundary_sum.map(|sum| (sum / boundary_count as f64) as f32);
     let mut values = vec![mean; area.len()];
     let mut updates = vec![[0.0; 3]; domain.len()];
-    // Solve the discrete Laplace equation with fixed original pixels on the boundary.
     let mut final_delta = f32::INFINITY;
     for _ in 0..160 {
         final_delta = updates

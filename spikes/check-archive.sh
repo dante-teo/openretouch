@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Run from the freshly extracted archive root.
 set -euo pipefail
 ./openretouch --version
 ./openretouch --json doctor

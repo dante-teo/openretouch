@@ -25,10 +25,14 @@ pub enum SelectionDefinition {
     },
     Ellipse {
         rect: Rect,
-        /// Clockwise degrees about the rectangle center in the oriented source grid.
+        #[schemars(
+            description = "Clockwise degrees about the rectangle center in the oriented source grid."
+        )]
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rotation_degrees: Option<f64>,
-        /// Outward transition from full coverage at the ellipse to zero this many source pixels away.
+        #[schemars(
+            description = "Outward transition from full coverage at the ellipse to zero this many source pixels away."
+        )]
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[schemars(range(min = 0.0))]
         feather_px: Option<f64>,
@@ -51,7 +55,7 @@ pub enum SelectionDefinition {
         channel: MaskChannel,
     },
     Patch {
-        /// Omit to set the coverage outside the imported crop to zero.
+        #[schemars(description = "Omit to set the coverage outside the imported crop to zero.")]
         #[serde(default, skip_serializing_if = "Option::is_none")]
         input: Option<Uuid>,
         path: PathBuf,
@@ -276,7 +280,9 @@ pub enum ColorSample {
 #[serde(deny_unknown_fields)]
 pub struct ResolveSelection {
     pub definition: SelectionDefinition,
-    /// Optional unique name on this photo. An amended selection inherits its name by default.
+    #[schemars(
+        description = "Optional unique name on this photo. An amended selection inherits its name by default."
+    )]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     #[serde(default)]
