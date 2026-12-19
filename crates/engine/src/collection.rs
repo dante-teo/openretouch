@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
-    Error, ErrorCode, Flag, Page, Photo, Project, Result, Sort,
+    Error, Flag, Page, Photo, Project, Result, Sort,
     project::{PHOTO_COLUMNS, photo_in, row_photo, signature, validate_page},
 };
 
@@ -129,8 +129,7 @@ fn filtering(
             .zip(filter.captured_through.as_ref())
             .is_some_and(|(a, b)| a > b)
     {
-        return Err(Error::new(
-            ErrorCode::InvalidArgument,
+        return Err(Error::argument(
             "invalid labels, rating range or Exif capture date range",
         ));
     }
@@ -319,8 +318,7 @@ impl Project {
         request: Option<&str>,
     ) -> Result<CollectionPhoto> {
         if !valid_labels(&metadata.tags) || !valid_labels(&metadata.groups) {
-            return Err(Error::new(
-                ErrorCode::InvalidArgument,
+            return Err(Error::argument(
                 "use up to 200 nonempty tags and groups (128 bytes each)",
             ));
         }

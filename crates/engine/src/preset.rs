@@ -253,8 +253,7 @@ impl SemanticBinding {
                     || p.mode == ProtectionMode::Hard && p.strength != 1.0
             })
         {
-            return Err(Error::new(
-                ErrorCode::InvalidArgument,
+            return Err(Error::argument(
                 "invalid semantic exclusions or protection strengths",
             ));
         }
@@ -343,10 +342,7 @@ impl PresetSync {
 impl Preset {
     pub fn validate(&self) -> Result<()> {
         if self.version != 1 {
-            return Err(Error::new(
-                ErrorCode::Unsupported,
-                "unsupported preset JSON version",
-            ));
+            return Err(Error::unsupported("unsupported preset JSON version"));
         }
         if self.id.is_nil()
             || self.edition == 0
@@ -373,8 +369,7 @@ impl Preset {
                 ));
             }
             if item.slot_id.is_nil() || !slots.insert(item.slot_id) {
-                return Err(Error::new(
-                    ErrorCode::InvalidArgument,
+                return Err(Error::argument(
                     "preset slots must have distinct, non-empty UUIDs",
                 ));
             }
@@ -414,8 +409,7 @@ impl Preset {
         }
         for shape in &self.reshapes {
             if shape.slot_id.is_nil() || !slots.insert(shape.slot_id) {
-                return Err(Error::new(
-                    ErrorCode::InvalidArgument,
+                return Err(Error::argument(
                     "preset slots must have distinct, non-empty UUIDs",
                 ));
             }
@@ -486,10 +480,7 @@ impl PresetItem {
                 *parameters = replacement;
             }
             _ => {
-                return Err(Error::new(
-                    ErrorCode::InvalidGraph,
-                    "captured style mask is missing",
-                ));
+                return Err(Error::invalid_graph("captured style mask is missing"));
             }
         }
         operation.adjustment = adjustment;
@@ -516,25 +507,14 @@ fn file_export(preset: &Preset, root: &Path, path: &Path) -> Result<PathBuf> {
     let path = std::path::absolute(path)?;
     let parent = path
         .parent()
-        .ok_or_else(|| {
-            Error::new(
-                ErrorCode::InvalidArgument,
-                "preset output needs an existing parent",
-            )
-        })?
+        .ok_or_else(|| Error::argument("preset output needs an existing parent"))?
         .canonicalize()?;
-    let name = path.file_name().ok_or_else(|| {
-        Error::new(
-            ErrorCode::InvalidArgument,
-            "preset output needs a file name",
-        )
-    })?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| Error::argument("preset output needs a file name"))?;
     let path = parent.join(name);
     if parent.starts_with(root) {
-        return Err(Error::new(
-            ErrorCode::InvalidArgument,
-            "write preset JSON outside the project",
-        ));
+        return Err(Error::argument("write preset JSON outside the project"));
     }
     let bytes = serde_json::to_string_pretty(preset)? + "\n";
     if path.exists() && fs::read(&path)? == bytes.as_bytes() {
@@ -556,11 +536,7 @@ fn file_export(preset: &Preset, root: &Path, path: &Path) -> Result<PathBuf> {
 
 impl Project {
     pub fn presets(&self) -> Result<Vec<Preset>> {
-        let mut query = self.db.prepare("SELECT record FROM presets JOIN (SELECT id, MAX(edition) AS latest FROM presets GROUP BY id) USING(id) WHERE edition = latest ORDER BY presets.id")?;
-        query
-            .query_map([], |row| row.get::<_, String>(0))?
-            .map(|row| serde_json::from_str(&row?).map_err(Into::into))
-            .collect()
+        self.list_records("SELECT record FROM presets JOIN (SELECT id, MAX(edition) AS latest FROM presets GROUP BY id) USING(id) WHERE edition = latest ORDER BY presets.id")
     }
 
     pub fn preset(&self, id: Uuid, edition: Option<u32>) -> Result<Preset> {
@@ -735,8 +711,7 @@ impl Project {
         request: Option<&str>,
     ) -> Result<Vec<Revision>> {
         if !(1..=200).contains(&targets.len()) {
-            return Err(Error::new(
-                ErrorCode::InvalidArgument,
+            return Err(Error::argument(
                 "apply a preset to between 1 and 200 targets",
             ));
         }
@@ -751,10 +726,7 @@ impl Project {
             for target in targets {
                 let photo = photo_in(tx, &target.photo)?;
                 if !seen.insert(photo.id) {
-                    return Err(Error::new(
-                        ErrorCode::InvalidArgument,
-                        "preset targets contain the same photo twice",
-                    ));
+                    return Err(Error::argument("preset targets contain the same photo twice"));
                 }
                 check_expected(&photo, target.expect_revision)?;
                 let mut revision = revision_in(tx, photo.id, photo.current_revision)?;
@@ -1137,8 +1109,7 @@ impl Project {
         for target in &requested.targets {
             let photo = self.photo(&target.photo)?;
             if !seen.insert(photo.id) {
-                return Err(Error::new(
-                    ErrorCode::InvalidArgument,
+                return Err(Error::argument(
                     "preset targets contain the same photo twice",
                 ));
             }
@@ -1296,8 +1267,7 @@ impl Project {
         request: Option<&str>,
     ) -> Result<Vec<SemanticSyncResult>> {
         if !(1..=200).contains(&requested.targets.len()) {
-            return Err(Error::new(
-                ErrorCode::InvalidArgument,
+            return Err(Error::argument(
                 "semantic synchronization requires 1–200 photos",
             ));
         }
@@ -1391,8 +1361,7 @@ impl Project {
             .iter()
             .any(|mapping| !photos.contains(&mapping.photo))
         {
-            return Err(Error::new(
-                ErrorCode::InvalidArgument,
+            return Err(Error::argument(
                 "reshape mapping names a photo outside the target list",
             ));
         }

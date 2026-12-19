@@ -78,14 +78,8 @@ impl LensMapping {
     }
 }
 
-fn invalid(message: &str) -> Error {
-    Error::new(ErrorCode::InvalidGraph, message)
-}
 fn outside() -> Error {
-    Error::new(
-        ErrorCode::InvalidArgument,
-        "point is outside the calibrated lens map",
-    )
+    Error::argument("point is outside the calibrated lens map")
 }
 
 impl LensProfile {
@@ -110,7 +104,7 @@ impl LensProfile {
             || !(1.0..=10.0).contains(&self.calibration_aspect_ratio)
             || !self.coefficients.iter().all(|v| (-2.0..=2.0).contains(v))
         {
-            return Err(invalid("invalid calibrated lens profile"));
+            return Err(Error::invalid_graph("invalid calibrated lens profile"));
         }
         Ok(())
     }
@@ -118,7 +112,7 @@ impl LensProfile {
     pub(crate) fn map(&self, width: u32, height: u32, strength: f64) -> Result<RadialMap> {
         self.validate()?;
         if width < 2 || height < 2 {
-            return Err(invalid(
+            return Err(Error::invalid_graph(
                 "lens correction requires at least two source pixels per side",
             ));
         }
@@ -159,7 +153,7 @@ impl LensProfile {
             power.iter().sum(),
         ];
         if !positive(bernstein, 8) {
-            return Err(invalid(
+            return Err(Error::invalid_graph(
                 "lens correction folds over within the source image",
             ));
         }
@@ -361,10 +355,7 @@ fn xml_files(path: &Path) -> Result<Vec<PathBuf>> {
     files.retain(|file| file.extension().is_some_and(|ext| ext == "xml") && file.is_file());
     files.sort_unstable();
     if files.is_empty() {
-        return Err(Error::new(
-            ErrorCode::InvalidArgument,
-            "lens database contains no XML files",
-        ));
+        return Err(Error::argument("lens database contains no XML files"));
     }
     Ok(files)
 }
@@ -434,10 +425,7 @@ fn resolve(selection: &LensSelection, source: &SourceInfo) -> Result<LensProfile
         })
         .filter(|v| (0.5..=10_000.0).contains(v))
         .ok_or_else(|| {
-            Error::new(
-                ErrorCode::InvalidArgument,
-                "lens selection needs a valid --focal-mm or EXIF focal length",
-            )
+            Error::argument("lens selection needs a valid --focal-mm or EXIF focal length")
         })?;
     let bundle = bundle();
     let path = selection
@@ -467,10 +455,7 @@ fn resolve(selection: &LensSelection, source: &SourceInfo) -> Result<LensProfile
     let mut digest = blake3::Hasher::new();
     for file in xml_files(&path)? {
         if fs::metadata(&file)?.len() > 16 * 1024 * 1024 {
-            return Err(Error::new(
-                ErrorCode::Unsupported,
-                "Lensfun XML file exceeds 16 MiB",
-            ));
+            return Err(Error::unsupported("Lensfun XML file exceeds 16 MiB"));
         }
         let xml = fs::read(&file)?;
         digest.update(&(xml.len() as u64).to_le_bytes());
@@ -511,19 +496,13 @@ fn resolve(selection: &LensSelection, source: &SourceInfo) -> Result<LensProfile
     if camera_matches.iter().any(|other| {
         other.crop != camera.crop || native_name(other.mount) != native_name(camera.mount)
     }) {
-        return Err(Error::new(
-            ErrorCode::Unsupported,
+        return Err(Error::unsupported(
             "ambiguous Lensfun camera crop factor or mount",
         ));
     }
     let mount = native_name(camera.mount)
         .filter(|name| !name.is_empty())
-        .ok_or_else(|| {
-            Error::new(
-                ErrorCode::Unsupported,
-                "Lensfun camera profile lacks a mount",
-            )
-        })?;
+        .ok_or_else(|| Error::unsupported("Lensfun camera profile lacks a mount"))?;
     let mut candidates = Vec::new();
     for lens in unsafe { pointers((api.lenses)(db.1)) } {
         let Some(maker) = native_name(lens.maker) else {
@@ -555,10 +534,7 @@ fn resolve(selection: &LensSelection, source: &SourceInfo) -> Result<LensProfile
         .get(1)
         .is_some_and(|other| (other.0.crop - lens.crop).abs() < 1e-5)
     {
-        return Err(Error::new(
-            ErrorCode::Unsupported,
-            "ambiguous Lensfun lens profile",
-        ));
+        return Err(Error::unsupported("ambiguous Lensfun lens profile"));
     }
     if lens.projection != 1 || lens.center_x != 0.0 || lens.center_y != 0.0 {
         return Err(Error::new(
@@ -580,8 +556,7 @@ fn resolve(selection: &LensSelection, source: &SourceInfo) -> Result<LensProfile
     }
     let mut calibration = Calibration::default();
     if unsafe { (api.interpolate)(*lens, focal.clamp(min, max) as f32, &mut calibration) } == 0 {
-        return Err(Error::new(
-            ErrorCode::Unsupported,
+        return Err(Error::unsupported(
             "Lensfun found no usable distortion calibration",
         ));
     }
@@ -590,10 +565,7 @@ fn resolve(selection: &LensSelection, source: &SourceInfo) -> Result<LensProfile
         2 => Distortion::Poly5,
         3 => Distortion::Ptlens,
         _ => {
-            return Err(Error::new(
-                ErrorCode::Unsupported,
-                "unsupported Lensfun distortion model",
-            ));
+            return Err(Error::unsupported("unsupported Lensfun distortion model"));
         }
     };
     let profile = LensProfile {
@@ -647,10 +619,7 @@ impl Project {
         request: Option<&str>,
     ) -> Result<Revision> {
         if !strength.is_finite() || !(0.0..=1.0).contains(&strength) {
-            return Err(Error::new(
-                ErrorCode::InvalidArgument,
-                "lens strength must be between 0 and 1",
-            ));
+            return Err(Error::argument("lens strength must be between 0 and 1"));
         }
         let key = signature(
             "op lens-profile",
@@ -674,10 +643,7 @@ impl Project {
                 if !revision.graph.operations.iter().any(|op| {
                     op.id == id && matches!(op.adjustment, Adjustment::LensProfile { .. })
                 }) {
-                    return Err(Error::new(
-                        ErrorCode::NotFound,
-                        "replacement lens operation was not found",
-                    ));
+                    return Err(Error::not_found("replacement lens operation was not found"));
                 }
                 Edit::Update {
                     id,

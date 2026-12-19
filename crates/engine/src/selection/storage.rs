@@ -179,12 +179,7 @@ fn load_bytes(project: &Project, digest: &str, width: u32, height: u32) -> Resul
     let mut values = Vec::new();
     values
         .try_reserve_exact(count(width, height)?)
-        .map_err(|_| {
-            Error::new(
-                ErrorCode::Unsupported,
-                "could not allocate decoded mask samples",
-            )
-        })?;
+        .map_err(|_| Error::unsupported("could not allocate decoded mask samples"))?;
     let mut buffer = [0.0_f32; 16 * 1024];
     read_mask(
         project,

@@ -163,10 +163,6 @@ pub struct BatchSummary {
     pub completed: usize,
 }
 
-fn invalid(message: impl Into<String>) -> Error {
-    Error::new(ErrorCode::InvalidArgument, message)
-}
-
 fn batch_header(db: &Connection, id: Uuid) -> Result<Batch> {
     let record: String = db
         .query_row(
@@ -377,12 +373,16 @@ fn delivery_name(template: &str, photo: &Photo, format: OutputFormat) -> Result<
         name.push_str(literal);
         let (key, next) = rest
             .split_once('}')
-            .ok_or_else(|| invalid("unclosed output name token"))?;
+            .ok_or_else(|| Error::argument("unclosed output name token"))?;
         name.push_str(match key {
             "id" => &id,
             "short_id" => &photo.short_id,
             "stem" => &safe_stem,
-            _ => return Err(invalid(format!("unknown output name token {{{key}}}"))),
+            _ => {
+                return Err(Error::argument(format!(
+                    "unknown output name token {{{key}}}"
+                )));
+            }
         });
         tail = next;
     }
@@ -394,7 +394,7 @@ fn delivery_name(template: &str, photo: &Photo, format: OutputFormat) -> Result<
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
     {
-        return Err(invalid(
+        return Err(Error::argument(
             "output names must use ASCII letters, digits, _, - or . and cannot start with a dot",
         ));
     }
@@ -409,7 +409,7 @@ fn delivery_name(template: &str, photo: &Photo, format: OutputFormat) -> Result<
 impl Project {
     fn prepare_batch(&self, id: Uuid, input: &BatchRequest) -> Result<Batch> {
         if input.recipe.is_none() && input.deliveries.is_empty() || input.deliveries.len() > 16 {
-            return Err(invalid(
+            return Err(Error::argument(
                 "provide a recipe and/or up to 16 export deliveries",
             ));
         }
@@ -440,7 +440,7 @@ impl Project {
         for delivery in &input.deliveries {
             let directory = delivery.directory.canonicalize()?;
             if directory.starts_with(&self.root) || !directory.is_dir() {
-                return Err(invalid(
+                return Err(Error::argument(
                     "batch output directory must be an existing directory outside the project",
                 ));
             }
@@ -460,7 +460,7 @@ impl Project {
                         .is_some_and(|quality| !(1..=100).contains(&quality))
                     || overrides.insert(photo, item.clone()).is_some()
                 {
-                    return Err(invalid(
+                    return Err(Error::argument(
                         "provide options or quality 1–100 once per photo and delivery",
                     ));
                 }
@@ -477,7 +477,9 @@ impl Project {
         loop {
             let page = collection_in(&self.db, &input.selection, photos.len() as u32, 200)?;
             if page.total == 0 || page.total > 10_000 {
-                return Err(invalid("a batch requires 1–10000 selected photographs"));
+                return Err(Error::argument(
+                    "a batch requires 1–10000 selected photographs",
+                ));
             }
             for photo in page.items {
                 let revision = revision_in(&self.db, photo.id, photo.current_revision)?;
@@ -554,12 +556,12 @@ impl Project {
             .iter()
             .any(|(_, _, _, overrides)| overrides.keys().any(|photo| !selected.contains(photo)))
         {
-            return Err(invalid(
+            return Err(Error::argument(
                 "delivery override refers to a photo outside the selection",
             ));
         }
         if mappings.keys().any(|(photo, _)| !selected.contains(photo)) {
-            return Err(invalid(
+            return Err(Error::argument(
                 "reshape mapping names a photo outside the selection",
             ));
         }
@@ -694,10 +696,7 @@ impl Project {
         if let Some(photo) = only
             && !batch.photos.iter().any(|item| item.photo == photo)
         {
-            return Err(Error::new(
-                ErrorCode::NotFound,
-                "photo is outside this batch",
-            ));
+            return Err(Error::not_found("photo is outside this batch"));
         }
         if batch.status == BatchStatus::Cancelled && !resume {
             return Err(Error::new(
@@ -807,8 +806,7 @@ impl Project {
     ) -> Result<()> {
         let photo = self.photo(&item.photo.to_string())?;
         if photo.asset_hash != item.source_blake3 {
-            return Err(Error::new(
-                ErrorCode::SourceModified,
+            return Err(Error::source_modified(
                 "original identity differs from the batch plan",
             ));
         }
@@ -930,12 +928,7 @@ impl Project {
                     .export_presets
                     .iter()
                     .find(|preset| preset.id == output.preset)
-                    .ok_or_else(|| {
-                        Error::new(
-                            ErrorCode::InvalidProject,
-                            "batch is missing its export preset",
-                        )
-                    })?;
+                    .ok_or_else(|| Error::invalid_project("batch is missing its export preset"))?;
                 self.run_batch_output(
                     id,
                     &photo,

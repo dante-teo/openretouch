@@ -288,8 +288,7 @@ pub(crate) fn resize<'a>(
         1.0
     };
     if settings.mode == ResizeMode::Crop && scale > 1.0 && !allow_upscale {
-        return Err(Error::new(
-            ErrorCode::InvalidArgument,
+        return Err(Error::argument(
             "cropping to the requested dimensions requires allow_upscale",
         ));
     }

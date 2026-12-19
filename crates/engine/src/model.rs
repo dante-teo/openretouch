@@ -136,10 +136,7 @@ impl Mapping {
                 (unit, artifact.map(unit)?)
             };
             if !(-1e-9..=1.0 + 1e-9).contains(&unit.x) || !(-1e-9..=1.0 + 1e-9).contains(&unit.y) {
-                return Err(Error::new(
-                    ErrorCode::InvalidArgument,
-                    "point is outside the artifact panel",
-                ));
+                return Err(Error::argument("point is outside the artifact panel"));
             }
             return Ok(mapped);
         }
@@ -155,10 +152,7 @@ impl Mapping {
             || point.y < from.y
             || point.y > from.y + from.height
         {
-            return Err(Error::new(
-                ErrorCode::InvalidArgument,
-                "point is outside the mapping rectangle",
-            ));
+            return Err(Error::argument("point is outside the mapping rectangle"));
         }
         Ok(Point {
             x: to.x + ((point.x - from.x) / from.width) * to.width,
@@ -351,10 +345,7 @@ impl Adjustment {
     // Checks that do not need a photo or the result of earlier edits.
     pub(crate) fn validate_parameters(&self, strength: f64) -> Result<()> {
         if !(0.0..=1.0).contains(&strength) {
-            return Err(Error::new(
-                ErrorCode::InvalidGraph,
-                "strength must be between 0 and 1",
-            ));
+            return Err(Error::invalid_graph("strength must be between 0 and 1"));
         }
         match self {
             Self::Exposure { ev } if !(-10.0..=10.0).contains(ev) => Err(Error::new(
@@ -497,10 +488,7 @@ impl Edit {
                 ..
             } => {
                 if adjustment.is_none() && strength.is_none() && enabled.is_none() {
-                    return Err(Error::new(
-                        ErrorCode::InvalidArgument,
-                        "provide at least one parameter to update",
-                    ));
+                    return Err(Error::argument("provide at least one parameter to update"));
                 }
                 (adjustment.as_ref(), *strength)
             }
@@ -533,10 +521,7 @@ impl Edit {
             None => true,
         };
         if !valid_adjustment || strength.is_some_and(|value| !value.is_finite()) {
-            return Err(Error::new(
-                ErrorCode::InvalidArgument,
-                "operation parameters must be finite",
-            ));
+            return Err(Error::argument("operation parameters must be finite"));
         }
         Ok(())
     }
@@ -564,12 +549,10 @@ impl FromStr for Selection {
         match value {
             "current" => Ok(Self::Current),
             "original" => Ok(Self::Original),
-            id => id.parse().map(Self::Revision).map_err(|_| {
-                Error::new(
-                    ErrorCode::InvalidArgument,
-                    "use current, original, or a revision UUID",
-                )
-            }),
+            id => id
+                .parse()
+                .map(Self::Revision)
+                .map_err(|_| Error::argument("use current, original, or a revision UUID")),
         }
     }
 }
@@ -580,6 +563,30 @@ pub struct PixelRegion {
     pub y: u32,
     pub width: u32,
     pub height: u32,
+}
+
+impl PixelRegion {
+    pub(crate) fn union(self, other: Self) -> Self {
+        let x = self.x.min(other.x);
+        let y = self.y.min(other.y);
+        Self {
+            x,
+            y,
+            width: (self.x + self.width).max(other.x + other.width) - x,
+            height: (self.y + self.height).max(other.y + other.height) - y,
+        }
+    }
+
+    pub(crate) fn grow(self, margin: u32, size: (u32, u32)) -> Self {
+        let x = self.x.saturating_sub(margin);
+        let y = self.y.saturating_sub(margin);
+        Self {
+            x,
+            y,
+            width: (self.x + self.width + margin).min(size.0) - x,
+            height: (self.y + self.height + margin).min(size.1) - y,
+        }
+    }
 }
 
 impl From<PixelRegion> for Rect {
@@ -913,12 +920,10 @@ pub(crate) fn operation_stage_with_identity(
     stage.step = None;
     match &op.adjustment {
         Adjustment::Crop { rect } => {
-            let anchor = op.anchor.as_ref().ok_or_else(|| {
-                Error::new(
-                    ErrorCode::InvalidGraph,
-                    "crop is missing its creation transform",
-                )
-            })?;
+            let anchor = op
+                .anchor
+                .as_ref()
+                .ok_or_else(|| Error::invalid_graph("crop is missing its creation transform"))?;
             if !rect.fits(anchor.source_window) || rect.width < 1.0 || rect.height < 1.0 {
                 return Err(Error::new(
                     ErrorCode::InvalidGraph,
@@ -974,19 +979,13 @@ pub(crate) fn operation_stage_with_identity(
         Adjustment::Geometry { parameters, .. } => {
             if active {
                 if op.strength != 1.0 {
-                    return Err(Error::new(
-                        ErrorCode::InvalidGraph,
-                        "geometry requires strength 1 or 0",
-                    ));
+                    return Err(Error::invalid_graph("geometry requires strength 1 or 0"));
                 }
                 let upstream = previous.geometry;
                 let mut effective = parameters.clone();
                 if let Some(points) = &mut effective.rectify_quad {
                     let anchor = op.anchor.as_ref().ok_or_else(|| {
-                        Error::new(
-                            ErrorCode::InvalidGraph,
-                            "four-point rectification requires a creation anchor",
-                        )
+                        Error::invalid_graph("four-point rectification requires a creation anchor")
                     })?;
                     if anchor.transform_id != previous.transform_id {
                         let from = anchor
@@ -1093,8 +1092,7 @@ pub(crate) fn stages(photo: &Photo, graph: &Graph) -> Result<Vec<Stage>> {
     let mut stages = Vec::with_capacity(graph.operations.len() + 1);
     if let Some(development) = &graph.raw_develop {
         if photo.raw_baseline.is_none() {
-            return Err(Error::new(
-                ErrorCode::InvalidGraph,
+            return Err(Error::invalid_graph(
                 "RAW development requires a RAW source",
             ));
         }
@@ -1178,10 +1176,7 @@ impl Graph {
             } => {
                 let index = index.unwrap_or(self.operations.len());
                 if index > self.operations.len() {
-                    return Err(Error::new(
-                        ErrorCode::InvalidArgument,
-                        "insertion index is out of range",
-                    ));
+                    return Err(Error::argument("insertion index is out of range"));
                 }
                 let op = Operation {
                     id: Uuid::new_v4(),
@@ -1224,10 +1219,7 @@ impl Graph {
             Edit::Move { id, index } => {
                 let from = locate(&self.operations, id)?;
                 if index >= self.operations.len() {
-                    return Err(Error::new(
-                        ErrorCode::InvalidArgument,
-                        "destination index is out of range",
-                    ));
+                    return Err(Error::argument("destination index is out of range"));
                 }
                 let mut op = self.operations.remove(from);
                 if let Some(binding) = &mut op.preset {
@@ -1345,4 +1337,31 @@ pub struct RenderRequest {
     pub quality: u8,
     #[serde(default, skip_serializing_if = "crate::ExportOptions::is_default")]
     pub options: crate::ExportOptions,
+}
+
+#[cfg(test)]
+mod region_tests {
+    use super::PixelRegion;
+
+    #[test]
+    fn union_and_padding_clip_to_image_edges() {
+        let a = PixelRegion {
+            x: 1,
+            y: 4,
+            width: 2,
+            height: 3,
+        };
+        let b = PixelRegion { x: 7, y: 2, ..a };
+        let bounds = a.union(b);
+        assert_eq!(bounds, b.union(a));
+        assert_eq!(
+            (bounds.x, bounds.y, bounds.width, bounds.height),
+            (1, 2, 8, 5)
+        );
+        let padded = bounds.grow(2, (10, 8));
+        assert_eq!(
+            (padded.x, padded.y, padded.width, padded.height),
+            (0, 0, 10, 8)
+        );
+    }
 }

@@ -30,10 +30,6 @@ struct Document {
     assets: BTreeMap<PathBuf, String>,
 }
 
-fn invalid(message: impl Into<String>) -> Error {
-    Error::new(ErrorCode::InvalidProject, message)
-}
-
 fn table_names(db: &Connection) -> Result<Vec<String>> {
     Ok(db
         .prepare("SELECT name FROM sqlite_schema WHERE type='table' ORDER BY name")?
@@ -70,9 +66,13 @@ fn save_tables(db: &Connection) -> Result<Tables> {
                         serde_json::from_slice(value)?
                     }
                     ValueRef::Text(value) => {
-                        Value::from(std::str::from_utf8(value).map_err(|e| invalid(e.to_string()))?)
+                        let text = std::str::from_utf8(value)
+                            .map_err(|e| Error::invalid_project(e.to_string()))?;
+                        Value::from(text)
                     }
-                    ValueRef::Blob(_) => return Err(invalid("unexpected binary project record")),
+                    ValueRef::Blob(_) => {
+                        return Err(Error::invalid_project("unexpected binary project record"));
+                    }
                 };
                 fields.insert(name.clone(), value);
             }
@@ -86,7 +86,7 @@ fn save_tables(db: &Connection) -> Result<Tables> {
 fn load_tables(db: &Connection, mut tables: Tables) -> Result<()> {
     let names = table_names(db)?;
     if !tables.keys().eq(names.iter()) {
-        return Err(invalid("invalid project tables"));
+        return Err(Error::invalid_project("invalid project tables"));
     }
     let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
     tx.pragma_update(None, "defer_foreign_keys", true)?;
@@ -103,7 +103,7 @@ fn load_tables(db: &Connection, mut tables: Tables) -> Result<()> {
             for name in &columns {
                 let value = row
                     .remove(*name)
-                    .ok_or_else(|| invalid(format!("missing {table}.{name}")))?;
+                    .ok_or_else(|| Error::invalid_project(format!("missing {table}.{name}")))?;
                 let value = match value {
                     Value::Null if *name != "response" => SqlValue::Null,
                     value if structured_column(name) => {
@@ -116,14 +116,20 @@ fn load_tables(db: &Connection, mut tables: Tables) -> Result<()> {
                     Value::Number(value) => SqlValue::Real(
                         value
                             .as_f64()
-                            .ok_or_else(|| invalid("invalid project number"))?,
+                            .ok_or_else(|| Error::invalid_project("invalid project number"))?,
                     ),
-                    _ => return Err(invalid(format!("invalid value for {table}.{name}"))),
+                    _ => {
+                        return Err(Error::invalid_project(format!(
+                            "invalid value for {table}.{name}"
+                        )));
+                    }
                 };
                 values.push(value);
             }
             if !row.is_empty() {
-                return Err(invalid(format!("unexpected columns in {table}")));
+                return Err(Error::invalid_project(format!(
+                    "unexpected columns in {table}"
+                )));
             }
             insert.execute(params_from_iter(values))?;
         }
@@ -133,11 +139,15 @@ fn load_tables(db: &Connection, mut tables: Tables) -> Result<()> {
         .optional()?
         .is_some()
     {
-        return Err(invalid("project contains an invalid cross-reference"));
+        return Err(Error::invalid_project(
+            "project contains an invalid cross-reference",
+        ));
     }
     let projects: i64 = tx.query_row("SELECT count(*) FROM project", [], |row| row.get(0))?;
     if projects != 1 {
-        return Err(invalid("project must have exactly one identity"));
+        return Err(Error::invalid_project(
+            "project must have exactly one identity",
+        ));
     }
     tx.commit()?;
     Ok(())
@@ -145,7 +155,7 @@ fn load_tables(db: &Connection, mut tables: Tables) -> Result<()> {
 
 fn load(file: File, db: &Connection, root: &Path) -> Result<()> {
     let document: Document = serde_json::from_reader(BufReader::new(file))
-        .map_err(|e| invalid(format!("invalid OpenRetouch JSON: {e}")))?;
+        .map_err(|e| Error::invalid_project(format!("invalid OpenRetouch JSON: {e}")))?;
     if document.version != SCHEMA_VERSION {
         return Err(Error::new(
             ErrorCode::Unsupported,
@@ -154,7 +164,7 @@ fn load(file: File, db: &Connection, root: &Path) -> Result<()> {
     }
     for (asset, contents) in document.assets {
         if !assets::asset_path_allowed(&asset) {
-            return Err(invalid(format!(
+            return Err(Error::invalid_project(format!(
                 "invalid project asset path {}",
                 asset.display()
             )));
@@ -165,7 +175,7 @@ fn load(file: File, db: &Connection, root: &Path) -> Result<()> {
         if !path.exists() {
             let bytes = STANDARD
                 .decode(contents)
-                .map_err(|e| invalid(format!("invalid project asset: {e}")))?;
+                .map_err(|e| Error::invalid_project(format!("invalid project asset: {e}")))?;
             let mut staged = crate::storage::staging_file(parent)?;
             staged.write_all(&bytes)?;
             staged.persist_noclobber(&path).map_err(|e| e.error)?;
@@ -320,10 +330,7 @@ impl ProjectFile {
         root: &Path,
     ) -> Result<WriteTransaction<'a>> {
         if self.read_only {
-            return Err(Error::new(
-                ErrorCode::InvalidArgument,
-                "project is open for review only",
-            ));
+            return Err(Error::argument("project is open for review only"));
         }
         loop {
             let lock = Self::read(&self.path)?;

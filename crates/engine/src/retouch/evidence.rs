@@ -71,8 +71,7 @@ impl Project {
             parameters, masks, ..
         } = &op.adjustment
         else {
-            return Err(Error::new(
-                ErrorCode::InvalidArgument,
+            return Err(Error::argument(
                 "retouch evidence needs a retouch operation",
             ));
         };
@@ -138,10 +137,7 @@ impl Project {
                 | RetouchView::ExposedBackground
         ) && !matches!(parameters, Retouch::Liquify { .. })
         {
-            return Err(Error::new(
-                ErrorCode::InvalidArgument,
-                "deformation views require liquify",
-            ));
+            return Err(Error::argument("deformation views require liquify"));
         }
         let (anchors, lines, subject_record) = match parameters {
             Retouch::Liquify {
@@ -251,10 +247,7 @@ impl Project {
                 height: size.1,
             });
         if !Rect::from(region).fits(bounds) {
-            return Err(Error::new(
-                ErrorCode::InvalidArgument,
-                "evidence ROI must fit the source grid",
-            ));
+            return Err(Error::argument("evidence ROI must fit the source grid"));
         }
         let area = Area::from(region);
         let mut donor_ink = Vec::<f32>::new();

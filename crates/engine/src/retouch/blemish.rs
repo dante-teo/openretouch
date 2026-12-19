@@ -338,10 +338,7 @@ impl Project {
             .roi
             .is_some_and(|roi| !Rect::from(roi).fits(Rect::image(size.0, size.1)))
         {
-            return Err(Error::new(
-                ErrorCode::InvalidArgument,
-                "blemish ROI must fit the source",
-            ));
+            return Err(Error::argument("blemish ROI must fit the source"));
         }
         crate::selection::check_local(&self.db, &photo, &settings.masks, &stages)?;
         let record = crate::selection::mask_in(&self.db, settings.masks.target)?;
@@ -407,10 +404,7 @@ impl Project {
             let mut seen = std::collections::HashSet::new();
             for decision in decisions {
                 if !seen.insert(decision.candidate) {
-                    return Err(Error::new(
-                        ErrorCode::InvalidArgument,
-                        "duplicate blemish decision",
-                    ));
+                    return Err(Error::argument("duplicate blemish decision"));
                 }
                 let candidate = set
                     .candidates
@@ -469,10 +463,7 @@ impl Project {
                 ));
             }
             if !(1..=128).contains(&items.len()) {
-                return Err(Error::new(
-                    ErrorCode::InvalidArgument,
-                    "select 1–128 accepted blemishes",
-                ));
+                return Err(Error::argument("select 1–128 accepted blemishes"));
             }
             let mut groups = Vec::new();
             let mut seen = std::collections::HashSet::new();

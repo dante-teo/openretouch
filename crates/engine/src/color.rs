@@ -100,8 +100,7 @@ fn tiff_metadata(file: &mut File, has_alpha: bool) -> Result<(bool, Option<Vec<u
     file.rewind()?;
     let mut decoder = tiff::decoder::Decoder::new(BufReader::new(file)).map_err(cms_error)?;
     if decoder.more_images() || decoder.find_tag(Tag::SubIfd).map_err(cms_error)?.is_some() {
-        return Err(Error::new(
-            ErrorCode::Unsupported,
+        return Err(Error::unsupported(
             "multi-image and SubIFD TIFF variants are unsupported",
         ));
     }
@@ -136,10 +135,7 @@ fn png_signaling(file: &mut File) -> Result<Option<[u8; 4]>> {
             .saturating_add(length)
             .saturating_add(4);
         if end > file_length {
-            return Err(Error::new(
-                ErrorCode::InvalidImage,
-                "PNG chunk exceeds source length",
-            ));
+            return Err(Error::invalid_image("PNG chunk exceeds source length"));
         }
         match &header[4..] {
             b"cICP" if length == 4 && cicp.is_none() => {
@@ -230,10 +226,7 @@ fn decode_with_region(file: &mut File, roi: Option<PixelRegion>) -> Result<(Sour
             )
         })
         .ok_or_else(|| {
-            Error::new(
-                ErrorCode::Unsupported,
-                "supported source formats are JPEG, PNG, TIFF and HEIC",
-            )
+            Error::unsupported("supported source formats are JPEG, PNG, TIFF and HEIC")
         })?;
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(MAX_DIMENSION);
@@ -283,10 +276,7 @@ fn decode_with_region(file: &mut File, roi: Option<PixelRegion>) -> Result<(Sour
         original_color,
         ExtendedColorType::Cmyk8 | ExtendedColorType::Cmyk16
     ) {
-        return Err(Error::new(
-            ErrorCode::Unsupported,
-            "CMYK TIFF is unsupported",
-        ));
+        return Err(Error::unsupported("CMYK TIFF is unsupported"));
     }
     let mut image =
         crate::render_profile::measure("decode_samples", || DynamicImage::from_decoder(decoder))?;
@@ -412,8 +402,7 @@ pub(crate) fn interpret_pixels(
         false
     });
     if invalid {
-        return Err(Error::new(
-            ErrorCode::InvalidImage,
+        return Err(Error::invalid_image(
             "non-finite color or invalid alpha in source",
         ));
     }
@@ -429,8 +418,7 @@ pub(crate) fn interpret_pixels(
         .par_iter()
         .any(|p| p.iter().any(|channel| !channel.is_finite()))
     {
-        return Err(Error::new(
-            ErrorCode::InvalidImage,
+        return Err(Error::invalid_image(
             "color conversion produced a non-finite sample",
         ));
     }
@@ -442,8 +430,7 @@ pub(crate) fn parse_icc(bytes: &[u8]) -> Result<Profile> {
     if let lcms2::Tag::VideoSignal(signal) = profile.read_tag(lcms2::TagSignature::CicpTag)
         && matches!(signal.TransferCharacteristics, 16 | 18)
     {
-        return Err(Error::new(
-            ErrorCode::Unsupported,
+        return Err(Error::unsupported(
             "HDR ICC profiles using PQ or HLG are unsupported",
         ));
     }

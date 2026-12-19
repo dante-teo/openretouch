@@ -22,23 +22,24 @@ pub struct Segmentation {
     pub decoder_ms: u64,
 }
 
-pub fn run(
+fn session(model: &Path) -> Result<Session> {
+    Ok(Session::builder()?
+        .with_intra_threads(4)?
+        .with_inter_threads(1)?
+        .commit_from_file(model)?)
+}
+
+pub fn run<'a>(
     photo: &RgbImage,
     runtime: &Path,
     encoder: &Path,
     decoder: &Path,
-    prompts: &[Prompt],
+    prompts: impl ExactSizeIterator<Item = &'a Prompt>,
     coarse_evidence: Option<&[f32]>,
 ) -> Result<SamInference> {
     ort::init_from(runtime)?.commit();
-    let mut encoder = Session::builder()?
-        .with_intra_threads(4)?
-        .with_inter_threads(1)?
-        .commit_from_file(encoder)?;
-    let mut decoder = Session::builder()?
-        .with_intra_threads(4)?
-        .with_inter_threads(1)?
-        .commit_from_file(decoder)?;
+    let mut encoder = session(encoder)?;
+    let mut decoder = session(decoder)?;
     let resized = resize(photo, MODEL_EDGE, MODEL_EDGE, FilterType::Triangle);
     let size = (MODEL_EDGE * MODEL_EDGE) as usize;
     let mut values = vec![0.0_f32; size * 3];

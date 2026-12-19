@@ -132,6 +132,34 @@ impl Error {
         }
     }
 
+    pub(crate) fn argument(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::InvalidArgument, message)
+    }
+
+    pub(crate) fn unsupported(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::Unsupported, message)
+    }
+
+    pub(crate) fn invalid_graph(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::InvalidGraph, message)
+    }
+
+    pub(crate) fn invalid_project(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::InvalidProject, message)
+    }
+
+    pub(crate) fn not_found(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::NotFound, message)
+    }
+
+    pub(crate) fn source_modified(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::SourceModified, message)
+    }
+
+    pub(crate) fn invalid_image(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::InvalidImage, message)
+    }
+
     pub(crate) fn with_context(mut self, update: impl FnOnce(&mut ErrorContext)) -> Self {
         update(self.context.get_or_insert_with(Box::default));
         self

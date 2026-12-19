@@ -66,10 +66,7 @@ impl Mask {
             }
         };
         if !valid {
-            return Err(Error::new(
-                ErrorCode::InvalidArgument,
-                "invalid rectangle, polygon or raster mask",
-            ));
+            return Err(Error::argument("invalid rectangle, polygon or raster mask"));
         }
         Ok(())
     }
@@ -398,8 +395,7 @@ fn stats(
         }
     };
     if !window.fits(bounds) {
-        return Err(Error::new(
-            ErrorCode::InvalidArgument,
+        return Err(Error::argument(
             "sample region must fit the native image grid",
         ));
     }
@@ -411,10 +407,7 @@ fn stats(
     let mut values: [Vec<f32>; 4] = std::array::from_fn(|_| Vec::new());
     for channel in &mut values {
         channel.try_reserve_exact(count as usize).map_err(|_| {
-            Error::new(
-                ErrorCode::Unsupported,
-                "could not allocate exact color statistics workspace",
-            )
+            Error::unsupported("could not allocate exact color statistics workspace")
         })?;
     }
     let mut histogram = vec![0; 256];
@@ -451,10 +444,7 @@ fn stats(
                 SampleSpace::Oklab => lab,
             };
             if !channels.into_iter().chain([y]).all(f32::is_finite) {
-                return Err(Error::new(
-                    ErrorCode::InvalidImage,
-                    "non-finite sample in statistics",
-                ));
+                return Err(Error::invalid_image("non-finite sample in statistics"));
             }
             for i in 0..3 {
                 lab_sum[i] += f64::from(lab[i]);
@@ -471,8 +461,7 @@ fn stats(
         }
     }
     if values[0].is_empty() {
-        return Err(Error::new(
-            ErrorCode::InvalidArgument,
+        return Err(Error::argument(
             "sample has no covered nontransparent pixels",
         ));
     }
@@ -545,14 +534,6 @@ fn load<T: serde::de::DeserializeOwned>(
     Ok(serde_json::from_str(&value)?)
 }
 
-fn list<T: serde::de::DeserializeOwned>(db: &Connection, sql: &str) -> Result<Vec<T>> {
-    let mut query = db.prepare(sql)?;
-    query
-        .query_map([], |row| row.get::<_, String>(0))?
-        .map(|row| serde_json::from_str(&row?).map_err(Into::into))
-        .collect()
-}
-
 impl Project {
     pub fn reference_import(
         &mut self,
@@ -566,8 +547,7 @@ impl Project {
         }
         let source = absolute.canonicalize()?;
         if !source.is_file() {
-            return Err(Error::new(
-                ErrorCode::InvalidArgument,
+            return Err(Error::argument(
                 "reference import requires a single photo file",
             ));
         }
@@ -586,7 +566,7 @@ impl Project {
     }
 
     pub fn references(&self) -> Result<Vec<ReferenceImage>> {
-        list(&self.db, "SELECT record FROM reference_images ORDER BY seq")
+        self.list_records("SELECT record FROM reference_images ORDER BY seq")
     }
 
     pub fn reference(&self, id: Uuid) -> Result<ReferenceImage> {
@@ -660,7 +640,7 @@ impl Project {
     }
 
     pub fn samples(&self) -> Result<Vec<NamedSample>> {
-        list(&self.db, "SELECT record FROM color_samples ORDER BY seq")
+        self.list_records("SELECT record FROM color_samples ORDER BY seq")
     }
 
     pub fn named_sample(&self, id: Uuid) -> Result<NamedSample> {
@@ -731,8 +711,7 @@ impl Project {
         if !(0.0..=1.0).contains(&settings.contrast)
             || settings.range.is_some_and(|range| !range.valid())
         {
-            return Err(Error::new(
-                ErrorCode::InvalidArgument,
+            return Err(Error::argument(
                 "invalid contrast or hue range for reference matching",
             ));
         }

@@ -13,11 +13,18 @@ use serde::{Deserialize, Serialize};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Deserialize, Serialize)]
 struct Prompt {
     bounds: Option<[f32; 4]>,
     positive: Vec<[f32; 2]>,
     negative: Vec<[f32; 2]>,
+}
+
+impl Prompt {
+    fn contains(&self, x: f32, y: f32) -> bool {
+        self.bounds
+            .is_some_and(|[x0, y0, x1, y1]| (x0..=x1).contains(&x) && (y0..=y1).contains(&y))
+    }
 }
 
 #[derive(Deserialize)]
@@ -112,7 +119,7 @@ fn pose_prompt(body: &[landmarks::Landmark], margins: &[f32]) -> Option<Prompt> 
     Some(prompt)
 }
 
-fn semantic_prompts(values: &[f32], existing: &[Prompt]) -> Vec<Prompt> {
+fn semantic_prompts(values: &[f32], existing: &[&Prompt]) -> Vec<Prompt> {
     const EDGE: usize = 256;
     let mut foreground: Vec<bool> = values
         .chunks_exact(6)
@@ -136,11 +143,7 @@ fn semantic_prompts(values: &[f32], existing: &[Prompt]) -> Vec<Prompt> {
                 (x as f32 + 0.5) / EDGE as f32,
                 (y as f32 + 0.5) / EDGE as f32,
             ];
-            overlaps += usize::from(existing.iter().any(|prompt| {
-                prompt.bounds.is_some_and(|[x0, y0, x1, y1]| {
-                    (x0..=x1).contains(&xy[0]) && (y0..=y1).contains(&xy[1])
-                })
-            }));
+            overlaps += usize::from(existing.iter().any(|p| p.contains(xy[0], xy[1])));
             for next in [
                 (x > 0).then(|| at - 1),
                 (x + 1 < EDGE).then(|| at + 1),
@@ -231,25 +234,17 @@ fn main() -> Result<()> {
         }
         for face in &faces {
             let nose = &face[1];
-            if prompts.iter().any(|(p, _)| {
-                p.bounds.is_some_and(|[x0, y0, x1, y1]| {
-                    (x0..=x1).contains(&nose.x) && (y0..=y1).contains(&nose.y)
-                })
-            }) {
+            if prompts.iter().any(|(p, _)| p.contains(nose.x, nose.y)) {
                 continue;
             }
             if let Some(prompt) = auto_box(face.iter().map(|p| [p.x, p.y]), 0.8) {
                 prompts.push((prompt, Some("face")));
             }
         }
-        let existing: Vec<_> = prompts.iter().map(|(p, _)| p.clone()).collect();
-        prompts.extend(
-            semantic_prompts(&classes, &existing)
-                .into_iter()
-                .map(|p| (p, Some("semantic"))),
-        );
+        let existing: Vec<_> = prompts.iter().map(|(p, _)| p).collect();
+        let extra = semantic_prompts(&classes, &existing);
+        prompts.extend(extra.into_iter().map(|p| (p, Some("semantic"))));
     }
-    let (prompts, origins): (Vec<_>, Vec<_>) = prompts.into_iter().unzip();
     let start = Instant::now();
     let results = if prompts.is_empty() {
         None
@@ -259,7 +254,7 @@ fn main() -> Result<()> {
             &request.onnx,
             &request.models.join("vision_encoder.onnx"),
             &request.models.join("prompt_encoder_mask_decoder.onnx"),
-            &prompts,
+            prompts.iter().map(|(prompt, _)| prompt),
             automatic.then_some(classes.as_slice()),
         )?)
     };
@@ -268,11 +263,7 @@ fn main() -> Result<()> {
     let mut sam_encoder_ms = None;
     if let Some(results) = results {
         sam_encoder_ms = Some(results.encoder_ms);
-        for (i, ((prompt, auto), proposal)) in prompts
-            .into_iter()
-            .zip(origins)
-            .zip(results.outputs)
-            .enumerate()
+        for (i, ((prompt, auto), proposal)) in prompts.into_iter().zip(results.outputs).enumerate()
         {
             write_plane(&out.join(format!("subject-{i}.f32")), &proposal.values)?;
             proposals.push(Proposal {
@@ -309,7 +300,7 @@ mod tests {
                 values[(y * 256 + x) * 6 + 4] = 1.0;
             }
         }
-        let existing = [Prompt {
+        let existing = [&Prompt {
             bounds: Some([0.05, 0.25, 0.27, 0.75]),
             positive: vec![],
             negative: vec![],

@@ -35,10 +35,7 @@ pub struct ExportPreset {
 impl ExportPreset {
     pub fn validate(&self) -> Result<()> {
         if self.version != 1 {
-            return Err(Error::new(
-                ErrorCode::Unsupported,
-                "unsupported export preset version",
-            ));
+            return Err(Error::unsupported("unsupported export preset version"));
         }
         if self.id.is_nil()
             || self.name.trim().is_empty()
@@ -46,10 +43,7 @@ impl ExportPreset {
             || self.name.chars().any(char::is_control)
             || !(1..=100).contains(&self.quality)
         {
-            return Err(Error::new(
-                ErrorCode::InvalidArgument,
-                "invalid export preset ID, name or quality",
-            ));
+            return Err(Error::argument("invalid export preset ID, name or quality"));
         }
         self.options.validate(self.format)?;
         self.options.profile.icc()?;
@@ -59,13 +53,7 @@ impl ExportPreset {
 
 impl Project {
     pub fn export_presets(&self) -> Result<Vec<ExportPreset>> {
-        let mut query = self
-            .db
-            .prepare("SELECT record FROM export_presets ORDER BY id")?;
-        query
-            .query_map([], |row| row.get::<_, String>(0))?
-            .map(|raw| Ok(serde_json::from_str(&raw?)?))
-            .collect()
+        self.list_records("SELECT record FROM export_presets ORDER BY id")
     }
 
     pub fn export_preset(&self, id: Uuid) -> Result<ExportPreset> {
@@ -124,22 +112,14 @@ impl Project {
         let absolute = std::path::absolute(path)?;
         let parent = absolute
             .parent()
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::InvalidArgument,
-                    "output needs a parent directory",
-                )
-            })?
+            .ok_or_else(|| Error::argument("output needs a parent directory"))?
             .canonicalize()?;
         let name = absolute
             .file_name()
             .ok_or_else(|| Error::new(ErrorCode::InvalidArgument, "output needs a file name"))?;
         let destination = parent.join(name);
         if destination.starts_with(&self.root) {
-            return Err(Error::new(
-                ErrorCode::InvalidArgument,
-                "preset output must be outside the project",
-            ));
+            return Err(Error::argument("preset output must be outside the project"));
         }
         let mut stage = tempfile::NamedTempFile::new_in(&parent)?;
         serde_json::to_writer_pretty(&mut stage, &preset)?;

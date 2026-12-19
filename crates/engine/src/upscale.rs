@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use crate::{Error, ErrorCode, ExportUpscale, Project, Result, color::Raster};
+use crate::{Error, ExportUpscale, Project, Result, color::Raster};
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) fn run(
@@ -19,6 +19,7 @@ pub(crate) fn run(
         time::Duration,
     };
 
+    use crate::ErrorCode;
     use crate::color::{
         Pixel, linear_to_srgb, rec2020_to_srgb_linear, srgb_linear_to_rec2020, srgb_to_linear,
     };
@@ -213,8 +214,7 @@ pub(crate) fn run(
     _: &crate::ExportOptions,
     _: crate::ExportResample,
 ) -> Result<Raster> {
-    Err(Error::new(
-        ErrorCode::Unsupported,
+    Err(Error::unsupported(
         "AI upscaling is supported on macOS and Linux",
     ))
 }

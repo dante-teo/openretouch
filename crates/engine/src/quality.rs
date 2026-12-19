@@ -3,7 +3,7 @@ use serde::Serialize;
 use uuid::Uuid;
 
 use crate::{
-    Error, ErrorCode, ExportProfile, Mapping, PixelRegion, Project, Result, Selection,
+    Error, ExportProfile, Mapping, PixelRegion, Project, Result, Selection,
     adjustment::{luminance, oklab},
     color::{Pixel, Raster},
     export::Gamut,
@@ -218,10 +218,7 @@ impl Project {
         profile: ExportProfile,
     ) -> Result<QualityInspection> {
         if before.is_some() && operation.is_some() {
-            return Err(Error::new(
-                ErrorCode::InvalidArgument,
-                "choose a comparison revision or operation",
-            ));
+            return Err(Error::argument("choose a comparison revision or operation"));
         }
         crate::resource::check_pixels(roi.width, roi.height, 32)?;
         let gamut = Gamut::new(&profile)?;
@@ -248,8 +245,7 @@ impl Project {
         };
         let (before, mapping) = self.render_target(&old, Some(roi), None)?;
         if result.after.mapping.transform_id != mapping.transform_id {
-            return Err(Error::new(
-                ErrorCode::InvalidArgument,
+            return Err(Error::argument(
                 "comparison requires aligned revision grids",
             ));
         }

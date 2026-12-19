@@ -268,17 +268,6 @@ fn crop_to(raster: Raster, from: PixelRegion, to: PixelRegion) -> Raster {
     )
 }
 
-fn expand(roi: PixelRegion, halo: u32, geometry: Geometry) -> PixelRegion {
-    let x = roi.x.saturating_sub(halo);
-    let y = roi.y.saturating_sub(halo);
-    PixelRegion {
-        x,
-        y,
-        width: (roi.x + roi.width + halo).min(geometry.width) - x,
-        height: (roi.y + roi.height + halo).min(geometry.height) - y,
-    }
-}
-
 pub(crate) fn region(raster: &Raster, roi: PixelRegion) -> Raster {
     let mut pixels = Vec::with_capacity(roi.width as usize * roi.height as usize);
     for y in roi.y..roi.y + roi.height {
@@ -583,7 +572,8 @@ fn regional_windows(
             Adjustment::Exposure { .. } => 0,
             _ => break,
         };
-        needed = expand(needed, halo, stages[pass.start].geometry);
+        let geometry = stages[pass.start].geometry;
+        needed = needed.grow(halo, (geometry.width, geometry.height));
         if u64::from(needed.width) * u64::from(needed.height) * 16 > 8 * 1024 * 1024 {
             break;
         }
