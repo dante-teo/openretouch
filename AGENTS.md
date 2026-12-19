@@ -1,7 +1,5 @@
 # OpenRetouch
 
-Preserve original photographs and user-owned project assets.
-
 In CLI workflows, construct commands with the shared fixture helpers and use bounded output collection. Set worker, profile and budget overrides on the individual command, never on the test runner. Coordinate competing writes explicitly; do not use sleeps or assume which writer wins.
 
 Keep engine unit fixtures independent of process-global resource settings. Use

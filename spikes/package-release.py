@@ -61,6 +61,26 @@ def collect_licenses(packages, destination):
             shutil.copy2(path, output)
 
 
+def verify_archive(archive, version, support):
+    with tempfile.TemporaryDirectory() as temporary:
+        destination = Path(temporary)
+        with tarfile.open(archive, "r:gz") as tar:
+            included = {entry.name for entry in tar if not entry.isdir()
+                        and Path(entry.name).parts[0] in HOMEBREW_DIRS}
+            if included != set(support):
+                raise ValueError(f"unexpected archive support files: {included ^ set(support)}")
+            tar.extractall(destination, filter="data")
+        if not os.access(destination / "openretouch-upscale", os.X_OK):
+            raise ValueError("packaged upscale worker is not executable")
+        binary = destination / "openretouch"
+        actual = subprocess.check_output([binary, "--version"], cwd=destination, text=True).strip()
+        if actual != f"openretouch {version}":
+            raise ValueError(f"unexpected packaged version: {actual}")
+        doctor = json.loads(subprocess.check_output([binary, "--json", "doctor"], cwd=destination))
+        if doctor["status"] != "ok" or doctor["result"]["kind"] != "diagnostics":
+            raise ValueError("packaged CLI did not return diagnostics")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True)
@@ -106,9 +126,14 @@ def main():
             if flavor.endswith("-homebrew"):
                 copy_support_files(tracked.difference(SUPPORT_FILES), staging)
             archive = args.output / f"openretouch-{version}-{flavor}.tar.gz"
-            with tarfile.open(archive, "x:gz") as tar:
-                for path in sorted(staging.iterdir()):
-                    tar.add(path, arcname=path.name)
+            with tempfile.TemporaryDirectory(dir=args.output) as temporary:
+                candidate = Path(temporary) / archive.name
+                with tarfile.open(candidate, "w:gz") as tar:
+                    for path in sorted(staging.iterdir()):
+                        tar.add(path, arcname=path.name)
+                support = tracked if flavor.endswith("-homebrew") else SUPPORT_FILES
+                verify_archive(candidate, version, support)
+                os.link(candidate, archive)
             print(archive)
 
 

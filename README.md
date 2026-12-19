@@ -22,25 +22,7 @@ OpenRetouch is an open-source, non-destructive photo editor for the terminal and
 
 ## Start with an agent
 
-Open the folder where you want to work in Codex or Claude Code with terminal access. Paste this into the chat.
-
-```text
-Set up OpenRetouch for me using https://github.com/dante-teo/openretouch.
-Read the README, check what system you’re running on, choose the right install
-method, and run `openretouch doctor` to verify it works.
-
-Install the Photo Retoucher skill in this folder. If you’re Codex, run
-`openretouch skill install`. If you’re Claude Code, run
-`openretouch skill install --agent claude`. Check that the skill file exists.
-
-Once it’s ready, ask me which photo I want to edit and what look I’m after.
-Keep my original photo untouched and show me a before-and-after preview.
-Wait for my approval before exporting the final image.
-```
-
-For a single session, ask your agent to run `openretouch skill show` and follow the printed instructions. No skill installation is needed.
-
-Once you’re set up, ask for an edit in your own words. “Make this portrait feel like a film still. Keep the skin tones natural and show me a preview.”
+Open a terminal-enabled agent in your working folder and ask it to [install OpenRetouch](#install). For example, “Make this portrait feel like a film still. Keep the skin tones natural and show me a before-and-after preview for approval before exporting.”
 
 ## See the results
 
@@ -129,6 +111,10 @@ Open `before-after.jpg` to see the original and edited revision side by side. `e
 
 Imports reference your originals by default. Use `import --copy` to embed a copy in the project file, or `photos relink PHOTO_ID NEW_PATH` if an original moves. Masks and external patch inputs are embedded in the project.
 
+### Opening an older `.orp` project
+
+Keep the original folder and open it with the OpenRetouch release that created it. To preserve a finished edit, export a TIFF from that release. To keep editing individual adjustments, create a new JSON project, import the originals with `--copy`, and recreate the adjustments and masks you need. Run `openretouch --project edit.json project validate` and compare the new render with the old export before archiving the folder.
+
 ## Example workflows
 
 | What you want to do | Examples to try |
@@ -148,7 +134,7 @@ Scripts and agents can use `--json` for structured results and errors, `capabili
 
 ## Contribute
 
-See the [development and release guide](docs/development.md) to run tests locally, troubleshoot CI, or build release archives.
+See the [development and release guide](docs/development.md) to run the checks or build release archives.
 
 If OpenRetouch fits your workflow, [star the project on GitHub](https://github.com/dante-teo/openretouch). If you hit a rough edge, share the command, `openretouch --version`, and a sample you can safely share. [Open an issue](https://github.com/dante-teo/openretouch/issues)
 

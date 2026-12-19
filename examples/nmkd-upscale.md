@@ -39,7 +39,6 @@ For a softer result, try 60% on the whole photo.
 openretouch --project session.json export PHOTO_ID --upscale nmkd-superscale-8x --upscale-strength 0.6 -o soft.png
 ```
 
-The range is 0 to 1. Existing commands default to 1 (full NMKD). Zero uses ordinary resize at the same dimensions and skips inference unless a region needs AI. Intermediate strengths mix the ordinary resize and NMKD in linear light before sharpening. The CLI value overrides the global setting in a file or preset and keeps its regions.
 
 ## Protect skin or bring out fine detail
 
@@ -66,7 +65,7 @@ For scripted edits, this example uses 20% on the left half and 60% elsewhere.
 }
 ```
 
-Use up to 64 regions. Coordinates are fractions of the final image measured from the top left. Each box must fit inside the image. Add `"ellipse": true` to inscribe an ellipse. Optional `feather` ranges from 0 (hard edge) to 0.5 and fades inward relative to the shorter side. Later regions override earlier ones, blending with the previous strength at soft edges. Regions stay fixed in the frame when reused across photos.
+Coordinates are fractions of the final image measured from the top left. Run `openretouch schema export-options` for the settings format.
 
 ## Output size
 
@@ -78,5 +77,3 @@ For a named size, pass a JSON file through `export --settings` or save the same 
   "resize": { "max_long_edge": 3840 }
 }
 ```
-
-Inference prefers Core ML on macOS or CUDA on Linux when available in the selected ONNX Runtime. CPU inference remains available. The worker processes overlapping tiles. Large images can take substantially longer than regular resize. The model processes SDR sRGB, so upscaled RGB values are limited to the sRGB gamut. OpenRetouch scales the alpha channel separately and applies the selected output profile during export.

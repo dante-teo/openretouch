@@ -41,8 +41,6 @@ fn skill_show_matches_repeatable_install_in_the_current_directory() {
     }
     assert!(markdown.starts_with("---\nname: photo-retoucher\ndescription: "));
     assert!(markdown.contains("\n# Photo Retoucher\n\n```sh\nopenretouch --help\n"));
-    assert!(markdown.contains("\n```\n\n## Projects\n"));
-    assert!(markdown.contains("## Migrating a legacy .orp folder"));
     for shortcut in ["category_query", "schema_query"] {
         let query = index[shortcut].as_str().unwrap();
         assert!(

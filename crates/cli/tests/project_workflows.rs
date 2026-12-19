@@ -1781,6 +1781,54 @@ fn json_project_relinks_originals_and_keeps_edits_after_cache_removal() {
 }
 
 #[test]
+fn rejected_outputs_leave_the_project_and_user_assets_intact() {
+    let dir = tempfile::tempdir().unwrap();
+    let legacy = dir.path().join("archive.orp");
+    fs::create_dir(&legacy).unwrap();
+    let legacy_asset = legacy.join("original.tif");
+    fs::write(&legacy_asset, b"user-owned legacy asset").unwrap();
+    let error = invoke(&legacy, &["project", "create"], 2);
+    assert_eq!(error["error"]["code"], "invalid_argument");
+    assert!(as_str(&error["error"]["message"]).contains("original OpenRetouch release"));
+    assert_eq!(fs::read(&legacy_asset).unwrap(), b"user-owned legacy asset");
+    let project = dir.path().join("session.json");
+    let source = dir.path().join("original.png");
+    image::RgbImage::from_pixel(8, 8, image::Rgb([54, 76, 98]))
+        .save(&source)
+        .unwrap();
+    let source_bytes = fs::read(&source).unwrap();
+    ok(&project, &["project", "create"]);
+    let imports = ok(&project, &["import", "--copy", as_path(&source)]);
+    let photo = as_str(&imports[0]["short_id"]);
+    let asset = as_str(&imports[0]["original_path"]);
+    ok(&project, &["op", "exposure", photo, "--ev", "0.5"]);
+    let saved = fs::read(&project).unwrap();
+
+    assert_eq!(
+        invoke(&project, &["project", "create"], 4)["error"]["code"],
+        "already_exists"
+    );
+    let extract = ["project", "extract-asset", asset, as_path(&source)];
+    assert_eq!(
+        invoke(&project, &extract, 4)["error"]["code"],
+        "output_collision"
+    );
+    assert!(fs::read(&project).unwrap() == saved);
+    let revision = ok(&project, &["history", "show", photo]);
+    let export = ["export", photo, "-o", as_path(&source)];
+    assert_eq!(
+        invoke(&project, &export, 4)["error"]["code"],
+        "output_collision"
+    );
+    assert_eq!(ok(&project, &["history", "show", photo]), revision);
+    assert_eq!(fs::read(&source).unwrap(), source_bytes);
+    assert_eq!(
+        fs::read(common::extract_asset(&project, asset)).unwrap(),
+        source_bytes
+    );
+}
+
+#[test]
 fn compound_guarded_edits_resolve_steps_and_keep_independent_operations() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

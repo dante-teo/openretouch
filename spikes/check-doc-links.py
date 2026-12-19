@@ -4,6 +4,8 @@
 from pathlib import Path
 import re
 import sys
+import os
+import subprocess
 from urllib.parse import unquote, urlsplit
 
 
@@ -41,9 +43,10 @@ def anchors(path):
 
 
 def main():
-    documents = [*ROOT.glob("*.md"), *(ROOT / "docs").rglob("*.md"), *(ROOT / "skills").rglob("*.md")]
+    tracked = subprocess.check_output(["git", "ls-files", "-z", "--", "*.md"], cwd=ROOT)
+    documents = [ROOT / os.fsdecode(name) for name in tracked.split(b"\0") if name]
     failures = []
-    for document in sorted(documents):
+    for document in sorted(path for path in documents if path.is_file()):
         for number, line in prose(document):
             for match in LINK.finditer(line):
                 target = urlsplit(match[1].strip("<>"))

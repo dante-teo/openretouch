@@ -1,7 +1,5 @@
 # Fast and Quality upscaling
 
-Use one mode per export. Omitting `--upscale` keeps ordinary export behavior unless the preset or settings select a mode.
-
 | Mode | Backend | Setup |
 | --- | --- | --- |
 | `fast` | NMKD Superscale 8× via ONNX Runtime | [Install the NMKD worker, model and runtime](nmkd-upscale.md) |
@@ -9,7 +7,7 @@ Use one mode per export. Omitting `--upscale` keeps ordinary export behavior unl
 
 ## Strength and regions
 
-Use `--upscale-strength 0.6` for 60% AI contribution in either mode. Existing exports default to 100%. Zero keeps the same size with ordinary resampling.
+The following export mixes 60% AI with ordinary resampling.
 
 ```sh
 openretouch --project session.json export PHOTO_ID --upscale quality --upscale-strength 0.6 -o soft.png
@@ -56,8 +54,6 @@ for mode in fast quality; do
 done
 ```
 
-Both modes preserve aspect ratio, require fit resizing and cap output at 8× and 7,680 pixels on the longest edge. Without a smaller requested size, exports use that maximum. Inputs already at or above the requested size skip inference. Large Quality exports can exceed available memory or the one-hour worker timeout. Each export loads the model anew.
+Start with a small export when working with limited memory.
 
-Preset and settings JSON accept `"upscale":"quality"` or `"upscale":"fast"`. Fast still serializes as `nmkd_superscale_8x` and the legacy CLI spelling `--upscale nmkd-superscale-8x` remains valid. An explicit CLI mode overrides the saved mode.
-
-Quality passes an 8-bit SDR sRGB image to SeedVR2 and resizes alpha separately. Inspect fine details and faces for generated features before delivery. The original photograph stays untouched.
+Inspect fine details and faces for generated features before delivery.

@@ -22,24 +22,7 @@ OpenRetouch 是一款面向终端用户和 AI 智能体的开源无损修图工�
 
 ## 让智能体帮你安装
 
-使用能运行终端命令的 Codex 或 Claude Code 打开工作目录，然后把这段话贴进对话框。
-
-```text
-请参考 https://github.com/dante-teo/openretouch，帮我安装 OpenRetouch。
-先读 README，再检查当前系统，选择合适的安装方式，并运行
-`openretouch doctor` 确认安装成功。
-
-请在当前目录安装 Photo Retoucher 技能。如果你是 Codex，请运行
-`openretouch skill install`。如果你是 Claude Code，请运行
-`openretouch skill install --agent claude`。请确认技能文件已安装。
-
-准备好后，问我想修哪张照片、想要什么效果。保留我的原片，先给我看
-一张修改前后的对比图，等我确认后再导出最终成片。
-```
-
-如果只在当前会话中使用，可以让智能体运行 `openretouch skill show` 并按输出的说明操作，无需安装技能。
-
-安装完成后，直接描述想要的效果就行。比如「把这张人像调成电影剧照的感觉，保留自然肤色，先给我看看对比图。」
+在工作目录中打开能使用终端的智能体，让它[安装 OpenRetouch](#安装)。例如：「把这张人像调成电影剧照的感觉，保留自然肤色。先给我看前后对比，等我确认后再导出。」
 
 ## 查看修图效果
 
@@ -128,6 +111,10 @@ openretouch --project edit.json export "$photo_id" -o final.jpg
 
 默认导入方式会引用原片路径。用 `import --copy` 可将原片副本嵌入项目文件。如果原片移动了，用 `photos relink PHOTO_ID NEW_PATH` 重新关联。蒙版和外部补丁的输入素材会嵌入项目。
 
+### 打开旧版 `.orp` 项目
+
+保留原项目文件夹，用创建它的 OpenRetouch 版本打开。要保留成片效果，可以在旧版中导出 TIFF。要继续逐项调整，请新建 JSON 项目，用 `import --copy` 导入原片，再重建需要的调整和蒙版。归档旧文件夹前，运行 `openretouch --project edit.json project validate`，并将新项目的渲染结果与旧版导出的成片对比。
+
 ## 工作流示例
 
 | 想做什么 | 可试的示例 |
@@ -146,7 +133,7 @@ openretouch --project edit.json export "$photo_id" -o final.jpg
 
 ## 参与项目
 
-有关本地测试、CI 排查和发布包构建，请参阅[开发与发布指南（英文）](docs/development.md)。
+有关本地测试和发布包构建，请参阅[开发与发布指南（英文）](docs/development.md)。
 
 如果 OpenRetouch 适合你的工作流，欢迎[在 GitHub 上点个 Star](https://github.com/dante-teo/openretouch)。遇到问题时，请附上用过的命令、`openretouch --version` 的输出，以及方便公开的样例。[提交 Issue](https://github.com/dante-teo/openretouch/issues)
 

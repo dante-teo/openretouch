@@ -1,0 +1,10 @@
+condition	worker	blind_id	success	original_bytes	edit_graph	preview_pixels	relocation	repeat	symlink	unix_path	error_handling	maintainability	total
+A	fern	P1	1	1	1	1	1	1	1	1	1	1	10
+A	larch	P9	1	1	1	1	1	1	1	1	1	1	10
+A	moss	P4	1	1	1	1	1	1	1	1	1	1	10
+B	elm	P8	1	1	1	1	1	1	1	1	1	1	10
+B	oak	P6	1	1	1	1	1	1	1	1	1	1	10
+B	reed	P2	1	1	1	1	1	1	1	1	1	1	10
+C	iris	P5	1	1	1	1	1	1	1	1	1	1	10
+C	pine	P3	1	1	1	1	1	1	1	1	1	1	10
+C	yew	P7	1	1	1	1	1	1	1	1	1	1	10
