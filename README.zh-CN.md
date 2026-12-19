@@ -111,6 +111,10 @@ openretouch --project edit.json export "$photo_id" -o final.jpg
 
 默认导入方式会引用原片路径。用 `import --copy` 可将原片副本嵌入项目文件。如果原片移动了，用 `photos relink PHOTO_ID NEW_PATH` 重新关联。蒙版和外部补丁的输入素材会嵌入项目。
 
+### 打开旧版 `.orp` 项目
+
+保留原项目文件夹，用创建它的 OpenRetouch 版本打开。要保留成片效果，可以在旧版中导出 TIFF。要继续逐项调整，请新建 JSON 项目，用 `import --copy` 导入原片，再重建需要的调整和蒙版。归档旧文件夹前，运行 `openretouch --project edit.json project validate`，并将新项目的渲染结果与旧版导出的成片对比。
+
 ## 工作流示例
 
 | 想做什么 | 可试的示例 |

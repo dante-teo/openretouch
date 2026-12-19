@@ -111,6 +111,10 @@ Open `before-after.jpg` to see the original and edited revision side by side. `e
 
 Imports reference your originals by default. Use `import --copy` to embed a copy in the project file, or `photos relink PHOTO_ID NEW_PATH` if an original moves. Masks and external patch inputs are embedded in the project.
 
+### Opening an older `.orp` project
+
+Keep the original folder and open it with the OpenRetouch release that created it. To preserve a finished edit, export a TIFF from that release. To keep editing individual adjustments, create a new JSON project, import the originals with `--copy`, and recreate the adjustments and masks you need. Run `openretouch --project edit.json project validate` and compare the new render with the old export before archiving the folder.
+
 ## Example workflows
 
 | What you want to do | Examples to try |
