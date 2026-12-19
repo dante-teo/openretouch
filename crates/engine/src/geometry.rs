@@ -65,20 +65,26 @@ impl AspectRatio {
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Composition {
-    /// Clockwise rotation about the current canvas center.
+    #[schemars(description = "Clockwise rotation about the current canvas center.")]
     #[schemars(range(min = -180.0, max = 180.0))]
     pub rotate_degrees: f64,
     pub flip_horizontal: bool,
     pub flip_vertical: bool,
-    /// Horizontal projective taper about the center, in normalized input coordinates.
+    #[schemars(
+        description = "Horizontal projective taper about the center, in normalized input coordinates."
+    )]
     #[schemars(range(min = -0.8, max = 0.8))]
     pub horizontal_perspective: f64,
-    /// Vertical projective taper about the center, in normalized input coordinates.
+    #[schemars(
+        description = "Vertical projective taper about the center, in normalized input coordinates."
+    )]
     #[schemars(range(min = -0.8, max = 0.8))]
     pub vertical_perspective: f64,
-    /// Input quad in normalized coordinates, in top-left, top-right, bottom-right, bottom-left order.
+    #[schemars(
+        description = "Input quad in normalized coordinates, in top-left, top-right, bottom-right, bottom-left order."
+    )]
     pub rectify_quad: Option<[Point; 4]>,
-    /// Center crop to this aspect ratio after the transformation.
+    #[schemars(description = "Center crop to this aspect ratio after the transformation.")]
     pub aspect: Option<AspectRatio>,
     pub canvas: Canvas,
     pub resample: Resample,
@@ -340,7 +346,6 @@ impl Composition {
                 "transformed canvas exceeds supported image dimensions",
             ));
         }
-        // For an expanded canvas distribute the rounding margin symmetrically at native scale.
         if self.canvas == Canvas::Expand && self.aspect.is_none() {
             canvas.x -= (f64::from(out_width) - canvas.width) * 0.5;
             canvas.y -= (f64::from(out_height) - canvas.height) * 0.5;

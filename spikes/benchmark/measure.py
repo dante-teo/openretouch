@@ -26,7 +26,6 @@ def linear(pixels):
 
 
 def lab(rgb):
-    # OKLab from linear sRGB. Only differences within the same output profile are used.
     lms = rgb @ np.float32([[.4122214708, .5363325363, .0514459929],
                             [.2119034982, .6806995451, .1073969566],
                             [.0883024619, .2817188376, .6299787005]]).T
@@ -65,7 +64,6 @@ def spatial_masks(roi, strokes):
             t = np.clip((px * dx + py * dy) / (dx*dx + dy*dy), 0, 1) if dx or dy else 0
             d = np.hypot(px - t * dx, py - t * dy)
             distance = np.minimum(distance, d)
-            # A dab has a half-pixel antialiasing fringe beyond its nominal radius.
             support |= d < stroke["brush"]["radius"] + .5
     return distance, support
 

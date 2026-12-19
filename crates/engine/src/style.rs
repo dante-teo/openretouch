@@ -237,7 +237,6 @@ impl Graph {
             .ok_or_else(|| missing(id))
     }
 
-    /// Resolve the saved operation strength with any applicable style scale.
     pub fn operation_strength(&self, op: &Operation) -> f64 {
         op.preset
             .as_ref()

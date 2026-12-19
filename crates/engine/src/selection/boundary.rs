@@ -65,14 +65,12 @@ pub(super) fn refine(
     });
     let guide = guide_area(grid, profile, radius, roi)?;
     let radius = radius.unwrap_or_else(|| profile.radius());
-    // Every tile reads the same unmodified mask. The guided filter needs two
-    // neighborhoods, so its halo extends by twice the radius in each direction.
     const TILE_SIZE: u32 = 384;
     let right = roi.x + roi.width;
     let bottom = roi.y + roi.height;
     let mask_bytes = (values.len() * size_of::<f32>()) as u64;
     let resident = size_of_val(raster.pixels.as_slice()) as u64
-        + 2 * mask_bytes // input and output
+        + 2 * mask_bytes
         + locks.explicit.map_or(0, |mask| size_of_val(mask) as u64)
         + locks.manual.map_or(0, |mask| size_of_val(mask) as u64);
     resource::check_bytes(resident)?;
@@ -136,9 +134,6 @@ pub(super) fn refine(
 }
 
 fn tile_bytes(tile: &Grid, profile: BoundaryProfile, radius: u32) -> u64 {
-    // The guided estimate includes the tile image and its scalar planes.
-    // Clothing keeps a color fit through the guided pass, and detail keeps a
-    // copy of the source mask. Hair uses a color guide with a validity flag.
     let bytes_per_pixel = match profile {
         BoundaryProfile::Hair => 40,
         BoundaryProfile::Silhouette | BoundaryProfile::Skin => 56,
@@ -179,7 +174,6 @@ fn fit_tile(
                 .par_iter_mut()
                 .zip(source)
                 .for_each(|(value, prior)| {
-                    // Keep a solid narrow feature above the hard-protection threshold.
                     *value = value.max(prior * 0.55);
                 });
             Ok(fitted)
@@ -214,9 +208,6 @@ fn color_boundary(
                     (y.round() as usize).min(grid.height - 1),
                 )
             };
-            // Estimate the boundary normal from the coarse mask. A fit needs
-            // support on both sides, which keeps thin features without core
-            // samples from being averaged away.
             let dx = values[index((x + radius).min(grid.width - 1), y)]
                 - values[index(x.saturating_sub(radius), y)];
             let dy = values[index(x, (y + radius).min(grid.height - 1))]
@@ -280,7 +271,6 @@ mod tests {
     #[test]
     fn color_boundary_can_follow_chroma_at_nearly_equal_lightness() {
         let grid = Grid::new(16, 8);
-        // Isoluminant working colors with clearly different chroma.
         let foreground = [0.4, 0.2, 0.12, 1.0];
         let background = [0.15, 0.29, 0.2, 1.0];
         let photo = Raster {

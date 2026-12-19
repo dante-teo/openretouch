@@ -6,10 +6,14 @@ use crate::project::{check_expected, commit_revision, photo_in, prepare_edit, re
 pub struct RevisionTrialRequest {
     pub photo: String,
     pub expected_revision: Uuid,
-    /// Apply ordinary edits in order. A replacement adjustment revises that operation.
+    #[schemars(
+        description = "Apply ordinary edits in order. A replacement adjustment revises that operation."
+    )]
     #[serde(default)]
     pub edits: Vec<Edit>,
-    /// Keep these operations' parameters and explicitly accept their new input anchors.
+    #[schemars(
+        description = "Keep these operations' parameters and explicitly accept their new input anchors."
+    )]
     #[serde(default)]
     pub reanchor: Vec<Uuid>,
 }
@@ -21,7 +25,9 @@ pub struct RevisionTrial {
     pub comparison_revision_id: Uuid,
     pub proposed_revision_id: Uuid,
     pub affected_operations: Vec<OperationDependency>,
-    /// All re-anchors used to render this proposal, including provisional ones.
+    #[schemars(
+        description = "All re-anchors used to render this proposal, including provisional ones."
+    )]
     pub preview_reanchors: Vec<Uuid>,
     pub comparison: ReviewArtifact,
     pub context: Option<ReviewArtifact>,
@@ -38,7 +44,6 @@ impl Project {
         let (affected_operations, preview_reanchors) =
             self.recover_trial_edits(&photo, &mut proposed, &request.reanchor, true)?;
         let mut baseline = accepted;
-        // Recovery also works when the current revision already contains stale input.
         while let Err(error) = self.checked_stages(&photo, &baseline) {
             let recoverable = matches!(
                 error.code,

@@ -118,7 +118,6 @@ fn save(
             Err(error) => return Err(error.error.into()),
         }
     } else {
-        // Verify preexisting content before reusing the digest.
         drop(load_bytes(project, &digest, width, height)?);
     }
     Ok((digest, compressed))
@@ -285,7 +284,6 @@ fn with_samples<T>(
             return Ok(work(&snapshot.values));
         }
     }
-    // Hold at most one mask and drop it before a miss allocates another.
     project.render_mask.take();
     let values = crate::render_profile::measure("decode_mask", || load(project, mask))?;
     let result = work(&values);
@@ -301,7 +299,6 @@ fn with_samples<T>(
 }
 
 pub(crate) fn verify_asset(project: &Project, mask: &ResolvedMask) -> Result<()> {
-    // A warm review needs the asset's integrity without retaining another full-size mask.
     let mut buffer = [0; 64 * 1024];
     read_mask(
         project,
@@ -534,7 +531,6 @@ pub(crate) fn statistics(values: &[f32], width: u32) -> (Option<PixelRegion>, u6
     (bounds, nonzero, sum / values.len() as f64)
 }
 
-// Fractional coverage is an inspection hint, independent of model confidence.
 pub(crate) fn boundary_signal(values: &[f32], i: usize, width: usize) -> (bool, bool) {
     let weight = values[i];
     let selected = weight >= 0.5;
@@ -576,8 +572,6 @@ fn lock_coverage(locks: &mut Option<Vec<bool>>, coverage: Vec<f32>) {
         .for_each(|(locked, value)| *locked |= value > 0.0);
 }
 
-// Follow only the mask being edited. A preservation mask is a constraint on
-// one refinement, so its own history does not become part of the edited mask.
 fn manual_locks(
     project: &Project,
     id: Uuid,
@@ -636,8 +630,6 @@ fn manual_locks(
                 if !combined {
                     return Ok(Some(vec![true; grid.len()]));
                 }
-                // A verified input contributes its footprint to a composite.
-                // Its empty pixels must leave other inputs free to be refined.
                 lock_coverage(&mut locks, load(project, &mask)?);
             }
             _ => {}
@@ -1247,8 +1239,6 @@ mod tests {
                 "type":"rectangle", "rect":{"x":9.0,"y":2.0,"width":4.0,"height":3.0}
             }),
         );
-        // Seed the snapshot produced by resolving an already bound subject region.
-        // Its coverage comes from the immutable mask recorded as its dependency.
         let mut verified = resolve(&mut project, json!(bound.recipe.definition));
         verified.recipe.definition = SelectionDefinition::SubjectRegion {
             subject: Uuid::new_v4(),

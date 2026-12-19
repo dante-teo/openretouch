@@ -1,6 +1,3 @@
-//! MediaPipe Tasks C ABI for the pinned 0.10.35 Apple Silicon CPU library.
-//! Layouts mirror the SDK's normalized landmark, task options and result structs.
-
 use std::{
     ffi::{CStr, CString, c_char, c_int, c_void},
     path::Path,
@@ -85,7 +82,6 @@ struct Task<'a> {
 impl Drop for Task<'_> {
     fn drop(&mut self) {
         let mut error = ptr::null_mut();
-        // The handle was created by this library and is closed exactly once.
         let code = unsafe { (self.close)(self.handle, &mut error) };
         let _ = check(self.library, code, error);
     }
@@ -95,7 +91,6 @@ struct Image(Handle, FreeImage);
 
 impl Drop for Image {
     fn drop(&mut self) {
-        // The library outlives the image in run().
         unsafe { (self.1)(self.0) };
     }
 }
@@ -104,7 +99,6 @@ struct Detection(TaskResult, ResultClose);
 
 impl Drop for Detection {
     fn drop(&mut self) {
-        // CloseResult releases the SDK-owned arrays after copying the points.
         unsafe { (self.1)(&mut self.0) };
     }
 }
@@ -113,7 +107,6 @@ fn check(library: &Library, code: c_int, error: ErrorPtr) -> Result<()> {
     let message = if error.is_null() {
         None
     } else {
-        // MediaPipe owns this NUL-terminated error until MpErrorFree.
         unsafe {
             let text = CStr::from_ptr(error).to_string_lossy().into_owned();
             library.get::<unsafe extern "C" fn(ErrorPtr)>(b"MpErrorFree")?(error);
@@ -166,7 +159,6 @@ fn detect<const FLAGS: usize>(
         callback: None,
     };
     let (mut handle, mut error) = (ptr::null_mut(), ptr::null_mut());
-    // These symbols, option layouts and result layouts are pinned to the exact SDK library.
     let (create, run, close, close_result) = unsafe {
         (
             *library.get::<CreateTask<FLAGS>>(format!("Mp{name}LandmarkerCreate").as_bytes())?,
@@ -200,7 +192,6 @@ fn detect<const FLAGS: usize>(
     if group.count > 6 || group.items.is_null() {
         return Err("invalid MediaPipe landmark group".into());
     }
-    // SDK-owned arrays are initialized on success and live until Detection drops.
     let groups = unsafe {
         slice::from_raw_parts(
             group.items.cast::<Group<RawLandmark>>(),
@@ -243,7 +234,6 @@ pub fn run(
     models: &Path,
     photo: &Path,
 ) -> Result<(LandmarkGroups, LandmarkGroups)> {
-    // The parent verifies the absolute library path and SHA-256 before launch.
     let library = unsafe { Library::new(runtime)? };
     let path = path_c(photo)?;
     let (mut handle, mut error) = (ptr::null_mut(), ptr::null_mut());

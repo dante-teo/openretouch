@@ -47,7 +47,7 @@ def wait_for_exit(pid, timeout):
             try:
                 events = queue.control([event], 1, timeout)
             except ProcessLookupError:
-                return False  # Registration lost the exit race; check wait4(WNOHANG).
+                return False
             if events and events[0].flags & select.KQ_EV_ERROR and events[0].data:
                 if events[0].data == errno.ESRCH:
                     return False
@@ -101,7 +101,6 @@ class Replay:
                 try:
                     ready = wait_for_exit(process.pid, self.timeout)
                 except BaseException:
-                    # Observation never reaps. Kill descendants before releasing the PID.
                     stop()
                     _, status, _ = os.wait4(process.pid, 0)
                     record["exit_status"] = process.returncode = os.waitstatus_to_exitcode(status)
@@ -113,8 +112,6 @@ class Replay:
                         stop()
                         _, status, usage = os.wait4(process.pid, 0)
                 except BaseException:
-                    # An interruption can land just after wait4 reaps the child.
-                    # Never signal a process group by a potentially recycled PID.
                     try:
                         pid, status, _ = os.wait4(process.pid, os.WNOHANG)
                     except ChildProcessError:
@@ -206,7 +203,6 @@ class Replay:
                     self.directory / (phase + ".png"), cache=cache, size=area[2:])
 
     def cold(self):
-        # Only this replay owns the disposable cache, and no child is active.
         for name in CACHE_CATEGORIES:
             for root in (self.cache, self.project):
                 cache = root / name
@@ -220,8 +216,6 @@ class Replay:
 
 
 def contact_panel_digest(path, artifact):
-    # Contact captions include the project-specific short photo ID. Verify the
-    # raw artifact independently and use its mapped image panel for cross-run parity.
     panel, = artifact["mappings"]
     rect = panel["artifact"]
     x, y, width, height = (int(rect[key]) for key in ("x", "y", "width", "height"))

@@ -28,7 +28,6 @@ def review_mask(prediction, reference, tolerance):
         return mask & ~inside
 
     def near(mask):
-        # Manhattan tolerance in source pixels, via repeated four-connected dilation.
         for _ in range(tolerance):
             p = np.pad(mask, 1)
             mask = mask | p[1:-1, :-2] | p[1:-1, 2:] | p[:-2, 1:-1] | p[2:, 1:-1]
@@ -144,8 +143,6 @@ def main():
             boundary_area = ",".join(map(str, boundary_roi))
             _, inspect_s = run("masks", "overlay", refined, "--roi", boundary_area, "-o", root / f"{key}-native.png")
             _, load_s = run("masks", "export", refined, "--roi", boundary_area, "-o", root / f"{key}-native-gray.png")
-            # The native masks are rendered by the CLI. The reference outline was traced
-            # independently on an unmarked source image with a coordinate grid.
             ref = Image.new("1", (width, height))
             vw, vh = case["view_size"]
             ImageDraw.Draw(ref).polygon([(round(px * width / vw), round(py * height / vh)) for px, py in case["outline"]], fill=1)
@@ -163,7 +160,6 @@ def main():
                           "cached_mask_png_s": load_s, "tolerance_px": case["tolerance_px"], **metrics}
         if name == "darey-45mp.jpg":
             assert target and len(target["pose_landmarks"]) == 33
-            # The source shows the camera-facing subject's left shoulder on image-right.
             assert target["pose_landmarks"][11]["x"] > target["pose_landmarks"][12]["x"]
             review, _ = run("subjects", "show", photo, target["id"])
             availability = {entry["region"]: entry["state"] for entry in review["regions"]}

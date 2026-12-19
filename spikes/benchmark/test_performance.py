@@ -26,8 +26,6 @@ def exited_without_reaping(pid):
     flags = os.WEXITED | os.WNOWAIT | os.WNOHANG
     if hasattr(os, "waitid"):
         return os.waitid(os.P_PID, pid, flags) is not None
-    # CPython on macOS does not expose waitid, although libc provides it.
-    # siginfo_t starts with si_signo on Darwin; zero denotes no notification.
     info = ctypes.create_string_buffer(256)
     waitid = ctypes.CDLL(None, use_errno=True).waitid
     waitid.argtypes = [ctypes.c_int, ctypes.c_uint, ctypes.c_void_p, ctypes.c_int]
@@ -39,8 +37,6 @@ def exited_without_reaping(pid):
 
 
 def await_exited(pid, observe=exited_without_reaping, pause=sleep, clock=monotonic):
-    # NOTE_EXIT can precede waitid visibility on Darwin. The fixture needs
-    # the waitable state itself, without consuming the status owned by Replay.
     deadline = clock() + 30
     while not observe(pid):
         remaining = deadline - clock()
@@ -98,7 +94,6 @@ class ProcessReplayTests(ReplayFixture):
                 listener.bind(("127.0.0.1", 0))
                 listener.listen()
                 listener.settimeout(30)
-                # Killing only the leader would leave the descendant socket open.
                 body = ("import os, socket, sys\n"
                         f"if os.fork():\n    {'pass' if exited else 'os.wait()'}\n    sys.exit()\n"
                         f"s = socket.create_connection({listener.getsockname()!r})\n"
@@ -135,7 +130,7 @@ class ProcessReplayTests(ReplayFixture):
 
         def deadline(pid, timeout):
             await_exited(pid)
-            return False  # Deadline indication arrives after the child has exited.
+            return False
 
         with patch("validate_performance.wait_for_exit", side_effect=deadline):
             self.assertEqual(replay.call("completed", "doctor"), "done")

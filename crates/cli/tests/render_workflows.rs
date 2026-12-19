@@ -359,7 +359,6 @@ fn contact_sheet_sort_modes_preserve_photo_ids_and_pin_capture_order() {
     let earlier = encode("zzz.png", b"2022:03:05 08:09:10", 49);
     ok(&project, &["project", "create"]);
     let photos = ok(&project, &["import", as_path(&later), as_path(&earlier)]);
-    // Use two imports of the same source to distinguish photo identity from path.
     let duplicate = ok(&project, &["import", as_path(&later)]);
     let explicit = [&photos[0], &duplicate[0]];
     let first = as_str(&explicit[0]["short_id"]);
@@ -1044,7 +1043,6 @@ fn upscale_strength_and_regions_mix_linear_pixels() {
         let plain = image::open(plain).unwrap().to_rgb8();
         assert_eq!(plain.dimensions(), (32, 16));
         assert_eq!(plain[(0, 0)].0, [255; 3]);
-        // A deterministic worker returns opaque black in premultiplied float RGBA.
         fs::write(
             &worker,
             r#"#!/bin/sh
@@ -1135,7 +1133,7 @@ done > "$4"
             let start = Instant::now();
             loop {
                 match reader.read(&mut byte) {
-                    Ok(0) => break, // All worker-side descriptors closed, including across exec.
+                    Ok(0) => break,
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         assert!(
                             start.elapsed() < Duration::from_secs(30),

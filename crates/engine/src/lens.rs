@@ -32,7 +32,7 @@ pub struct LensProfile {
     pub focal_mm: f64,
     pub database_blake3: String,
     pub model: Distortion,
-    /// Lensfun coefficient order for the selected distortion model.
+    #[schemars(description = "Lensfun coefficient order for the selected distortion model.")]
     pub coefficients: [f64; 3],
     pub camera_crop_factor: f64,
     pub calibration_crop_factor: f64,
@@ -53,14 +53,18 @@ pub struct LensSelection {
 pub struct RadialMap {
     pub center: Point,
     pub units_per_pixel: f64,
-    /// Ascending powers of r in the multiplier from corrected to distorted radius.
+    #[schemars(
+        description = "Ascending powers of r in the multiplier from corrected to distorted radius."
+    )]
     pub multiplier: [f64; 5],
     pub max_corrected_radius: f64,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 pub struct LensMapping {
-    /// Maps from a panel's unit rectangle to the full corrected lens grid.
+    #[schemars(
+        description = "Maps from a panel's unit rectangle to the full corrected lens grid."
+    )]
     pub unit_to_corrected: Homography,
     pub corrected_to_source: RadialMap,
 }
@@ -123,8 +127,6 @@ impl LensProfile {
             Distortion::Ptlens => [1.0 - a - b - c, c, b, a, 0.0],
         };
         let (w, h) = (f64::from(width), f64::from(height));
-        // Lensfun 0.3 normalizes relative to the calibration sensor's short side,
-        // using the diagonal between the image's corner pixel centers.
         let units_per_pixel =
             2.0 * self.calibration_aspect_ratio.hypot(1.0) * self.calibration_crop_factor
                 / (self.camera_crop_factor * (w - 1.0).hypot(h - 1.0));
@@ -141,8 +143,6 @@ impl LensProfile {
             multiplier,
             max_corrected_radius: radius,
         };
-        // A positive Bernstein basis for the derivative proves monotonicity on the
-        // full source grid. Subdivide before rejecting a safe but strongly curved profile.
         let power: [f64; 5] =
             std::array::from_fn(|i| (i + 1) as f64 * multiplier[i] * radius.powi(i as i32));
         let bernstein = [
@@ -231,7 +231,6 @@ impl RadialMap {
     }
 }
 
-// Public Lensfun 0.3.4 C layouts. Only the prefixes through the last accessed field are needed.
 #[repr(C)]
 struct Camera {
     maker: *const c_char,
@@ -295,7 +294,6 @@ impl Lensfun {
         let mut details = String::new();
         for location in locations {
             let result = (|| -> std::result::Result<_, libloading::Error> {
-                // The SONAME and legacy modifier symbols identify the Lensfun 0.3 ABI.
                 unsafe {
                     let library = Library::new(&location)?;
                     let _legacy =
@@ -364,7 +362,6 @@ fn native_name(pointer: *const c_char) -> Option<String> {
     if pointer.is_null() {
         return None;
     }
-    // The multilingual string begins with its untranslated NUL-terminated value.
     unsafe { CStr::from_ptr(pointer) }
         .to_str()
         .ok()
@@ -475,7 +472,6 @@ fn resolve(selection: &LensSelection, source: &SourceInfo) -> Result<LensProfile
             ));
         }
     }
-    // The native arrays are null-terminated and all entries are borrowed from db.
     let cameras = unsafe { pointers((api.cameras)(db.1)) };
     let camera_maker_key = maker_key(&camera_make);
     let model_key = lens_name(&camera_make, &camera_model);
@@ -585,7 +581,6 @@ fn resolve(selection: &LensSelection, source: &SourceInfo) -> Result<LensProfile
     Ok(profile)
 }
 
-// Callers keep the native owner alive throughout database lookup.
 unsafe fn pointers<'a, T>(start: *const *const T) -> Vec<&'a T> {
     if start.is_null() {
         return Vec::new();

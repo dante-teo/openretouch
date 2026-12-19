@@ -47,8 +47,6 @@ pub(super) fn fit(model: AlignmentModel, points: &[Pair]) -> Option<PatchTransfo
             if xx.min(yy) < 1e-8 || xx * yy - xy * xy < 0.01 * xx * yy {
                 return None;
             }
-            // Orthogonal axes with independent scale. The maximum explained variance
-            // gives the rotation analytically by maximizing a quadratic in sin/cos.
             let a = xu * xu / xx + yv * yv / yy;
             let b = xv * xv / xx + yu * yu / yy;
             let c = xu * xv / xx - yu * yv / yy;
@@ -65,7 +63,6 @@ pub(super) fn fit(model: AlignmentModel, points: &[Pair]) -> Option<PatchTransfo
             [[s * cos, -t * sin], [s * sin, t * cos]]
         }
         AlignmentModel::Affine => {
-            // Centered least squares with rank checks for both the input and output.
             let determinant = xx * yy - xy * xy;
             if determinant < (0.01 * xx * yy).max(1e-8) || error[0].min(error[1]) < 1e-8 {
                 return None;

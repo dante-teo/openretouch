@@ -5,7 +5,7 @@ use super::*;
 #[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct CorrectionTrialRequest {
-    /// Full photo UUID or short ID.
+    #[schemars(description = "Full photo UUID or short ID.")]
     pub photo: String,
     pub expected_revision: Uuid,
     pub operation: Uuid,
@@ -67,7 +67,7 @@ pub struct ReviewVerification {
 pub struct CorrectionTrial {
     pub photo_id: Uuid,
     pub accepted_revision_id: Uuid,
-    /// Ephemeral identifier used in trial artifacts and findings.
+    #[schemars(description = "Ephemeral identifier used in trial artifacts and findings.")]
     pub proposed_revision_id: Uuid,
     pub operation_id: Uuid,
     pub verification: ReviewVerification,
@@ -90,7 +90,6 @@ fn comparable(a: &ReviewFinding, b: &ReviewFinding) -> bool {
 fn affected_samples(evidence: &ReviewMeasurement) -> f64 {
     match evidence.magnitude_unit.as_str() {
         "constrained_field_diagnostics" => evidence.details["strain_review_cells"],
-        // Matched features are support for a residual measurement, not a count of affected pixels.
         "local_correspondence_residual_pixels" => 0.0,
         _ => evidence.samples as f64,
     }
@@ -289,7 +288,6 @@ impl Project {
             let after_scope = ReviewScope {
                 operations: affected,
                 intent: scope.intent.clone(),
-                // A shifted finding outside the requested ROI can still overlap its old bounds.
                 ..ReviewScope::default()
             };
             if let Err(error) =
@@ -385,7 +383,6 @@ impl Project {
         }
         let (photo, _, proposed) = self.prepare_correction(definition, edit.clone())?;
         self.validate_batch_revision(&photo, &proposed)?;
-        // Reuse a warm trial render when available, while catching renderer failures before commit.
         let pixel = PixelRegion {
             x: 0,
             y: 0,

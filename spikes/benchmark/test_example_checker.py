@@ -25,7 +25,6 @@ class ExampleCheckerTests(unittest.TestCase):
         def controlled(process, timeout=None):
             if timeout is None:
                 return communicate(process)
-            # Use the actual pipe-readiness signal rather than racing startup.
             import select
             self.assertTrue(select.select([process.stderr], [], [], 30)[0], 'worker not ready')
             raise subprocess.TimeoutExpired(process.args, timeout)
@@ -41,7 +40,6 @@ class ExampleCheckerTests(unittest.TestCase):
         self.assertNotIn('old-output', message.split('stdout tail: ')[1])
 
     def test_term_releases_workflow_descendants_and_private_cache(self):
-        # Stand in for the first workflow, including its own child process.
         child = ('import os,signal,socket,sys; s=socket.socket(); '
                  's.connect(("127.0.0.1",int(sys.argv[1]))); s.sendall(os.environ["OPENRETOUCH_CACHE_DIR"].encode()'
                  '+b"\\n"); s.recv(1)')

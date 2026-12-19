@@ -66,7 +66,6 @@ def controlled_fixture(work):
 
 
 def large_fixture(photos, work):
-    # The 45 MP stress fixture keeps source pixels at native scale in the repair ROI.
     canvas_path = work / "camera-45mp.png"
     with Image.open(photos / "camera-24mp.png") as frame:
         canvas = Image.new("RGB", (8216, 5477))
@@ -197,7 +196,6 @@ def evaluate(cli_path, engine, case, path, roi, dimensions, directory, evidence)
         spec["version"] = 2
     if (case.donor is None and case.tool == "heal") or case.protected:
         if qualified and case.protected:
-            # Legacy cases keep the same destination/protection with no separate donor selection.
             donor_region = add_mask(cli, name, (0, 0, *dimensions))
             params["donor_masks"] = {"target": donor_region}
         target = add_mask(cli, name, (0, 0, *dimensions))

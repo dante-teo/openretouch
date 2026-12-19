@@ -239,7 +239,6 @@ def choose(cli, name, case, finding, intent_file, artifacts):
             "preparation": parameters["preparation"], "candidate": parameters["candidate"], "evidence": True,
         })
         if alignment["reliable_proposal"] is None:
-            # Deliberate +3/-2 roll with no change of dimensions. Use three authored correspondences.
             alignment = cli.request(f"{name}-manual-align", ("external", "align"), {
                 "preparation": parameters["preparation"], "candidate": parameters["candidate"],
                 "mode": {"type": "manual", "model": "translation", "points": [

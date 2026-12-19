@@ -36,14 +36,14 @@ pub(crate) fn photo_retoucher() -> String {
 
 #[derive(Subcommand)]
 pub enum SkillCommand {
-    /// Print the Photo Retoucher skill without installing it.
+    #[command(about = "Print the Photo Retoucher skill without installing it")]
     Show,
-    /// Install the Photo Retoucher skill in the current directory.
+    #[command(about = "Install the Photo Retoucher skill in the current directory")]
     Install {
-        /// Agent that will discover the project-local skill.
+        #[arg(help = "Agent that will discover the project-local skill")]
         #[arg(long, value_enum, default_value = "codex")]
         agent: Agent,
-        /// Replace an existing SKILL.md with the generated version.
+        #[arg(help = "Replace an existing SKILL.md with the generated version")]
         #[arg(long)]
         force: bool,
     },
@@ -51,9 +51,9 @@ pub enum SkillCommand {
 
 #[derive(Clone, Copy, ValueEnum)]
 pub enum Agent {
-    /// Install under .agents/skills.
+    #[value(help = "Install under .agents/skills")]
     Codex,
-    /// Install under .claude/skills for Claude Code.
+    #[value(help = "Install under .claude/skills for Claude Code")]
     Claude,
 }
 

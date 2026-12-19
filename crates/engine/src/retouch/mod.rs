@@ -1,4 +1,3 @@
-//! Source-grid portrait edits. Each pass reads its immutable input before publishing a patch.
 mod blemish;
 mod brush;
 mod contour;
@@ -599,7 +598,9 @@ fn sample(raster: &Raster, p: Point) -> Pixel {
 pub struct DonorCandidate {
     pub stroke_id: Uuid,
     pub point: Point,
-    /// Lower is a better match. This score is a heuristic rather than a probability.
+    #[schemars(
+        description = "Lower is a better match. This score is a heuristic rather than a probability."
+    )]
     pub score: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub measurements: Option<DonorMatch>,
@@ -1003,8 +1004,6 @@ fn donor(
             let photo = project.photo(&photo_id.to_string())?;
             let revision = crate::project::revision_in(&project.db, *photo_id, *revision_id)?;
             let count = revision.graph.operations.len();
-            // Avoid unbounded recursive full-sized donor rasters. A flat donor version
-            // may contain edits using its own operation input.
             if has_historical_retouch(&revision.graph, count) {
                 return Err(review(
                     "a historical donor cannot depend on another historical donor or pinned texture recovery",

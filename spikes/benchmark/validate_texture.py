@@ -91,7 +91,6 @@ def measurement(original, edited, target, locked, case):
     assert active.any() and locked.any()
     a, b = linear(original), linear(edited)
     ya, yb = luma(a), luma(b)
-    # Exposure-normalized texture helps keep the fine-detail scores comparable across lights.
     ea, eb = np.log2(np.maximum(ya, .006)), np.log2(np.maximum(yb, .006))
     near_a, near_b = low(ea, 1), low(eb, 1)
     next_a, next_b = low(ea, 3), low(eb, 3)
@@ -108,7 +107,6 @@ def measurement(original, edited, target, locked, case):
         band = 4*values[1:-1,1:-1]-values[:-2,1:-1]-values[2:,1:-1]-values[1:-1,:-2]-values[1:-1,2:]
         return float(np.abs(band)[active[1:-1,1:-1]].mean())
     changed = np.any(original != edited, axis=-1)
-    # Compare chromaticity at the original luminance to separate color drift from exposure.
     chromaticity = b * (np.maximum(ya, .00001)/np.maximum(yb, .00001))[..., None]
     ab = (lab(chromaticity) - lab(a))[..., 1:]
     result = {
@@ -233,7 +231,6 @@ def contact(out, labels):
             width, height = first.size
         sizes = dict(context=(width, height), detail=(min(272, width), min(228, height)))
         for mode, (w,h) in sizes.items():
-            # Keep the selected detail at 1:1. The full native PNGs carry the rest of the ROI.
             view = Image.new("RGB", (4*w + 18, h+28), "#222222")
             for i, (label, path) in enumerate(zip(("Original", "R7", "R17", "Current"), images)):
                 with Image.open(path) as image:

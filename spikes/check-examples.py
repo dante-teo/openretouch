@@ -20,7 +20,6 @@ def cancelled(signum, frame):
 
 
 def invoke(args, directory, env):
-    # Defer cancellation during launch until we own the new process group.
     pending = []
     previous = signal.signal(signal.SIGTERM, lambda sig, _: pending.append(sig))
     try:
@@ -86,8 +85,6 @@ def selection(directory, photo, binary, env):
 
 
 
-# Change a successful receipt while leaving the real edit ID usable. This makes
-# an example that accepts the wrong operation render evidence and fail the test.
 RECEIPT_PROXY = """#!/usr/bin/env python3
 import json
 import os

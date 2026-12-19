@@ -25,7 +25,7 @@ pub struct DetectBlemishes {
     pub roi: Option<PixelRegion>,
     #[schemars(range(min = 2, max = 32))]
     pub max_radius: u32,
-    /// Minimum local Oklab contrast. Candidate scores are heuristic.
+    #[schemars(description = "Minimum local Oklab contrast. Candidate scores are heuristic.")]
     #[schemars(range(min = 0.003, max = 0.2))]
     pub threshold: f32,
     #[schemars(range(min = 1, max = 200))]
@@ -119,7 +119,6 @@ pub struct BlemishRepair {
 pub(super) fn id(value: &[u8]) -> Uuid {
     let mut bytes = [0; 16];
     bytes.copy_from_slice(&blake3::hash(value).as_bytes()[..16]);
-    // UUID v8 accommodates content-derived identifiers.
     bytes[6] = (bytes[6] & 0x0f) | 0x80;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
     Uuid::from_bytes(bytes)
@@ -213,7 +212,6 @@ fn select(
                         let mut inner = [0.0; 8];
                         let half = (r / 2).max(1);
                         for (i, (vx, vy)) in RING.into_iter().enumerate() {
-                            // Round diagonal samples away from the center, including at radius 2.
                             let offset = |v: i32| (v * half + v.signum() * 5) / 10;
                             let p = sample(
                                 (x as i32 + offset(vx)) as u32,

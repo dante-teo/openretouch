@@ -584,7 +584,6 @@ impl Cell {
     }
 }
 
-// Connect nearby marked tiles but keep each finding small enough for practical native inspection.
 struct Observations {
     cells: BTreeMap<(ReviewIssue, ReviewAssessment, u32, u32), Cell>,
     stride: u32,
@@ -784,8 +783,6 @@ pub(super) fn scan(review: &OperationReview<'_>, intent: Option<IntentMasks<'_>>
         .as_ref()
         .and_then(|i| i.expected.as_ref())
         .and_then(|mask| mask.bounds);
-    // R4 skin and frequency operations render only the target support on the source grid.
-    // Compare the expected mask too, including parts lying entirely outside that support.
     let area = if matches!(&review.op.adjustment, Adjustment::Retouch { .. }) {
         expected_bounds.map_or(patch.area, |expected| patch.area.union(expected))
     } else {
@@ -1532,7 +1529,6 @@ fn texture_check(samples: &mut Observations, frame: &Frame, x: u32, y: u32) {
     let luma = |p| adjustment::luminance(rgb(p));
     let old = texture_amplitude(x, y, |x, y| luma(frame.input_at(x, y)));
     let new = texture_amplitude(x, y, |x, y| luma(frame.output_at(x, y)));
-    // R7's mean absolute four-neighbor Laplacian, divided by four.
     if old > 0.008 && new < old * 0.72 {
         samples.record(
             TextureLoss,
@@ -1651,7 +1647,6 @@ impl Alignment {
         if baseline[0].hypot(baseline[1]) < 0.035 || edited[0].hypot(edited[1]) < 0.022 {
             return;
         }
-        // Gradients remove first-order color offsets. Compare the same native texture to translations.
         let mut n = 0;
         for dy in -SHIFT_RADIUS..=SHIFT_RADIUS {
             for dx in -SHIFT_RADIUS..=SHIFT_RADIUS {
@@ -1773,7 +1768,7 @@ mod tests {
             pixels: vec![[0.0, 0.0, 0.0, 1.0]; 9],
         };
         let mut values = vec![0.0; 25];
-        values[11] = 1.0; // (1, 2), skipped by the centered stride-two grid.
+        values[11] = 1.0;
         output.pixels[3] = [0.4, 0.0, 0.0, 1.0];
         let frame = Frame {
             input,

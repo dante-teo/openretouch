@@ -40,7 +40,6 @@ fn floating_bounds(
             }
         }
     } else {
-        // Projective extrema lie at the corners. Sample the whole perimeter for radial mappings.
         let left = area.x;
         let right = area.x + area.width;
         let top = area.y;
@@ -287,8 +286,6 @@ pub(super) fn comparison(
                 project.open_development(&photo, raw).map(drop)
             })
     };
-    // The scan validated the source and dependencies through the reviewed operation.
-    // The final panel can also depend on subsequent edits.
     let later_ready = review.verify_dependencies(
         item.input_stage + 1..revision.graph.operations.len(),
         &[],
@@ -822,7 +819,6 @@ pub(super) fn trial_comparison(
                 mapping: if warped { None } else { Some(mapping) },
             }
         };
-        // Full previews and native crops use the same source-oriented mapping metadata.
         left_map.revision_id = accepted.id;
         right_map.revision_id = proposed.id;
         let left_warped = before_final.deformation_key.is_some();

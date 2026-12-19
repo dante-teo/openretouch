@@ -17,7 +17,7 @@ use super::{
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct FixedFrequency {
-    /// Source pixels. Choose a scale just above the texture to retain.
+    #[schemars(description = "Source pixels. Choose a scale just above the texture to retain.")]
     #[schemars(range(min = 1, max = 64))]
     pub radius: u32,
     #[serde(default)]
@@ -26,10 +26,12 @@ pub struct FixedFrequency {
     #[serde(default = "one")]
     #[schemars(range(min = 0.0, max = 2.0))]
     pub texture: f32,
-    /// Even low-frequency luminance while preserving the base color ratios.
+    #[schemars(
+        description = "Even low-frequency luminance while preserving the base color ratios."
+    )]
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub luminance_only: bool,
-    /// Low-frequency correction in Oklab coordinates.
+    #[schemars(description = "Low-frequency correction in Oklab coordinates.")]
     #[serde(default)]
     pub low_oklab: [f32; 3],
 }
@@ -66,15 +68,21 @@ pub enum SkinCorrection {
         settings: super::Harmonization,
     },
     ChromaMatch {
-        /// May be supplied by the enclosing compound edit's reference_mask.
+        #[schemars(
+            description = "May be supplied by the enclosing compound edit's reference_mask."
+        )]
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reference: Option<SkinReference>,
         #[serde(default = "chroma_limit")]
         limit: f32,
     },
-    /// Compress localized specular highlights while retaining skin color and detail.
+    #[schemars(
+        description = "Compress localized specular highlights while retaining skin color and detail."
+    )]
     GlareReduce {
-        /// Reviewed coverage of nearby skin under the same light, clear of reflections.
+        #[schemars(
+            description = "Reviewed coverage of nearby skin under the same light, clear of reflections."
+        )]
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reference_mask: Option<Uuid>,
     },
@@ -202,7 +210,6 @@ pub(super) fn dodge_burn(
         })
     };
     let size = (input.width, input.height);
-    // Tracks exposure in stops, composited by opacity to avoid adding EV at every dab.
     let mut ink = vec![if strokes.is_empty() { 1.0 } else { 0.0 }; patch.area.len()];
     for stroke in strokes.iter().filter(|s| s.active()) {
         let Some(area) = stroke.area(size).and_then(|a| a.intersection(patch.area)) else {
@@ -247,7 +254,6 @@ pub(super) fn eligible_samples<T>(
     };
     let samples: Vec<_> = collect(stride).collect();
     if samples.len() < minimum && stride > 1 {
-        // Count exactly before rejecting a sparse sample missed by subsampling.
         collect(1).take(60_000).collect()
     } else {
         samples
@@ -433,8 +439,6 @@ pub(super) fn skin(
     Ok(())
 }
 
-// Multiscale edge-aware separation. The original luminance guides every pass
-// and zero-coverage or transparent neighbors cannot bleed into the low band.
 pub(super) fn low_band(
     input: &Raster,
     coverage: &Coverage,
@@ -559,7 +563,6 @@ pub(super) fn frequency_edit(
                         from_oklab(std::array::from_fn(|c| base_lab[c] + settings.low_oklab[c]));
                 }
                 let original = rgb(*p);
-                // The high band is the signed residual. The delta form keeps the neutral case bit-exact.
                 let result = std::array::from_fn(|c| {
                     original[c]
                         + (corrected[c] - base[c])

@@ -89,7 +89,6 @@ pub(crate) fn run(
     } else {
         0
     };
-    // The NMKD worker keeps one input raster, one output band and a bounded set of tile tensors.
     const WORKER_SCRATCH: u64 = 768 * 1024 * 1024;
     project.check_render_bytes(
         (owned_bytes + u64::from(source.0) * 16)
@@ -153,7 +152,6 @@ pub(crate) fn run(
         ));
     }
     let mut output = BufReader::new(output);
-    // Reuse the regular resize buffer and stream one AI row at a time.
     let mut pixels: Vec<Pixel> = if let Some(base) = base {
         crate::delivery::resample(
             project,

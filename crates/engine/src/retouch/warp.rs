@@ -25,7 +25,9 @@ pub enum LiquifyMode {
 pub struct LiquifyStroke {
     pub mode: LiquifyMode,
     pub stroke: Stroke,
-    /// A single-point push can use an explicit forward vector in source pixels.
+    #[schemars(
+        description = "A single-point push can use an explicit forward vector in source pixels."
+    )]
     pub vector: Option<[f32; 2]>,
     #[serde(default = "falloff")]
     #[schemars(range(min = 0.5, max = 4.0))]

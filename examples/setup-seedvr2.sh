@@ -1,5 +1,4 @@
 #!/bin/sh
-# Install the optional Quality backend outside the OpenRetouch checkout.
 set -eu
 root=${OPENRETOUCH_SEEDVR2_DIR:-"$HOME/.local/share/openretouch/seedvr2"}
 revision=f7362118d67db1045f4374428a0f5c814c7d0b7a

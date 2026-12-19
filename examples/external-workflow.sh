@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Exercise a PNG round trip with ImageMagick as one optional external tool.
 set -euo pipefail
 if [[ $# != 3 ]]; then
   echo "Usage: $0 PHOTO NEW_DIRECTORY X,Y,WIDTH,HEIGHT" >&2

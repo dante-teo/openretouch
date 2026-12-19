@@ -14,7 +14,9 @@ pub struct BrushPoint {
     #[serde(default = "one")]
     #[schemars(range(min = 0.0, max = 1.0))]
     pub pressure: f32,
-    /// Optional local radius in source pixels, bounded by the brush radius.
+    #[schemars(
+        description = "Optional local radius in source pixels, bounded by the brush radius."
+    )]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 0.5, max = 8.0))]
     pub radius: Option<f32>,

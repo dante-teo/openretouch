@@ -12,8 +12,10 @@ use crate::{
 
 use super::{Area, Coverage, Patch, RetouchView, invalid, one, pixel, rgb, smooth, with_rgb};
 
-/// Restore detail from the input of an operation in an immutable revision of this photo.
 #[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Eq, Serialize)]
+#[schemars(
+    description = "Restore detail from the input of an operation in an immutable revision of this photo."
+)]
 #[serde(deny_unknown_fields)]
 pub struct TextureSource {
     pub revision: Uuid,
@@ -23,11 +25,15 @@ pub struct TextureSource {
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TextureRefinement {
-    /// Native pixels. Omit to size the separation from the target and image.
+    #[schemars(
+        description = "Native pixels. Omit to size the separation from the target and image."
+    )]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 1, max = 64))]
     pub separation_radius: Option<u32>,
-    /// Native pixels. Must be greater than an explicitly specified separation radius.
+    #[schemars(
+        description = "Native pixels. Must be greater than an explicitly specified separation radius."
+    )]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 2, max = 192))]
     pub smoothing_radius: Option<u32>,
@@ -54,11 +60,11 @@ pub struct TextureRefinement {
     #[serde(default = "edge_protection")]
     #[schemars(range(min = 0.0, max = 1.0))]
     pub edge_protection: f32,
-    /// Additional inward transition width in native pixels.
+    #[schemars(description = "Additional inward transition width in native pixels.")]
     #[serde(default = "transition")]
     #[schemars(range(min = 0, max = 32))]
     pub transition: u32,
-    /// Optional explicit low-band color correction. Units are Oklab.
+    #[schemars(description = "Optional explicit low-band color correction. Units are Oklab.")]
     #[serde(default)]
     pub low_oklab: [f32; 3],
 }
@@ -248,7 +254,6 @@ pub(super) fn check_source(
 struct Guide {
     lab: [f32; 3],
     coverage: f32,
-    // Length of the unbroken path to the left, up, right and down.
     reach: [u32; 4],
     edge: f32,
     luminance: f32,
@@ -371,8 +376,6 @@ fn decompose(
 }
 
 fn detail_gate(detail: f32, fine: f32, tone: f32) -> f32 {
-    // A one-pixel spike is weak evidence for recoverable texture. Prefer energy that
-    // survives the first pass and roll off larger marks rather than boosting them.
     let detail = detail.abs();
     let noise_floor = 0.003 + 0.012 * (1.0 - smooth(tone / 0.24));
     let coherent = (detail - fine.abs()).max(0.0);
@@ -426,7 +429,6 @@ impl Tuning<'_> {
         let reject_mark = 1.0 - 0.85 * smooth((high.abs() - 0.075) / 0.17);
         let reliable = detail_gate(high, fine, l);
         let tone_weight = w * edge * light * structure * reject_mark;
-        // In narrow passages and on stronger texture use the nearer low band.
         let extent = smooth((reach + 1) as f32 / self.scales.smoothing as f32);
         let broad_mix = extent * (1.0 - 0.6 * reliable);
         let broad_target = middle_y + (broad_y - middle_y) * broad_mix;
@@ -441,7 +443,6 @@ impl Tuning<'_> {
             let donor_high = (donor.guide[i].luminance - donor_y) / donor_y;
             let donor_fine = (donor.guide[i].luminance - luminance(donor.fine[i])) / donor_y;
             let gate = detail_gate(donor_high, donor_fine, donor.guide[i].lab[0]);
-            // Add missing detail of the same sign, without reversing an existing edge.
             let missing = if high * donor_high >= 0.0 {
                 donor_high.signum() * (donor_high.abs() - high.abs()).max(0.0)
             } else {

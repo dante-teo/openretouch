@@ -336,7 +336,6 @@ impl ProjectFile {
             let lock = Self::read(&self.path)?;
             lock.lock()?;
             let stamp = Stamp::new(lock.metadata()?)?;
-            // The writer can replace the inode while another process waits for its lock.
             if stamp != Stamp::new(fs::symlink_metadata(&self.path)?)? {
                 continue;
             }

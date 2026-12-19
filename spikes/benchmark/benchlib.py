@@ -34,8 +34,6 @@ CASES["mask-rear-face-rejection"] = {
     "expected": "Return mask_needs_review without creating a mask.",
 }
 
-# The original case definitions are also inputs to the pinned R7/R17
-# comparison scripts. Only current qualification uses these authored updates.
 CURRENT_CASES = CASES.copy()
 for name, recipe in json.loads((HERE / "core-recipes.json").read_text()).items():
     CURRENT_CASES[name] = CASES[name] | recipe
@@ -72,7 +70,6 @@ def verify_fixture(directory, name, fetch, record=None):
                             record["original"]], check=True, timeout=180)
             if sha(downloaded) != record["sha256"]:
                 raise ValueError(f"Download SHA-256 differs for {name}")
-            # Exclusive install. Concurrent fetchers cannot replace a verified original.
             try:
                 path.hardlink_to(downloaded)
             except FileExistsError:
@@ -187,7 +184,6 @@ def timing_history(cases, name):
     case = cases[name]
     predecessors = case.get("timing_predecessors")
     if predecessors is None:
-        # Legacy reports preserve execution order in the numbered CLI receipts.
         order = []
         for other, record in cases.items():
             if record["source"] != case["source"]:
@@ -208,8 +204,6 @@ def timing_history(cases, name):
             return None
         references = previous.get("references", {})
         refinement = references.get("refinement", CASES.get(predecessor, {}).get("refinement"))
-        # Revision IDs vary across runs. Their presence identifies probes
-        # that rendered and populated the stage cache before this case.
         probes = ("semantic_adjustment_revision" in references,
                   "semantic_protection_revision" in references)
         history.append((predecessor, previous["fingerprint"], refinement, probes))
@@ -225,8 +219,6 @@ def completed_case(case):
 def compare(baseline, current, overrides):
     if baseline["protocol"] != current["protocol"]:
         raise ValueError("Benchmark result protocols differ")
-    # A new worker binary can be the optimization under test. Keep its identity in
-    # each run, but compare performance on the same models and native libraries.
     old_conditions = baseline["environment"]["timing_conditions"]
     new_conditions = current["environment"]["timing_conditions"]
     shared = {key for key in old_conditions.keys() | new_conditions.keys() if key not in {"raw", "vision"}}

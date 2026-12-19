@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Run from the repository root. Performance owns its worker settings.
 set -euo pipefail
 suite=${1:-fast}
 if (($#)); then shift; fi

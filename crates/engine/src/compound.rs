@@ -23,12 +23,16 @@ use crate::{
 #[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct CompoundRequest {
-    /// Atomic by default. Partial mode skips failed steps and retains successful ones.
+    #[schemars(
+        description = "Atomic by default. Partial mode skips failed steps and retains successful ones."
+    )]
     #[serde(default)]
     pub mode: CompoundMode,
     #[schemars(length(min = 1, max = 200))]
     pub targets: Vec<CompoundTarget>,
-    /// Applied independently to every target before its photo-specific steps.
+    #[schemars(
+        description = "Applied independently to every target before its photo-specific steps."
+    )]
     #[serde(default)]
     #[schemars(length(max = 200))]
     pub steps: Vec<CompoundStep>,
@@ -45,9 +49,9 @@ pub enum CompoundMode {
 #[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct CompoundTarget {
-    /// Photo UUID or short ID. Each photo may occur only once.
+    #[schemars(description = "Photo UUID or short ID. Each photo may occur only once.")]
     pub photo: String,
-    /// Current revision UUID required for this photo.
+    #[schemars(description = "Current revision UUID required for this photo.")]
     pub expect_revision: Uuid,
     #[serde(default)]
     #[schemars(length(max = 200))]
@@ -57,22 +61,32 @@ pub struct CompoundTarget {
 #[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum CompoundStep {
-    /// Resolve in the accepted revision's source grid. The optional stage defaults to 0.
+    #[schemars(
+        description = "Resolve in the accepted revision's source grid. The optional stage defaults to 0."
+    )]
     Selection {
         name: String,
-        /// Optionally save this selection under a unique name for later requests on this photo.
+        #[schemars(
+            description = "Optionally save this selection under a unique name for later requests on this photo."
+        )]
         save_as: Option<String>,
         definition: CompoundSelectionDefinition,
         stage: Option<usize>,
     },
-    /// Apply a typed add, update, move or remove to the working graph.
+    #[schemars(description = "Apply a typed add, update, move or remove to the working graph.")]
     Edit {
-        /// An optional label for the operation result, unique within this photo.
+        #[schemars(
+            description = "An optional label for the operation result, unique within this photo."
+        )]
         name: Option<String>,
         edit: Box<Edit<OperationReference>>,
-        /// Use saved masks or earlier selection results on a photographic or retouch adjustment.
+        #[schemars(
+            description = "Use saved masks or earlier selection results on a photographic or retouch adjustment."
+        )]
         masks: Option<LocalMask<MaskReference>>,
-        /// Region reference for a new glare_reduce or chroma_match adjustment.
+        #[schemars(
+            description = "Region reference for a new glare_reduce or chroma_match adjustment."
+        )]
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reference_mask: Option<MaskReference>,
     },
@@ -108,7 +122,7 @@ impl CompoundStep {
 #[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct StepReference {
-    /// Name of an earlier successful step on the same photo.
+    #[schemars(description = "Name of an earlier successful step on the same photo.")]
     pub result: String,
 }
 
@@ -131,16 +145,16 @@ pub enum MaskReference {
 #[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SelectionReference {
-    /// Exact saved selection name on the target photo.
+    #[schemars(description = "Exact saved selection name on the target photo.")]
     pub name: String,
 }
 
 #[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RoleRegion {
-    /// Explicitly bound subject role on this photo.
+    #[schemars(description = "Explicitly bound subject role on this photo.")]
     pub role: String,
-    /// Region with a verified mask binding.
+    #[schemars(description = "Region with a verified mask binding.")]
     pub region: Region,
 }
 
@@ -690,7 +704,6 @@ impl Project {
         &self,
         input: &CompoundRequest,
     ) -> HashMap<(Uuid, usize), PreparedShape> {
-        // Most requests just edit operations. Avoid an extra database lookup for those.
         let has_shapes = match input.steps.first() {
             Some(step) => independent_shape(step),
             None => input
@@ -703,11 +716,8 @@ impl Project {
             return HashMap::new();
         }
         let Ok(targets) = checked_targets(&self.db, input) else {
-            // Recheck revisions and any concurrent receipt in the main transaction.
             return HashMap::new();
         };
-        // Limit speculative writes in large compound requests. Further steps
-        // take the ordinary path inside the transaction.
         let mut remaining = 512 * 1024 * 1024_u64;
         let mut prepared = HashMap::new();
         for (photo, target) in targets {
@@ -782,15 +792,12 @@ impl Project {
                 .and_then(|mut file| hash_file(&mut file).ok())
                 .is_some_and(|digest| expected.to_hex().as_str() == digest)
         });
-        // A newly written asset can be verified against the exact compressed
-        // stream emitted by the trusted encoder. Other assets need the logical check.
         if !exact_compressed_match {
             verify_asset(self, mask)?;
         }
         Ok(Some(selection))
     }
 
-    /// Apply ordered photo edits with required revision guards and one receipt.
     pub fn apply_compound(
         &self,
         input: CompoundRequest,

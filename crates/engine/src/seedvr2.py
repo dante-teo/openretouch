@@ -16,7 +16,6 @@ for name in (dit, "ema_vae_fp16.safetensors"):
         sys.exit(f"Missing SeedVR2 weights at {weights / name}")
 
 if sys.platform == "darwin":
-    # Keep memory limits enabled on machines with shared GPU memory.
     os.environ.setdefault("PYTORCH_MPS_HIGH_WATERMARK_RATIO", "1.7")
     os.environ.setdefault("PYTORCH_MPS_LOW_WATERMARK_RATIO", "1.4")
 
@@ -32,7 +31,6 @@ elif torch.cuda.is_available():
 elif os.environ.get("OPENRETOUCH_REQUIRE_GPU") == "1":
     sys.exit("Quality needs a CUDA-enabled PyTorch installation and a compatible GPU")
 else:
-    # safetensors requires "cpu" instead of the runner's indexed "cpu:0".
     device_args = ["--dit_offload_device", "cpu", "--vae_offload_device", "cpu"]
 
 src = source.with_suffix(".png")
@@ -44,7 +42,6 @@ np.divide(rgba[:, :, :3], alpha, out=rgb, where=alpha > 0)
 Image.fromarray((rgb.clip(0, 1) * 255).round().astype("uint8")).save(src)
 del rgb
 
-# Run in this worker so cancelling the export also stops inference.
 sys.path.insert(0, str(root))
 sys.argv = [
     str(root / "inference_cli.py"), str(src), "--output", str(dst),
@@ -59,7 +56,6 @@ except SystemExit as exc:
     if exc.code:
         raise
 
-# Correct model rounding and scale coverage independently of generated RGB.
 with Image.open(dst) as result:
     image = result.convert("RGB").resize((tw, th), Image.Resampling.LANCZOS)
 coverage = Image.fromarray(alpha[:, :, 0]).resize((tw, th), Image.Resampling.BILINEAR)

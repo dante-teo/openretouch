@@ -115,9 +115,9 @@ pub struct ImportExternal {
     pub preparation: Uuid,
     pub path: PathBuf,
     pub label: Option<String>,
-    /// The candidate content rectangle, in oriented input pixels.
+    #[schemars(description = "The candidate content rectangle, in oriented input pixels.")]
     pub content: Option<PixelRegion>,
-    /// Where to place the candidate content on the prepared stage grid.
+    #[schemars(description = "Where to place the candidate content on the prepared stage grid.")]
     pub placement: Option<PixelRegion>,
 }
 
@@ -140,7 +140,9 @@ pub struct ExternalPreparation {
     pub masks: Option<LocalMask>,
     pub candidates: Vec<ExternalCandidate>,
     pub(crate) pinned_input: ExternalAsset,
-    /// Stage identities reissued for equivalent content during an operation migration.
+    #[schemars(
+        description = "Stage identities reissued for equivalent content during an operation migration."
+    )]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) stage_binding: Option<ExternalStageBinding>,
 }

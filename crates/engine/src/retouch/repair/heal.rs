@@ -1,7 +1,5 @@
 use super::*;
 
-// Fit a gentle affine color correction to visible boundary pairs. A second pass
-// downweights outliers such as fine texture or an isolated mark on the boundary.
 fn boundary_plane(samples: &[(Point, [f32; 3])], origin: Point, scale: f64) -> [[f32; 3]; 3] {
     let mut coefficients = [[0.0; 3]; 3];
     for pass in 0..2 {
@@ -168,9 +166,6 @@ pub(super) fn screened_heal(
         return Err(IncompatibleBoundary);
     }
 
-    // In correction space the donor gradient cancels out. The boundary holds the
-    // destination-minus-donor difference, so the solve transports donor detail
-    // while matching the destination RGB at the edge of the effective domain.
     let screen = (2.0 / radius.max(2.0).powi(2)) as f32;
     let mut correction = vec![[0.0; 3]; area.len()];
     for &i in active {

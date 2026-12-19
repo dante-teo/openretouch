@@ -13,7 +13,7 @@ use super::{Retouch, Stroke, check_dependencies, invalid, make_patch, review, su
 #[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExposureRepair {
-    /// The semantic liquify operation immediately before this repair.
+    #[schemars(description = "The semantic liquify operation immediately before this repair.")]
     pub reshape: Uuid,
     pub strokes: Vec<Stroke>,
     pub masks: LocalMask,

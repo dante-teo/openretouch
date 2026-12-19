@@ -69,7 +69,7 @@ pub enum FlyawayContext {
 pub struct StrandPoint {
     #[serde(flatten)]
     pub point: Point,
-    /// Estimated or manually specified diameter in native pixels.
+    #[schemars(description = "Estimated or manually specified diameter in native pixels.")]
     #[schemars(range(min = 1.0, max = 14.0))]
     pub width: f32,
 }
@@ -167,7 +167,6 @@ fn bounds(path: &[StrandPoint], size: (u32, u32)) -> Result<PixelRegion> {
 }
 
 fn radius(width: f32) -> f32 {
-    // A one-pixel skirt gives partially covered fringe pixels room to blend.
     width * 0.5 + 1.0
 }
 

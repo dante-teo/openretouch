@@ -116,8 +116,6 @@ fn predict(
                 mismatch = mismatch.max((u - v).abs());
             }
         }
-        // Reward continuation of the same signed edge on both sides. On a smooth
-        // surface the shortest crossing closest to the strand normal wins.
         if mismatch > 0.12 || (lightness > 0.07 && aligned < 0.02) {
             continue;
         }
@@ -222,7 +220,6 @@ pub(in crate::retouch) fn reconstruct(
                 })
             })
             .collect();
-        // Publish a complete correction only when every requested sample has support.
         if plan.iter().any(|(_, _, p)| p.is_none()) {
             patch.repair_issues.push(RepairIssue {
                 stroke_id: stroke.id,

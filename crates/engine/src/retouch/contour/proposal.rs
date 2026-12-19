@@ -168,8 +168,6 @@ impl Project {
             for row in -2..=24 {
                 let along = f64::from(row) / 20.0;
                 let guess = if request.region == ReshapeRegion::Face {
-                    // Hair can cover a cheek entirely in the person silhouette.
-                    // Use the installed face mesh to seed the same native edge search.
                     anatomy
                         .outline
                         .iter()

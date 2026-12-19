@@ -88,8 +88,6 @@ fn pose_prompt(body: &[landmarks::Landmark], margins: &[f32]) -> Option<Prompt> 
     };
     let mut prompt = auto_box(body.iter().filter(|p| visible(p)).map(|p| [p.x, p.y]), 0.25)?;
     let [l, t, r, b] = prompt.bounds?;
-    // A nearly full-frame box can make the decoder prefer the surrounding
-    // backdrop. Add independent anchors within the body and clear background.
     if (r - l) * (b - t) < 0.8 {
         return Some(prompt);
     }
@@ -160,8 +158,6 @@ fn semantic_prompts(values: &[f32], existing: &[&Prompt]) -> Vec<Prompt> {
             }
             i += 1;
         }
-        // A coherent region of hair, skin or clothing can rescue an instance missed by
-        // pose detection. Treat it as evidence to review because it can be a fragment.
         if pending.len() >= 950
             && overlaps * 3 < pending.len()
             && let Some(p) = auto_box(

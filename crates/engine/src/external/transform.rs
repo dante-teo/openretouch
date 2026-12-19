@@ -8,8 +8,10 @@ use super::invalid;
 
 type XY = [f64; 2];
 
-/// Maps content-local candidate pixel coordinates to placement-local stage pixels.
 #[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[schemars(
+    description = "Maps content-local candidate pixel coordinates to placement-local stage pixels."
+)]
 #[serde(deny_unknown_fields)]
 pub struct PatchTransform {
     pub matrix: [[f64; 3]; 2],
@@ -142,7 +144,6 @@ pub(super) fn resample(
     let (inverse, sx, sy) =
         resampling_parameters((input.width, input.height), matrix, width, height)?;
     let [[a, b, c], [d, e, f]] = inverse.matrix;
-    // Preserve exact samples for grid-aligned placement and crop shifts.
     let integer =
         a == 1.0 && e == 1.0 && b == 0.0 && d == 0.0 && c.fract() == 0.0 && f.fract() == 0.0;
     if inverse == PatchTransform::IDENTITY && (input.width, input.height) == (width, height) {
@@ -196,7 +197,6 @@ pub(super) fn resample(
                     }
                 }
                 if mass > 0.0 && sum[3] > 1e-6 {
-                    // Work in premultiplied project color. Keep extended RGB and normalize alpha independently.
                     let alpha = (sum[3] / mass).clamp(0.0, 1.0);
                     *out = sum.map(|v| v * (alpha / sum[3]));
                     out[3] = alpha;

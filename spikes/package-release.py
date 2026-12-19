@@ -34,7 +34,6 @@ def tracked_support_files():
 def copy_support_files(names, staging):
     for name in sorted(names):
         source = ROOT / name
-        # A tracked path may have been replaced by a directory or a local symlink.
         if source.resolve(strict=True) != source or not source.is_file():
             raise ValueError(f"expected a regular support file: {name}")
         destination = staging / name

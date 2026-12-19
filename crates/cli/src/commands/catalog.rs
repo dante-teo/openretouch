@@ -7,13 +7,13 @@ use crate::protocol::{Response, read_json};
 
 #[derive(Subcommand)]
 pub(super) enum ProjectCommand {
-    /// Create a new JSON project. Its parent directory must exist.
+    #[command(about = "Create a new JSON project. Its parent directory must exist")]
     Create,
-    /// Report the project format version and photo count.
+    #[command(about = "Report the project format version and photo count")]
     Info,
-    /// Check saved edit history and the contents of imported photos.
+    #[command(about = "Check saved edit history and the contents of imported photos")]
     Validate,
-    /// Write one embedded asset to an explicit destination.
+    #[command(about = "Write one embedded asset to an explicit destination")]
     ExtractAsset { asset: PathBuf, output: PathBuf },
 }
 
@@ -71,25 +71,27 @@ pub(super) enum Field {
 
 #[derive(Args, Clone)]
 pub(super) struct Paging {
-    /// Maximum items in this page (1–200).
+    #[arg(help = "Maximum items in this page (1–200)")]
     #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u32).range(1..=200))]
     pub(super) limit: u32,
-    /// Number of matching items to skip (0–2147483647).
+    #[arg(help = "Number of matching items to skip (0–2147483647)")]
     #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u32).range(0..=2147483647))]
     pub(super) offset: u32,
 }
 
 #[derive(Subcommand)]
 pub(super) enum PhotosCommand {
-    /// Filter and page through the existing photo catalog using a JSON selection.
+    #[command(about = "Filter and page through the existing photo catalog using a JSON selection")]
     Select {
         input: PathBuf,
         #[command(flatten)]
         paging: Paging,
     },
-    /// Set a photo's tags, groups and review status from JSON.
+    #[command(about = "Set a photo's tags, groups and review status from JSON")]
     Catalog { photo: String, input: PathBuf },
-    /// List photos with filters, sorting, pagination and optional field projection.
+    #[command(
+        about = "List photos with filters, sorting, pagination and optional field projection"
+    )]
     List {
         #[arg(long, value_parser = clap::value_parser!(u8).range(0..=5))]
         min_rating: Option<u8>,
@@ -99,17 +101,17 @@ pub(super) enum PhotosCommand {
         sort: SortArg,
         #[arg(long)]
         descending: bool,
-        /// Comma-separated photo fields to include.
+        #[arg(help = "Comma-separated photo fields to include")]
         #[arg(long, value_enum, value_delimiter = ',')]
         fields: Vec<Field>,
         #[command(flatten)]
         paging: Paging,
     },
-    /// Show source metadata and revision IDs for a photo.
+    #[command(about = "Show source metadata and revision IDs for a photo")]
     Show { photo: String },
-    /// Update the path to a moved original with the same contents.
+    #[command(about = "Update the path to a moved original with the same contents")]
     Relink { photo: String, path: PathBuf },
-    /// Assign an absolute rating (0–5), flag or both.
+    #[command(about = "Assign an absolute rating (0–5), flag or both")]
     Tag {
         photo: String,
         #[arg(long, value_parser = clap::value_parser!(u8).range(0..=5))]

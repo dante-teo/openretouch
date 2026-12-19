@@ -1,8 +1,6 @@
 #!/bin/sh
 set -eu
 
-# Usage: examples/batch-delivery.sh /path/to/new-job-directory PHOTO [PHOTO...]
-# Requires openretouch and jq on PATH. The job directory must not exist.
 work=$1
 shift
 test "$#" -gt 0

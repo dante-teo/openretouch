@@ -13,8 +13,10 @@ use super::{
     usable,
 };
 
-/// Fixed source-oriented points and continuous lines on the native edit grid.
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[schemars(
+    description = "Fixed source-oriented points and continuous lines on the native edit grid."
+)]
 #[serde(deny_unknown_fields)]
 pub struct WarpConstraints {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -49,7 +51,9 @@ impl WarpConstraints {
 
 #[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
 pub struct WarpRefinement {
-    /// Scale applied to the composed inverse displacement to keep it valid.
+    #[schemars(
+        description = "Scale applied to the composed inverse displacement to keep it valid."
+    )]
     pub field_scale: f32,
     pub unscaled_foldover_cells: u64,
     pub unscaled_out_of_bounds_samples: u64,
@@ -82,9 +86,13 @@ pub struct WarpRegion {
 #[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
 pub struct WarpStrokeMeasurement {
     pub stroke_id: uuid::Uuid,
-    /// Peak native-pixel inverse step before protection, after brush and artistic strength.
+    #[schemars(
+        description = "Peak native-pixel inverse step before protection, after brush and artistic strength."
+    )]
     pub requested_step_pixels: f32,
-    /// Peak inverse step after protection and before the final field scale.
+    #[schemars(
+        description = "Peak inverse step after protection and before the final field scale."
+    )]
     pub protected_step_pixels: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub control: Option<WarpControlMeasurement>,
@@ -94,7 +102,7 @@ pub struct WarpStrokeMeasurement {
 pub struct WarpControlMeasurement {
     pub source: Point,
     pub requested_destination: Point,
-    /// Forward position after all composed strokes and constraints.
+    #[schemars(description = "Forward position after all composed strokes and constraints.")]
     pub achieved_destination: Option<Point>,
     pub destination_error_pixels: Option<f64>,
 }
@@ -105,9 +113,6 @@ pub(super) fn falloff(value: f32) -> f32 {
 }
 
 fn brush_taper(t: f32, falloff: f32) -> f32 {
-    // Integrate a C1 slope with eased ends and a constant middle. The end
-    // derivatives vanish, and the transition spreads strain more uniformly
-    // than applying the falloff exponent inside a quintic smoothstep.
     const SHOULDER: f32 = 0.20;
     let distance = t.min(1.0 - t);
     let u = (distance / SHOULDER).min(1.0);
@@ -150,8 +155,6 @@ impl Pin {
 
 pub(super) struct Protection {
     pub weights: Vec<f32>,
-    /// Zero at all pixel centers that must remain fixed, including a
-    /// one-pixel collar where a subpixel anchor's bilinear samples lie.
     pub fixed: Coverage,
 }
 
@@ -208,8 +211,6 @@ pub(super) fn protection(
             }
         })
         .collect();
-    // Two-pass 8-neighbor chamfer distance. The coefficients conservatively
-    // underestimate Euclidean distance in every direction.
     let cost_axis = 0.923_879_5;
     let cost_diagonal = 1.306_562_9;
     for i in 0..distance.len() {
@@ -337,8 +338,6 @@ fn geometry(
             };
             let mut fold = false;
             let mut strain = false;
-            // The determinant of a bilinear map is affine in each cell.
-            // Its four corners bound it over the complete cell.
             for [ux, uy] in [diff(a, b), diff(c, d)] {
                 for [vx, vy] in [diff(a, c), diff(b, d)] {
                     let u = [1.0 + ux, uy];
@@ -347,7 +346,6 @@ fn geometry(
                     out.stats.min_jacobian = out.stats.min_jacobian.min(determinant);
                     out.stats.max_jacobian = out.stats.max_jacobian.max(determinant);
                     fold |= determinant <= 0.0 || !determinant.is_finite();
-                    // Singular values detect shear even when area is unchanged.
                     let uu = u[0] * u[0] + u[1] * u[1];
                     let vv = v[0] * v[0] + v[1] * v[1];
                     let uv = u[0] * v[0] + u[1] * v[1];
@@ -408,8 +406,6 @@ pub(super) fn qualify_field(
         });
     }
 
-    // Retest each candidate. A convex blend with identity does not in
-    // general preserve a Jacobian bound for arbitrary 2D transforms.
     let mut scale: f32 = (limit / proposed.stats.maximum_displacement).clamp(0.0, 1.0);
     for _ in 0..12 {
         let candidate = geometry(input, field, area, fixed, limit, scale);
@@ -434,9 +430,6 @@ pub(super) fn qualify_field(
     )))
 }
 
-/// A pixel cell may straddle the edge of a stroke rectangle. Keep
-/// neighboring rectangles in one solve and leave a zero sample between
-/// independent components.
 pub(super) fn add_region(regions: &mut Vec<Area>, mut area: Area, size: (u32, u32)) {
     let mut i = 0;
     while i < regions.len() {

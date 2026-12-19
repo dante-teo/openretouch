@@ -176,8 +176,6 @@ fn read_cached_region(directory: &Path, stage: &Stage, roi: PixelRegion) -> Opti
     let bottom = (roi.y + roi.height) as usize;
     let mut whole_hash = cache_hasher(stage);
     let stripes = match &header {
-        // A single digest covers the entire legacy file. A striped entry
-        // verifies only the intersecting stripes before supplying pixels.
         CacheHeader::Whole(_) => 0..layout.stripe_count(),
         CacheHeader::Stripes(_) => {
             let first = top / layout.rows_per_stripe;
@@ -487,8 +485,6 @@ fn render_passes<'a>(operations: &'a [Operation], stages: &[Stage]) -> Vec<Rende
             start = end;
             continue;
         }
-        // Plan the fused transform once. An intermediate stage inside this pass
-        // is a different raster, even if a historical render cached that prefix.
         if let Adjustment::Geometry { parameters, .. } = &operation.adjustment
             && parameters.can_fuse()
         {
@@ -533,8 +529,6 @@ fn render_passes<'a>(operations: &'a [Operation], stages: &[Stage]) -> Vec<Rende
     passes
 }
 
-// Keep stages that can coexist within the budget. Publishing an earlier
-// full-size stage only to evict it in the same render wastes an entire write.
 fn cache_start(stages: &[Stage], passes: &[RenderPass<'_>]) -> usize {
     let budget = resource::cache_limit().ok().flatten().unwrap_or(0);
     let mut remaining = budget;
@@ -826,7 +820,6 @@ impl Project {
         Ok((raster, mapping))
     }
 
-    /// Use the native trial renderer and visit every active operation, even with a warm cache.
     pub(crate) fn render_preflight(&self, photo: &Photo, revision: &Revision) -> Result<()> {
         let stages = stages(photo, &revision.graph)?;
         let passes = render_passes(&revision.graph.operations, &stages);
@@ -874,8 +867,6 @@ impl Project {
         let (start, mut raster) = match checkpoint {
             Some(checkpoint) => checkpoint,
             None => {
-                // At a hard dependency boundary, render the prefix in its
-                // original grid before extracting the requested footprint.
                 let prefix = &passes[..first];
                 let stage = &stages[prefix.last().map_or(0, |pass| pass.end)];
                 let area = windows[0];
@@ -959,7 +950,6 @@ impl Project {
         let (offset, mut raster) = match checkpoint {
             Some(checkpoint) => checkpoint,
             None => {
-                // Decoder and raster are live before the first adjustment runs.
                 self.check_render_pixels(photo.source.width, photo.source.height, 54)?;
                 let development = photo.development(revision.graph.raw_develop.as_ref());
                 let raster = self.read_photo_source(photo, source, development, |file| {

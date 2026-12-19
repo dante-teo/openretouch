@@ -133,8 +133,6 @@ impl Image {
             return Err(format!("invalid NMKD output {shape:?}").into());
         }
 
-        // Use the final image's sampling grid in every tile. The model sees
-        // overlapping context while each final pixel is written exactly once.
         let x_taps = self.x.model_taps(x);
         let y_taps = self.y.model_taps(y);
         let first_row = y_taps[0][0].0;
@@ -227,7 +225,6 @@ fn main() -> Result<()> {
     let mut source = vec![[0.0; 4]; count];
     BufReader::new(input).read_exact(bytemuck::cast_slice_mut(&mut source))?;
     ort::init_from(PathBuf::from(runtime))?.commit();
-    // The dynamically loaded runtime determines which providers are installed.
     let gpu = if cfg!(target_os = "macos") {
         let coreml = ep::CoreML::default()
             .with_model_format(ep::coreml::ModelFormat::MLProgram)

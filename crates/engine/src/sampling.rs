@@ -24,7 +24,9 @@ pub enum Mask {
     Polygon {
         points: Vec<Point>,
     },
-    /// Row-major coverage values on a normalized grid over the entire input.
+    #[schemars(
+        description = "Row-major coverage values on a normalized grid over the entire input."
+    )]
     Raster {
         width: u32,
         height: u32,
@@ -253,8 +255,6 @@ fn distribution(values: &mut [f32]) -> Distribution {
     }
     ranks.sort_unstable();
 
-    // Each selection leaves larger ranks in the remaining tail. Small populations can
-    // request the same rank for several quantiles, so retain the last selected value.
     let mut tail = values;
     let mut first_rank = 0;
     let mut last = 0.0;
@@ -354,7 +354,6 @@ struct MaskedSkinSamples {
 
 impl MaskedSkinSamples {
     fn push(&mut self, color: [f32; 3]) {
-        // Thin by eligible-pixel order so narrow or sparse coverage still supplies samples.
         if self.values.len() == MAX_MASKED_SKIN_SAMPLES {
             let mut index = 0;
             self.values.retain(|_| {
@@ -745,8 +744,6 @@ impl Project {
                 .clamp(-4.0, 4.0)
                 * settings.tone
         };
-        // The p05/p95 span is measured in stops around the sampled median.
-        // Suppress contrast estimates from nearly flat or degenerate swatches.
         let span = |d: &Distribution| (d.p95.max(0.002) / d.p05.max(0.002)).log2().max(0.0);
         let before = span(&subject.luminance);
         let after = span(&reference.luminance);
@@ -761,8 +758,6 @@ impl Project {
             range: settings.range,
             zone: settings.zone,
         };
-        // Normalized chromaticity keeps chromatic matching independent
-        // from the requested tone and contrast strengths.
         let chromaticity = |sample: &ColorStatistics| {
             let [l, a, b] = if matches!(sample.space, SampleSpace::Oklab) {
                 sample

@@ -113,13 +113,11 @@ def simulate(original, case, target, output):
     left, top, width, height = target
     weight = np.exp(-((x - left - width * .48) / (width * .23)) ** 4
                     - ((y - top - height * .45) / (height * .24)) ** 4)[..., None]
-    # Deterministic traditional edit with a known, confined target.
     soft = gaussian_filter(base, (.9, .9, 0))
     intentional = base if case.get("control") or case.get("repetitive") else base + weight * (
         (soft - base) * .65 + np.float32([.016, .012, .009]))
     if case.get("hair_refine"):
         lum = luma(base)
-        # Lift fine dark ridges only on the bright side of the hair boundary.
         envelope = gaussian_filter(lum, 1.35)
         fine = (envelope - lum).clip(0, .037)
         bright_context = np.clip((envelope - .23) / .20, 0, 1)
@@ -160,7 +158,6 @@ def alignment_metrics(actual, truth, case):
 def measurements(old, new, base, truth, support, hard, edit_weight, restoration):
     result = linear(new)
     output_luma, base_luma, reference_luma = luma(result), luma(base), luma(truth)
-    # Sample only the stable boundary band to avoid scoring purposeful edits as defects.
     ring = support & ~binary_erosion(support, iterations=8) & (edit_weight < .05)
     color = np.linalg.norm(lab(result) - lab(truth), axis=2)
     pixel_changed = np.any(old != new, axis=2)
@@ -280,7 +277,6 @@ def run_case(directory, label, case, binaries, fixtures, fetch):
         cmd.run("create", "project", "create")
         info, = cmd.run("import", "import", "--reference", source)
         photo = info["short_id"]
-        # Keep an existing accepted operation ahead of the patch.
         prior = cmd.run("prior", "op", "exposure", photo, "--ev", "-0.05")
         before = prior["id"]
         target_id = define_mask(cmd, photo, "target", (x + target[0], y + target[1], *target[2:]))
@@ -329,7 +325,6 @@ def run_case(directory, label, case, binaries, fixtures, fetch):
         definition = {"preparation": prep["id"], "candidate": candidate["id"], "expected_revision": before, "blend": blend}
         if variant == "pre-cleanup":
             definition["version"] = 2
-        # A failed proposal stays unapplied. The original-placement data above is still measured.
         if registration and registration["status"] in ("ambiguous", "insufficient_context"):
             event = next(e for e in cmd.events if e["phase"] == "register")
             data["engines"][variant] = {
@@ -431,9 +426,6 @@ def validate_case(case, engines, native_delta):
         checks["unchanged_qualification"] = current["status"] == reference["status"]
         checks["unchanged_alignment"] = error == reference["alignment"]
         if case.get("cast"):
-            # Excluding unsupported samples changes the robust color fit. Keep the
-            # pixel delta sub-8-bit and use an absolute boundary budget so near-zero
-            # reference errors do not magnify a difference below four 16-bit steps.
             checks["near_identical_pre_cleanup_output"] = (
                 native_delta["maximum_channel_delta_lsb"] <= 16
                 and native_delta["mean_channel_delta_lsb"] <= 1
@@ -490,7 +482,6 @@ def main():
         report["cases"][label] = result
         print(label, json.dumps({k: v.get("status", v.get("alignment")) for k, v in result.get("engines", {}).items()}
                                  or result), flush=True)
-    # Paths in CLI receipts are retained and the generated project files can be removed after review.
     save(args.output / "results.json", report)
     return int(any("unevaluated" in v or not all(v["acceptance"].values()) for v in report["cases"].values()))
 

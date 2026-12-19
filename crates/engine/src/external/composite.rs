@@ -221,7 +221,6 @@ impl Match {
             }
         }
         let samples: Vec<_> = bins.iter().flatten().copied().collect();
-        // A small isolated island cannot establish a reliable correction for the patch.
         if samples.len() < 48 || bins.iter().filter(|b| b.len() >= 12).count() < 2 {
             return Self::default();
         }
@@ -277,7 +276,6 @@ impl Match {
         let bias = (g.luminance - self.pivot * (g.exposure * c.exposure).exp_m1()) * c.luminance;
         let slope = (g.contrast * c.contrast).clamp(-0.32, 0.32).exp();
         let desired = (luma + (luma - self.pivot) * (slope - 1.0)) * exposure.exp() + bias;
-        // Taper increases near reference white and decreases near black. Preserve HDR headroom.
         let change = desired - luma;
         let limited = if change > 0.0 && luma < 1.0 {
             change.min((1.0 - luma).max(0.0) * 0.92)
@@ -409,8 +407,6 @@ pub(super) fn change_candidate(
         });
 }
 
-/// Two-band blend of the patch residual. Both bands use the declared support;
-/// the high band keeps a narrower transition around existing structures.
 pub(super) fn multiband(
     output: &mut Raster,
     source: &Raster,

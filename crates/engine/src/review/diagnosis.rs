@@ -18,7 +18,9 @@ pub enum ReviewEffectStatus {
 pub struct ReviewEffect {
     pub status: ReviewEffectStatus,
     pub requested_strength: f64,
-    /// Graph or renderer strength before spatial weights, protection, and tool-specific limits.
+    #[schemars(
+        description = "Graph or renderer strength before spatial weights, protection, and tool-specific limits."
+    )]
     pub effective_strength: f64,
     pub output_stage_key: String,
     pub sampled_effect: Option<ReviewSampledEffect>,
@@ -49,7 +51,9 @@ pub struct ReviewMasks {
 
 #[derive(Clone, Debug, JsonSchema, Serialize)]
 pub struct ReviewCorrection {
-    /// CLI subcommand and its supported flags, independent of project addressing.
+    #[schemars(
+        description = "CLI subcommand and its supported flags, independent of project addressing."
+    )]
     pub command: &'static str,
     pub parameters: Vec<&'static str>,
     pub purpose: &'static str,
@@ -434,7 +438,9 @@ pub(super) fn selection_problems(
 
 #[derive(Clone, Debug, JsonSchema, Serialize)]
 pub struct ReviewRecovery {
-    /// Pass this definition to external prepare to export the pinned final region.
+    #[schemars(
+        description = "Pass this definition to external prepare to export the pinned final region."
+    )]
     pub prepare: ExternalRequest,
 }
 
