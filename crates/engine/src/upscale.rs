@@ -41,22 +41,25 @@ pub(crate) fn run(
     let blend = global != 1. || options.upscale_regions.iter().any(|r| r.strength != 1.);
     let (mut command, label) = match mode {
         ExportUpscale::Quality => {
-            let root = std::env::var_os("OPENRETOUCH_SEEDVR2_DIR")
+            let root = std::env::var_os("OPENRETOUCH_KANDINSKY_DIR")
                 .map(PathBuf::from)
-                .filter(|p| p.join("inference_cli.py").is_file())
+                .filter(|p| p.join("model/model_index.json").is_file())
                 .ok_or_else(|| Error::new(ErrorCode::Inference,
-                    "Set OPENRETOUCH_SEEDVR2_DIR to the SeedVR2 checkout containing inference_cli.py"))?
+                    "Set OPENRETOUCH_KANDINSKY_DIR to the Kandinsky installation containing model/model_index.json"))?
                 .canonicalize()?;
             let python = root.join(".venv/bin/python");
             if !python.is_file() {
                 return Err(Error::new(
                     ErrorCode::Inference,
-                    "Install SeedVR2 dependencies in OPENRETOUCH_SEEDVR2_DIR/.venv",
+                    "Install Kandinsky dependencies in OPENRETOUCH_KANDINSKY_DIR/.venv",
                 ));
             }
             let mut cmd = Command::new(python);
-            cmd.args(["-I", "-c", include_str!("seedvr2.py")]).arg(root);
-            (cmd, "SeedVR2 3B")
+            cmd.args(["-I", "-c", include_str!("kandinsky.py")])
+                .arg(root.join("model"))
+                .arg(mode.factor(options.upscale_level).to_string())
+                .arg(options.upscale_creativity.unwrap_or(4).to_string());
+            (cmd, "Kandinsky ImageSR 2.0 Full 4B")
         }
         ExportUpscale::NmkdSuperscale8x => {
             let worker = if std::env::var_os("OPENRETOUCH_UPSCALE_WORKER").is_some() {

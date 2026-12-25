@@ -34,8 +34,17 @@ pub enum ExportUpscale {
     #[schemars(description = "NMKD Superscale 8× with a maximum output edge of 7,680 pixels.")]
     #[serde(rename = "nmkd_superscale_8x", alias = "fast")]
     NmkdSuperscale8x,
-    #[schemars(description = "SeedVR2 3B with the same fit and size limits.")]
+    #[schemars(description = "Kandinsky ImageSR 2.0 Full 4B, up to 7,680 pixels.")]
     Quality,
+}
+
+impl ExportUpscale {
+    pub(crate) fn factor(self, level: Option<u8>) -> u8 {
+        match self {
+            Self::Quality => level.unwrap_or(4),
+            Self::NmkdSuperscale8x => 8,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
@@ -70,7 +79,6 @@ impl UpscaleRegion {
 }
 
 const UPSCALE_MAX_EDGE: u32 = 7_680;
-const UPSCALE_NATIVE_SCALE: f64 = 8.0;
 
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
@@ -265,6 +273,8 @@ pub(crate) fn resize<'a>(
 ) -> Result<Cow<'a, Raster>> {
     let defaults = ExportResize::default();
     let upscale = options.upscale;
+    let factor = upscale.map(|mode| mode.factor(options.upscale_level));
+    let native_scale = f64::from(factor.unwrap_or(1));
     let settings = options.resize.as_ref().unwrap_or(&defaults);
     let mut window = Rect::image(raster.width, raster.height);
     let original = window;
@@ -281,10 +291,8 @@ pub(crate) fn resize<'a>(
         } else {
             horizontal.min(vertical)
         }
-    } else if upscale.is_some() {
-        UPSCALE_NATIVE_SCALE
     } else {
-        1.0
+        native_scale
     };
     if settings.mode == ResizeMode::Crop && scale > 1.0 && !allow_upscale {
         return Err(Error::argument(
@@ -302,7 +310,7 @@ pub(crate) fn resize<'a>(
     }
     if upscale.is_some() {
         scale = scale
-            .min(UPSCALE_NATIVE_SCALE)
+            .min(native_scale)
             .min(f64::from(UPSCALE_MAX_EDGE) / original.width.max(original.height));
     }
     let target = if settings.mode == ResizeMode::Crop {
@@ -320,12 +328,12 @@ pub(crate) fn resize<'a>(
         )
     };
     pipeline::check_size(target.0, target.1)?;
-    let scaled = if target == (raster.width, raster.height) && window == original {
-        raster
-    } else if let Some(mode) = upscale
-        && (options.upscale_strength.unwrap_or(1.) > 0.
-            || options.upscale_regions.iter().any(|r| r.strength > 0.))
-        && (target.0 > raster.width || target.1 > raster.height)
+    let enhance_at_source = factor == Some(1);
+    let use_ai = options.upscale_strength.unwrap_or(1.) > 0.
+        || options.upscale_regions.iter().any(|r| r.strength > 0.);
+    let scaled = if let Some(mode) = upscale
+        && use_ai
+        && (target.0 > raster.width || target.1 > raster.height || enhance_at_source)
     {
         Cow::Owned(crate::upscale::run(
             project,
@@ -335,6 +343,8 @@ pub(crate) fn resize<'a>(
             options,
             settings.filter,
         )?)
+    } else if target == (raster.width, raster.height) && window == original {
+        raster
     } else {
         Cow::Owned(resample(project, raster, window, target, settings.filter)?)
     };

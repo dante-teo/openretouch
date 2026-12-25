@@ -19,7 +19,7 @@ SUPPORT_FILES = (
     "examples/nmkd-upscale.md",
     "examples/upscale.md",
     "examples/upscale-editor.html",
-    "examples/setup-seedvr2.sh",
+    "examples/setup-kandinsky.sh",
     "spikes/vision/convert-nmkd.py",
 )
 

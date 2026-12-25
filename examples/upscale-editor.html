@@ -49,7 +49,19 @@ canvas {max-width:100%;max-height:72vh;touch-action:none;cursor:crosshair}
 </section>
 <aside>
 <h1>AI upscale</h1>
-<label>Mode<select id="mode"><option value="quality">Quality · SeedVR2</option><option value="fast">Fast · NMKD</option></select></label>
+<label>Mode<select id="mode"><option value="quality">Quality · Kandinsky ImageSR 2.0</option><option value="fast">Fast · NMKD</option></select></label>
+<div id="qualityOptions">
+<small>Full 4B · BF16</small>
+<label>Upscale level<select id="level">
+<option value="1">1× · Enhance only</option>
+<option value="2">2×</option>
+<option value="4" selected>4×</option>
+</select></label>
+<label class="line" for="creativity">Creativity <output id="creativityValue">4</output></label>
+<input id="creativity" type="range" min="0" max="8" step="1" value="4">
+<div class="line"><small>More faithful</small><small>More inventive</small></div>
+<hr>
+</div>
 <label class="line">Global strength <output id="amount"></output></label>
 <input id="global" aria-label="Global strength" type="range" value="60">
 <div class="line"><small>Natural</small><small>Full AI</small></div>
@@ -257,8 +269,14 @@ for(const id of ['local','soft','ellipse']) el(id).oninput=()=>{
   update();
 };
 for(const id of ['global','guides','view']) el(id).oninput=update;
+el('mode').onchange=()=>{el('qualityOptions').hidden=el('mode').value!=='quality'};
+el('creativity').oninput=()=>{el('creativityValue').value=el('creativity').value};
 el('save').onclick=()=>{
   const settings={upscale:el('mode').value,upscale_strength:fraction('global'),upscale_regions:regions};
+  if(settings.upscale==='quality'){
+    settings.upscale_level=Number(el('level').value);
+    settings.upscale_creativity=Number(el('creativity').value);
+  }
   const link=document.createElement('a');
   link.href=URL.createObjectURL(new Blob([JSON.stringify(settings,null,2)],{type:'application/json'}));
   link.download='upscale.json';

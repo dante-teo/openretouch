@@ -16,7 +16,7 @@ use self::{
     catalog::{PhotosCommand, ProjectCommand},
     delivery::{
         BatchCommand, CoordsCommand, ExportPresetsCommand, InspectCommand, JobsCommand, Output,
-        ProfileArg, Target, UpscaleArg, WatermarksCommand,
+        ProfileArg, Target, UpscaleArgs, WatermarksCommand,
     },
     editing::{
         HistoryCommand, OpCommand, PresetsCommand, RawCommand, ReferencesCommand, SamplesCommand,
@@ -201,12 +201,8 @@ enum Command {
         #[arg(help = "Reuse a saved export preset. The output extension must match its format")]
         #[arg(long, conflicts_with_all=["quality", "profile", "icc", "bits", "metadata", "metadata_fields", "metadata_tags", "gamut_compression"])]
         preset: Option<Uuid>,
-        #[arg(help = "Upscale with Fast (NMKD 8×) or Quality (SeedVR2 3B), up to 7,680 pixels")]
-        #[arg(long, value_enum)]
-        upscale: Option<UpscaleArg>,
-        #[arg(help = "AI contribution from 0 (ordinary resize) to 1 (full enhancement)")]
-        #[arg(long)]
-        upscale_strength: Option<f32>,
+        #[command(flatten)]
+        upscale: UpscaleArgs,
     },
     #[command(about = "Plan, inspect and run persistent recipe and delivery batches")]
     Batch {
@@ -339,16 +335,7 @@ pub(crate) fn run(cli: Cli) -> Result<Response> {
             settings,
             preset,
             upscale,
-            upscale_strength,
-        } => delivery::export(
-            &context,
-            target,
-            output,
-            settings,
-            preset,
-            upscale,
-            upscale_strength,
-        ),
+        } => delivery::export(&context, target, output, settings, preset, upscale),
         Command::ExportPresets { command } => delivery::export_presets(&context, command),
         Command::Watermarks { command } => delivery::watermarks(&context, command),
         Command::Batch { command } => delivery::batch(&context, command),

@@ -12,10 +12,52 @@ use crate::protocol::{Response, read_json};
 use crate::receipts;
 
 #[derive(Clone, Copy, ValueEnum)]
-pub(super) enum UpscaleArg {
+enum UpscaleArg {
     #[value(alias = "nmkd-superscale-8x")]
     Fast,
     Quality,
+}
+
+#[derive(Args)]
+pub(super) struct UpscaleArgs {
+    #[arg(
+        help = "Upscale with Fast (NMKD 8×) or Quality (Kandinsky ImageSR 2.0 Full 4B), up to 7,680 pixels"
+    )]
+    #[arg(long, value_enum)]
+    upscale: Option<UpscaleArg>,
+    #[arg(help = "AI contribution from 0 (ordinary resize) to 1 (full enhancement)")]
+    #[arg(long)]
+    upscale_strength: Option<f32>,
+    #[arg(
+        long,
+        alias = "creativity",
+        help = "Quality detail generation, 0–8 (default 4)"
+    )]
+    upscale_creativity: Option<u8>,
+    #[arg(
+        long,
+        alias = "upscale-factor",
+        help = "Quality scale, 1 (enhance), 2 or 4 (default 4)"
+    )]
+    upscale_level: Option<u8>,
+}
+
+impl UpscaleArgs {
+    fn apply_to(self, options: &mut ExportOptions) {
+        if let Some(mode) = self.upscale {
+            options.upscale = Some(match mode {
+                UpscaleArg::Quality => ExportUpscale::Quality,
+                UpscaleArg::Fast => {
+                    options.upscale_level = None;
+                    options.upscale_creativity = None;
+                    ExportUpscale::NmkdSuperscale8x
+                }
+            });
+        }
+        options.upscale_level = self.upscale_level.or(options.upscale_level);
+        options.upscale_creativity = self.upscale_creativity.or(options.upscale_creativity);
+        options.upscale_strength = self.upscale_strength.or(options.upscale_strength);
+    }
 }
 
 #[derive(Args)]
@@ -681,8 +723,7 @@ pub(super) fn export(
     output: Output,
     settings: Option<PathBuf>,
     preset: Option<Uuid>,
-    upscale: Option<UpscaleArg>,
-    upscale_strength: Option<f32>,
+    args: UpscaleArgs,
 ) -> Result<Response> {
     let request = context.request;
     let mut project = context.open()?;
@@ -701,14 +742,35 @@ pub(super) fn export(
         render.quality = preset.quality;
         render.options = preset.options;
     }
-    if upscale_strength.is_some() {
-        render.options.upscale_strength = upscale_strength;
-    }
-    if let Some(mode) = upscale {
-        render.options.upscale = Some(match mode {
-            UpscaleArg::Quality => ExportUpscale::Quality,
-            UpscaleArg::Fast => ExportUpscale::NmkdSuperscale8x,
-        });
-    }
+    args.apply_to(&mut render.options);
     Ok(Response::Job(project.render(render, request)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fast_override_discards_only_inherited_quality_controls() {
+        for (level, creativity) in [(None, None), (Some(2), Some(0))] {
+            let mut options = ExportOptions {
+                upscale: Some(ExportUpscale::Quality),
+                upscale_level: Some(4),
+                upscale_creativity: Some(6),
+                upscale_strength: Some(0.5),
+                ..Default::default()
+            };
+            UpscaleArgs {
+                upscale: Some(UpscaleArg::Fast),
+                upscale_level: level,
+                upscale_creativity: creativity,
+                upscale_strength: None,
+            }
+            .apply_to(&mut options);
+            assert_eq!(options.upscale, Some(ExportUpscale::NmkdSuperscale8x));
+            assert_eq!(options.upscale_level, level);
+            assert_eq!(options.upscale_creativity, creativity);
+            assert_eq!(options.upscale_strength, Some(0.5));
+        }
+    }
 }

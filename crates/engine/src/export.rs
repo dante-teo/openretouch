@@ -133,6 +133,15 @@ pub struct ExportOptions {
     pub resize: Option<ExportResize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub upscale: Option<ExportUpscale>,
+    #[schemars(description = "Kandinsky creativity (Quality only, default 4).")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 0, max = 8))]
+    pub upscale_creativity: Option<u8>,
+    #[schemars(
+        description = "Quality only. 1 enhances at source resolution, 2 doubles, 4 quadruples (default)."
+    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upscale_level: Option<u8>,
     #[schemars(
         description = "AI fraction, default 1. Zero uses ordinary resampling at the same dimensions."
     )]
@@ -163,6 +172,21 @@ fn is_zero(value: &f32) -> bool {
 impl ExportOptions {
     pub(crate) fn validate(&self, format: OutputFormat) -> Result<()> {
         self.bits(format)?;
+        if (self.upscale_level.is_some() || self.upscale_creativity.is_some())
+            && self.upscale != Some(ExportUpscale::Quality)
+        {
+            return Err(Error::argument(
+                "upscale level and creativity require Quality mode",
+            ));
+        }
+        if self.upscale_creativity.is_some_and(|v| v > 8) {
+            return Err(Error::argument(
+                "upscale creativity must be between 0 and 8",
+            ));
+        }
+        if !matches!(self.upscale_level, None | Some(1 | 2 | 4)) {
+            return Err(Error::argument("upscale level must be 1, 2 or 4"));
+        }
         if self.upscale.is_none()
             && (self.upscale_strength.is_some() || !self.upscale_regions.is_empty())
         {
@@ -1262,6 +1286,29 @@ pub(crate) fn verify(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kandinsky_controls_require_quality_and_calibrated_values() {
+        let mut options = ExportOptions {
+            upscale: Some(ExportUpscale::Quality),
+            upscale_level: Some(1),
+            upscale_creativity: Some(8),
+            ..Default::default()
+        };
+        options.validate(OutputFormat::Png).unwrap();
+        options.upscale_level = Some(3);
+        assert!(options.validate(OutputFormat::Png).is_err());
+        options.upscale_level = None;
+        options.upscale_creativity = Some(9);
+        assert!(options.validate(OutputFormat::Png).is_err());
+        options.upscale_creativity = Some(0);
+        options.upscale = Some(ExportUpscale::NmkdSuperscale8x);
+        assert!(options.validate(OutputFormat::Png).is_err());
+        options.upscale = None;
+        options.upscale_creativity = None;
+        options.upscale_level = Some(2);
+        assert!(options.validate(OutputFormat::Png).is_err());
+    }
 
     #[test]
     fn builtin_icc_paths_preserve_in_gamut_color_and_map_high_chroma() {

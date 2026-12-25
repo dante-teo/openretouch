@@ -119,6 +119,7 @@ openretouch --project edit.json export "$photo_id" -o final.jpg
 
 | 想做什么 | 可试的示例 |
 | --- | --- |
+| 原尺寸增强或超分放大 | [高质量 · Kandinsky ImageSR 2.0 完整版 4B](examples/upscale.md) · [快速 · NMKD 8×](examples/nmkd-upscale.md) · [下载局部强度编辑器](examples/upscale-editor.html) |
 | RAW 显影与色彩校正 | [相机 RAW 显影](examples/visual-showcase.md#develop-a-camera-raw-to-a-new-revision) · [校正白平衡](examples/visual-showcase.md#correct-a-strong-color-cast) · [取样匹配参考色彩](examples/visual-showcase.md#match-color-to-a-reference) |
 | 控制局部调整的范围 | [局部换色](examples/visual-showcase.md#recolor-the-jacket) · [羽化蒙版与主体保护](examples/visual-showcase.md#feather-an-edit-and-protect-the-subject) · [一次提交蒙版和多步编辑](examples/selection-workflow.sh) |
 | 批量预检与肩颈压光 | [旋转软边选区、预检和原尺寸对比](examples/compound-portrait.zh-CN.md) |
@@ -126,7 +127,7 @@ openretouch --project edit.json export "$photo_id" -o final.jpg
 | 审阅后再确认修改 | [检测高光溢出并预演修正](examples/visual-showcase.md#preview-a-clipping-correction-before-accepting-it) · [带照片编号的联系表](examples/visual-showcase.md#build-a-labeled-contact-sheet) · [对比与撤销修订](examples/workflow.sh) |
 | 整组照片复用同一风格 | [对比三种风格强度](examples/visual-showcase.md#compare-three-strengths-of-one-style) · [保存和应用修图预设](examples/base-correction.sh) |
 | 接回外部工具的修改 | [导出局部、外部编辑、对比并合回补丁](examples/visual-showcase.md#round-trip-an-external-edit-as-a-patch) |
-| 生成交付文件 | [批量裁切、双水印和 16 位母版](examples/visual-showcase.md#deliver-five-versions-of-each-photo-in-one-batch) · [常规放大与 NMKD 超分对比](examples/visual-showcase.md#compare-regular-resizing-with-local-nmkd-upscaling) · [快速与高质量放大](examples/upscale.md) |
+| 生成交付文件 | [批量裁切、双水印和 16 位母版](examples/visual-showcase.md#deliver-five-versions-of-each-photo-in-one-batch) · [常规放大与 NMKD 超分对比](examples/visual-showcase.md#compare-regular-resizing-with-local-nmkd-upscaling) · [在相同尺寸下对比快速与高质量模式](examples/upscale.md#compare-two-exports) |
 | 运行本地主体分析 | [Apple 芯片 Mac 的视觉模型配置与验证](docs/development.md#apple-silicon-vision) |
 
 脚本和智能体可以用 `--json` 获取结构化结果和错误，用 `capabilities` 和 `schema` 查询能力与参数格式。在支持的编辑命令中，`--expect-revision` 可避免基于过期版本修改，`--request-id` 则允许安全重试支持该参数的写入操作。

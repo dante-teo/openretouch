@@ -980,7 +980,7 @@ fn upscale_modes_select_distinct_workers_and_preserve_existing_settings() {
     for (mode, key) in [
         ("fast", "OPENRETOUCH_UPSCALE_WORKER"),
         ("nmkd-superscale-8x", "OPENRETOUCH_UPSCALE_WORKER"),
-        ("quality", "OPENRETOUCH_SEEDVR2_DIR"),
+        ("quality", "OPENRETOUCH_KANDINSKY_DIR"),
     ] {
         for flag in ["--upscale", "--settings"] {
             let value = if flag == "--settings" {
@@ -992,10 +992,14 @@ fn upscale_modes_select_distinct_workers_and_preserve_existing_settings() {
             } else {
                 mode
             };
-            let result = command(&project)
-                .env("OPENRETOUCH_SEEDVR2_DIR", root)
+            let mut export = command(&project);
+            export.args(["export", photo, flag, value, "-o", as_path(&output)]);
+            if mode == "quality" && flag == "--upscale" {
+                export.args(["--upscale-level", "1"]);
+            }
+            let result = export
+                .env("OPENRETOUCH_KANDINSKY_DIR", root)
                 .env("OPENRETOUCH_UPSCALE_WORKER", root)
-                .args(["export", photo, flag, value, "-o", as_path(&output)])
                 .bounded_output()
                 .unwrap();
             let envelope = decode(result, 5);
@@ -1013,7 +1017,7 @@ fn upscale_modes_select_distinct_workers_and_preserve_existing_settings() {
 #[test]
 fn upscale_strength_and_regions_mix_linear_pixels() {
     use std::os::unix::fs::PermissionsExt;
-    for mode in ["quality", "fast"] {
+    for (mode, default_size, divisor) in [("quality", (16, 8), 4), ("fast", (32, 16), 1)] {
         let folder = tempfile::tempdir().unwrap();
         let root = folder.path();
         let project = root.join("session.json");
@@ -1041,12 +1045,15 @@ fn upscale_strength_and_regions_mix_linear_pixels() {
             ],
         );
         let plain = image::open(plain).unwrap().to_rgb8();
-        assert_eq!(plain.dimensions(), (32, 16));
+        assert_eq!(plain.dimensions(), default_size);
         assert_eq!(plain[(0, 0)].0, [255; 3]);
         fs::write(
             &worker,
             r#"#!/bin/sh
-if [ "$1" = "-I" ]; then shift 2; fi
+if [ "$1" = "-I" ]; then
+  [ "$5" = 2 ] && [ "$6" = 0 ] || exit 1
+  shift 4
+fi
 i=$(($7 * $8))
 while [ "$i" -gt 0 ]; do
   printf '\000\000\000\000\000\000\000\000\000\000\000\000\000\000\200\077'
@@ -1058,20 +1065,25 @@ done > "$4"
         fs::set_permissions(&worker, fs::Permissions::from_mode(0o700)).unwrap();
         fs::create_dir_all(root.join(".venv/bin")).unwrap();
         fs::copy(&worker, root.join(".venv/bin/python")).unwrap();
-        fs::write(root.join("inference_cli.py"), "").unwrap();
-        json_file(
-            &settings,
-            serde_json::json!({
-            "upscale":mode,"upscale_strength":1.0,
-            "upscale_regions":[
-            {"x":0,"y":0,"width":0.5,"height":1,"strength":0.2},
-            {"x":0.25,"y":0,"width":0.5,"height":1,"strength":0.6}
-            ]}),
-        );
+        fs::create_dir(root.join("model")).unwrap();
+        fs::write(root.join("model/model_index.json"), "{}").unwrap();
+        let mut options = serde_json::json!({
+            "upscale": mode,
+            "upscale_strength": 1.0,
+            "upscale_regions": [
+                {"x":0,"y":0,"width":0.5,"height":1,"strength":0.2},
+                {"x":0.25,"y":0,"width":0.5,"height":1,"strength":0.6}
+            ]
+        });
+        if mode == "quality" {
+            options["upscale_level"] = 2.into();
+            options["upscale_creativity"] = 8.into();
+        }
+        json_file(&settings, options);
         let output = root.join("mixed.png");
         let mut export = command(&project);
         export
-            .env("OPENRETOUCH_SEEDVR2_DIR", root)
+            .env("OPENRETOUCH_KANDINSKY_DIR", root)
             .env("OPENRETOUCH_UPSCALE_WORKER", &worker)
             .env("OPENRETOUCH_UPSCALE_RUNTIME", &worker)
             .env("OPENRETOUCH_UPSCALE_MODEL", &worker)
@@ -1085,14 +1097,14 @@ done > "$4"
                 "-o",
                 as_path(&output),
             ]);
+        if mode == "quality" {
+            export.args(["--upscale-creativity", "0"]);
+        }
         decode(export.bounded_output().unwrap(), 0);
         let pixels = image::open(&output).unwrap().to_rgb8();
         for (x, expected) in [(3, 231u8), (12, 170), (20, 170), (28, 124)] {
-            assert!(
-                pixels[(x, 8)][0].abs_diff(expected) <= 2,
-                "x={x}: {:?}",
-                pixels[(x, 8)]
-            );
+            let pixel = pixels[(x / divisor, 8 / divisor)];
+            assert!(pixel[0].abs_diff(expected) <= 2, "x={x}: {pixel:?}");
         }
         if mode == "fast" {
             use std::{

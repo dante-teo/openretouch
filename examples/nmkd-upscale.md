@@ -43,15 +43,15 @@ openretouch --project session.json export PHOTO_ID --upscale nmkd-superscale-8x 
 ## Protect skin or bring out fine detail
 
 1. Save [upscale-editor.html](upscale-editor.html) locally and open it in a browser. Load a reference photo with the same orientation and crop as the export. For RAW files, use a rendered PNG or JPEG.
-2. Select **Fast** for NMKD or **Quality** for SeedVR2. Start at 60% globally. Drag an ellipse around a face and try 20% strength with 20% feather. Choose **+ Draw** for another region, such as embroidered fabric at 80%. Clear **Ellipse** for rectangular areas. Select a region from the menu to move it or resize it with the bottom-right handle.
-3. Check coverage in **Strength map**. For an approximate blend preview, use **Add full AI export** with a matching 100% image from the selected mode. Hide outlines to inspect edges. The browser uses a 1,600-pixel working view and sRGB. Check the final export at 100% zoom for fine texture and color.
+2. Select **Fast** for NMKD or **Quality** for Kandinsky ImageSR 2.0 Full 4B. For Quality, choose the [upscale level and creativity](upscale.md#quality-controls) first. Start at 60% globally. Drag an ellipse around a face and try 20% strength with 20% feather. Choose **+ Draw** for another region, such as embroidered fabric at 80%. Clear **Ellipse** for rectangular areas. Select a region from the menu to move it or resize it with the bottom-right handle.
+3. Check coverage in **Strength map**. For an approximate blend preview, use **Add full AI export** with an export from the same mode at 100% global strength with no regions. For Quality, match the level and creativity too. Hide outlines to inspect edges. The browser uses a 1,600-pixel working view and sRGB. Check the final export at 100% zoom for fine texture and color.
 4. Click **Save export settings** and run the following command from the directory containing the downloaded file, using the path to your own project.
 
 ```sh
 openretouch --project session.json export PHOTO_ID --settings upscale.json -o portrait.png
 ```
 
-The page processes photos locally and saves a new settings file. To keep an existing resize, profile or watermark, copy the three upscale fields into your current settings. Opening a new reference clears the drawn regions.
+The page processes photos locally and saves a new settings file. To keep an existing resize, profile or watermark, copy all upscale fields into your current settings. Opening a new reference clears the drawn regions.
 
 For scripted edits, this example uses 20% on the left half and 60% elsewhere.
 
