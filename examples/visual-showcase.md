@@ -310,6 +310,8 @@ run review accept lower-exposure.json --verify
 
 ## Round-trip an external edit as a patch
 
+For a generated portrait that should keep its own resolution and lighting, use [Generative Portrait Restoration](../docs/portrait-restoration.md). The patch workflow below places the returned pixels back onto the original photo’s grid.
+
 Send a native-size crop to another image editor. In this example ImageMagick covers a bright yellow flower with nearby grass. You can also open `patch-input.png` in your editor of choice and save a same-size `patch-edited.png`. Bring the resulting PNG back as a candidate, compare it, and apply it as a feathered operation on the pinned revision. The project embeds the applied inputs and exposes the patch’s effective blend as evidence.
 
 ![The bright yellow flower at upper left disappears after an externally edited crop is applied back as a patch](../docs/images/external-round-trip.jpg)

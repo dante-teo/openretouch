@@ -111,6 +111,12 @@ Open `before-after.jpg` to see the original and edited revision side by side. `e
 
 Imports reference your originals by default. Use `import --copy` to embed a copy in the project file, or `photos relink PHOTO_ID NEW_PATH` if an original moves. Masks and external patch inputs are embedded in the project.
 
+### Correct a generated portrait
+
+If a generated portrait changes the eyelids, smile or jawline, [compare it with the original and preview local corrections](docs/portrait-restoration.md). Acceptance creates a separate photo at the generated image’s native size. You can undo the correction and keep working on either photo.
+
+Check that `openretouch external portrait --help` is available. Importing with `"portrait": true` switches the project to **format version 2**. Keep a separate copy before importing if you need to open the project in a version 1 editor.
+
 ### Check a patch or a running export
 
 Once you have a [patch definition](examples/visual-showcase.md#round-trip-an-external-edit-as-a-patch), `external apply patch-apply.json --review` saves the edit and prints paths to native-size PNGs. Each sheet shows the operation input, result and mask. For an **already applied** patch, use the first command below to inspect it without creating another revision.
@@ -138,6 +144,7 @@ Keep the original folder and open it with the OpenRetouch release that created i
 | Preflight batch edits and reduce glare | [Rotated soft ellipses, preflight, and native comparison (Chinese)](examples/compound-portrait.zh-CN.md) |
 | Reuse a look across a shoot | [Three style strengths](examples/visual-showcase.md#compare-three-strengths-of-one-style) · [Save and apply editing presets](examples/base-correction.sh) |
 | Bring in work from another editor | [Crop out, edit, compare, and patch back in](examples/visual-showcase.md#round-trip-an-external-edit-as-a-patch) |
+| Correct a generated portrait | [Review and restore facial geometry at candidate resolution](docs/portrait-restoration.md) |
 | Prepare final files | [Batch crops, dual watermarks, and 16-bit masters](examples/visual-showcase.md#deliver-five-versions-of-each-photo-in-one-batch) · [Regular versus NMKD upscaling](examples/visual-showcase.md#compare-regular-resizing-with-local-nmkd-upscaling) · [Compare Fast and Quality at the same size](examples/upscale.md#compare-two-exports) |
 | Run local subject analysis | [Apple Silicon vision setup and qualification](docs/development.md#apple-silicon-vision) |
 

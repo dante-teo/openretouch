@@ -16,7 +16,7 @@ use crate::{
     *,
 };
 
-pub(crate) const SCHEMA_VERSION: u32 = 1;
+pub(crate) const BASE_SCHEMA_VERSION: u32 = 1;
 pub(crate) const PHOTO_COLUMNS: &str = "id, short_id, name, source_path, mode, asset_hash, rating, flag, source_json, initial, current, raw_json";
 
 const SCHEMA: &[&str] = &[
@@ -189,6 +189,27 @@ pub(crate) fn visible_revision_in(
         ));
     }
     revision_in(db, photo, revision)
+}
+
+pub(crate) fn insert_photo(tx: &Connection, photo: &Photo) -> Result<()> {
+    let mode = match photo.mode {
+        ImportMode::Copy => "copy",
+        ImportMode::Reference => "reference",
+    };
+    tx.execute("INSERT INTO photos(id, short_id, name, source_path, mode, asset_hash, source_json, initial, current, raw_json)
+                VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?8,?9)", params![photo.id.to_string(), photo.short_id, photo.name,
+                    path_text(&photo.original_path)?, mode, photo.asset_hash, serde_json::to_string(&photo.source)?, photo.initial_revision.to_string(), photo.raw_baseline.as_ref().map(serde_json::to_string).transpose()?])?;
+    insert_revision(
+        tx,
+        &Revision {
+            id: photo.initial_revision,
+            photo_id: photo.id,
+            parent_id: None,
+            created_at: now(),
+            graph: Graph::default(),
+        },
+    )?;
+    Ok(())
 }
 
 fn insert_revision(db: &Connection, revision: &Revision) -> Result<()> {
@@ -501,7 +522,7 @@ impl Project {
                 return Ok(ProjectInfo {
                     id,
                     path,
-                    schema_version: SCHEMA_VERSION,
+                    schema_version: BASE_SCHEMA_VERSION,
                     photos: 0,
                 });
             }
@@ -513,7 +534,7 @@ impl Project {
         Ok(ProjectInfo {
             id,
             path,
-            schema_version: SCHEMA_VERSION,
+            schema_version: BASE_SCHEMA_VERSION,
             photos: 0,
         })
     }
@@ -626,7 +647,7 @@ impl Project {
                 .db
                 .query_row("SELECT id FROM project", [], |row| row_uuid(row, 0))?,
             path: self.file.path.clone(),
-            schema_version: SCHEMA_VERSION,
+            schema_version: project_file::required_version(&self.db)?,
             photos: self
                 .db
                 .query_row("SELECT COUNT(*) FROM photos", [], |row| {
@@ -760,23 +781,7 @@ impl Project {
             return Ok(photos);
         }
         for photo in &photos {
-            let mode = match photo.mode {
-                ImportMode::Copy => "copy",
-                ImportMode::Reference => "reference",
-            };
-            tx.execute("INSERT INTO photos(id, short_id, name, source_path, mode, asset_hash, source_json, initial, current, raw_json)
-                VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?8,?9)", params![photo.id.to_string(), photo.short_id, photo.name,
-                    path_text(&photo.original_path)?, mode, photo.asset_hash, serde_json::to_string(&photo.source)?, photo.initial_revision.to_string(), photo.raw_baseline.as_ref().map(serde_json::to_string).transpose()?])?;
-            insert_revision(
-                &tx,
-                &Revision {
-                    id: photo.initial_revision,
-                    photo_id: photo.id,
-                    parent_id: None,
-                    created_at: now(),
-                    graph: Graph::default(),
-                },
-            )?;
+            insert_photo(&tx, photo)?;
         }
         save_receipt(&tx, request, &key, &photos)?;
         self.commit(tx)?;
@@ -1335,7 +1340,7 @@ mod tests {
             ErrorCode::AlreadyExists
         );
         let review = Project::open_for_review(&root).unwrap();
-        assert_eq!(review.info().unwrap().schema_version, SCHEMA_VERSION);
+        assert_eq!(review.info().unwrap().schema_version, BASE_SCHEMA_VERSION);
         assert_eq!(
             review.photo(id).unwrap().current_revision,
             photos[0].initial_revision
@@ -1346,7 +1351,7 @@ mod tests {
         fs::rename(root, &moved).unwrap();
         let reopened = Project::open(&moved).unwrap();
         assert_eq!(reopened.info().unwrap().id, created.id);
-        assert_eq!(reopened.info().unwrap().schema_version, SCHEMA_VERSION);
+        assert_eq!(reopened.info().unwrap().schema_version, BASE_SCHEMA_VERSION);
         assert_eq!(reopened.jobs(0, 10).unwrap().total, 0);
         assert_eq!(
             reopened.photo(id).unwrap().current_revision,

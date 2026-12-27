@@ -4,7 +4,7 @@ use crate::color::Raster;
 
 use super::{Pair, PatchTransform, XY, luminance};
 
-pub(super) struct Grid {
+pub(in crate::external) struct Grid {
     pub width: usize,
     pub height: usize,
     pub luma: Vec<f32>,
@@ -12,7 +12,7 @@ pub(super) struct Grid {
 }
 
 impl Grid {
-    pub(super) fn sample(
+    pub(in crate::external) fn sample(
         raster: &Raster,
         stable: Option<&[f32]>,
         width: usize,
@@ -56,7 +56,7 @@ impl Grid {
         self.luma[y * self.width + x]
     }
 
-    fn bilinear(&self, [x, y]: XY) -> Option<f32> {
+    pub(in crate::external) fn bilinear(&self, [x, y]: XY) -> Option<f32> {
         let (x, y) = (x - 0.5, y - 0.5);
         if x < 0.0 || y < 0.0 || x >= (self.width - 1) as f64 || y >= (self.height - 1) as f64 {
             return None;
@@ -173,12 +173,12 @@ impl Template {
     }
 }
 
-pub(super) struct Matches {
+pub(in crate::external) struct Matches {
     pub pairs: Vec<Pair>,
     pub ambiguous: usize,
 }
 
-pub(super) fn matches(
+pub(in crate::external) fn matches(
     reference: &Grid,
     candidate: &Grid,
     features: &[XY],

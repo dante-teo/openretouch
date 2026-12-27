@@ -352,6 +352,10 @@ pub(super) enum ExternalCommand {
     },
     #[command(about = "Propose or inspect registration against the pinned input")]
     Align { definition: PathBuf },
+    #[command(about = "Preview source-guided facial geometry on a native portrait candidate")]
+    Portrait { definition: PathBuf },
+    #[command(about = "Create a separate native photo with the reviewed, undoable portrait warp")]
+    AcceptPortrait { preparation: Uuid, review: Uuid },
     #[command(
         about = "Apply or replace an external patch using a JSON definition and expected revision"
     )]
@@ -768,6 +772,19 @@ pub(super) fn external(context: &Context<'_>, command: ExternalCommand) -> Resul
                 .open()?
                 .decide_external(preparation, candidate, decision.into(), request)?,
         )),
+        ExternalCommand::Portrait { definition } => Ok(Response::PortraitReview(
+            context
+                .open()?
+                .preview_portrait(read_json(&definition)?, request)?,
+        )),
+        ExternalCommand::AcceptPortrait {
+            preparation,
+            review,
+        } => Ok(Response::Photo(context.open()?.accept_portrait(
+            preparation,
+            review,
+            request,
+        )?)),
         ExternalCommand::Align { definition } => Ok(Response::ExternalAlignment(
             context.open()?.align_external(read_json(&definition)?)?,
         )),

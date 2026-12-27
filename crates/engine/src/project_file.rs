@@ -16,8 +16,30 @@ use serde_json::Value;
 
 use crate::{
     Error, ErrorCode, Result, assets,
-    project::{SCHEMA_VERSION, sync_dir},
+    project::{BASE_SCHEMA_VERSION, sync_dir},
 };
+
+const PORTRAIT_SCHEMA_VERSION: u32 = 2;
+
+pub(crate) fn required_version(db: &Connection) -> Result<u32> {
+    let has_portraits: bool = db.query_row(
+        "SELECT EXISTS (
+            SELECT 1 FROM external_preparations
+            WHERE json_array_length(record, '$.portraits') > 0
+               OR EXISTS (
+                   SELECT 1 FROM json_each(record, '$.candidates') AS candidate
+                   WHERE json_extract(candidate.value, '$.original') IS NOT NULL
+               )
+        )",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(if has_portraits {
+        PORTRAIT_SCHEMA_VERSION
+    } else {
+        BASE_SCHEMA_VERSION
+    })
+}
 
 type Row = BTreeMap<String, Value>;
 type Tables = BTreeMap<String, Vec<Row>>;
@@ -156,7 +178,10 @@ fn load_tables(db: &Connection, mut tables: Tables) -> Result<()> {
 fn load(file: File, db: &Connection, root: &Path) -> Result<()> {
     let document: Document = serde_json::from_reader(BufReader::new(file))
         .map_err(|e| Error::invalid_project(format!("invalid OpenRetouch JSON: {e}")))?;
-    if document.version != SCHEMA_VERSION {
+    if !matches!(
+        document.version,
+        BASE_SCHEMA_VERSION | PORTRAIT_SCHEMA_VERSION
+    ) {
         return Err(Error::new(
             ErrorCode::Unsupported,
             format!("unsupported project format version {}", document.version),
@@ -201,7 +226,7 @@ fn stage(path: &Path, db: &Connection, root: &Path) -> Result<tempfile::NamedTem
         );
     }
     let document = Document {
-        version: SCHEMA_VERSION,
+        version: required_version(db)?,
         tables: save_tables(db)?,
         assets: material,
     };

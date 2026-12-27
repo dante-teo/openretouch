@@ -1,6 +1,7 @@
 mod alignment;
 mod composite;
 pub(crate) mod patch;
+mod portrait;
 pub(crate) mod store;
 mod transform;
 
@@ -14,6 +15,7 @@ use crate::{Error, ErrorCode, ExportOptions, LocalMask, Mapping, PixelRegion, Se
 
 pub use alignment::*;
 pub use composite::{PatchColorMatch, PatchComposite, PatchSeam};
+pub use portrait::*;
 pub use transform::PatchTransform;
 
 pub use patch::{
@@ -113,6 +115,9 @@ pub enum CandidateDecision {
 #[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ImportExternal {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[schemars(description = "Embed original candidate bytes for reversible portrait correction.")]
+    pub portrait: bool,
     pub preparation: Uuid,
     pub path: PathBuf,
     pub label: Option<String>,
@@ -124,6 +129,8 @@ pub struct ImportExternal {
 
 #[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
 pub struct ExternalCandidate {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original: Option<ExternalAsset>,
     pub id: Uuid,
     pub label: Option<String>,
     pub asset: ExternalAsset,
@@ -140,6 +147,8 @@ pub struct ExternalPreparation {
     pub manifest: ExternalManifest,
     pub masks: Option<LocalMask>,
     pub candidates: Vec<ExternalCandidate>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub portraits: Vec<PortraitReview>,
     pub(crate) pinned_input: ExternalAsset,
     #[schemars(
         description = "Stage identities reissued for equivalent content during an operation migration."
@@ -188,6 +197,8 @@ impl ExternalPreparation {
         .chain(self.manifest.masks.iter().map(|mask| &mask.asset))
         .chain(&self.manifest.references)
         .chain(self.candidates.iter().map(|candidate| &candidate.asset))
+        .chain(self.candidates.iter().filter_map(|c| c.original.as_ref()))
+        .chain(self.portraits.iter().map(|p| &p.sheet))
     }
 }
 

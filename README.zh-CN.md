@@ -111,6 +111,12 @@ openretouch --project edit.json export "$photo_id" -o final.jpg
 
 默认导入方式会引用原片路径。用 `import --copy` 可将原片副本嵌入项目文件。如果原片移动了，用 `photos relink PHOTO_ID NEW_PATH` 重新关联。蒙版和外部补丁的输入素材会嵌入项目。
 
+### 校正生成式修复的人像
+
+如果生成图改变了眼睛的开合、笑容或下颌线，可以[对照原片预览局部校正](docs/portrait-restoration.md)。确认后，项目会新增一张保留生成图原始尺寸的照片。校正可以撤销，原片的当前修订保持不变。
+
+先运行 `openretouch external portrait --help`，确认当前版本支持此功能。使用 `"portrait": true` 导入时，项目就会切换到**格式版本 2**。如果还需要用只支持格式版本 1 的旧版软件打开项目，请在导入前另存一份。
+
 ### 复查补丁或查看导出进度
 
 准备好[补丁定义文件](examples/visual-showcase.md#round-trip-an-external-edit-as-a-patch)后，`external apply patch-apply.json --review` 会先保存修改，再输出原尺寸 PNG 的路径。每张图从左到右依次显示这一步修改前、修改后的画面和蒙版。**已经合入的补丁**用下面第一条命令复查，不会新增修订。
@@ -140,6 +146,7 @@ openretouch --project edit.json batch show BATCH_ID --live
 | 审阅后再确认修改 | [检测高光溢出并预演修正](examples/visual-showcase.md#preview-a-clipping-correction-before-accepting-it) · [带照片编号的联系表](examples/visual-showcase.md#build-a-labeled-contact-sheet) · [对比与撤销修订](examples/workflow.sh) |
 | 整组照片复用同一风格 | [对比三种风格强度](examples/visual-showcase.md#compare-three-strengths-of-one-style) · [保存和应用修图预设](examples/base-correction.sh) |
 | 接回外部工具的修改 | [导出局部、外部编辑、对比并合回补丁](examples/visual-showcase.md#round-trip-an-external-edit-as-a-patch) |
+| 校正生成式修复的人像 | [对照原图校正五官，保留生成图的原生分辨率](docs/portrait-restoration.md) |
 | 生成交付文件 | [批量裁切、双水印和 16 位母版](examples/visual-showcase.md#deliver-five-versions-of-each-photo-in-one-batch) · [常规放大与 NMKD 超分对比](examples/visual-showcase.md#compare-regular-resizing-with-local-nmkd-upscaling) · [在相同尺寸下对比快速与高质量模式](examples/upscale.md#compare-two-exports) |
 | 运行本地主体分析 | [Apple 芯片 Mac 的视觉模型配置与验证](docs/development.md#apple-silicon-vision) |
 

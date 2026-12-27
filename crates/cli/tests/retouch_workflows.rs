@@ -2485,3 +2485,135 @@ fn revision_review_reserves_the_baseline_during_a_cold_render() {
         "{error}"
     );
 }
+
+#[test]
+fn portrait_review_preserves_native_candidate_and_undo() {
+    use serde_json::json;
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path();
+    let project = root.join("portrait.json");
+    let source = root.join("source.png");
+    let native = root.join("generated.png");
+    let request = root.join("request.json");
+    let cli = |args: &[&str]| ok(&project, args);
+    let external = |command: &str, data: Value| {
+        json_file(&request, data);
+        cli(&["external", command, as_path(&request)])
+    };
+    for (path, scale, offset, base) in [(&source, 1, 0., 190.), (&native, 2, 2., 230.)] {
+        image::RgbImage::from_fn(192 * scale, 160 * scale, |x, y| {
+            let x = (x as f32 + 0.5) / scale as f32;
+            let y = (y as f32 + 0.5) / scale as f32 - offset;
+            let mut v = base;
+            for cx in [55., 68., 81.] {
+                v -= 130. * (-((x - cx).powi(2) + (y - 60.).powi(2)) / 7.).exp();
+            }
+            image::Rgb([v as u8, v as u8, v as u8])
+        })
+        .save(path)
+        .unwrap();
+    }
+    cli(&["project", "create"]);
+    let photo = &cli(&["import", as_path(&source)])[0];
+    let prep = external("prepare", json!({"photo":photo["short_id"]}));
+    let id = as_str(&prep["id"]);
+    let version = || {
+        serde_json::from_slice::<Value>(&fs::read(&project).unwrap()).unwrap()["version"].clone()
+    };
+    assert_eq!(version(), 1);
+    let imported = external(
+        "import",
+        json!({"preparation":id,"path":native,"portrait":true}),
+    );
+    assert_eq!(version(), 2);
+    assert_eq!(cli(&["project", "info"])["schema_version"], 2);
+    fs::remove_file(&native).unwrap();
+    let preview = external(
+        "portrait",
+        json!({"preparation":id,"candidate":imported["id"],
+        "face":{"x":0,"y":0,"width":192,"height":160},
+        "mode":{"type":"original"},"landmarks":{"type":"manual","left_eye":[[55,60],[68,60],[81,60]],"lips":[[86,120],[101,120]]}}),
+    );
+    assert_eq!(preview["regions"][0]["status"], "corrected");
+    assert_eq!(preview["regions"][2]["status"], "insufficient_evidence");
+    let sheet = extract_asset(&project, as_str(&preview["sheet"]["path"]));
+    assert_eq!(image::image_dimensions(sheet).unwrap(), (1152, 388));
+    assert_eq!(
+        cli(&["photos", "show", as_str(&photo["short_id"])])["current_revision"],
+        photo["current_revision"]
+    );
+    let accepted = cli(&["external", "accept-portrait", id, as_str(&preview["id"])]);
+    assert_eq!(accepted["asset_hash"], imported["source_blake3"]);
+    assert_eq!(version(), 2);
+    let reopened = cli(&["external", "show", id]);
+    assert_eq!(reopened["portraits"][0]["accepted_photo"], accepted["id"]);
+    assert_eq!(reopened["candidates"][0]["asset"], imported["asset"]);
+    let result = as_str(&accepted["short_id"]);
+    let export = |name: &str| {
+        let path = root.join(name);
+        cli(&["export", result, "-o", as_path(&path)]);
+        image::open(path).unwrap().to_rgb16()
+    };
+    let corrected = export("corrected.png");
+    assert_eq!(corrected.dimensions(), (384, 320));
+    assert_eq!(
+        cli(&["history", "undo", result])["id"],
+        accepted["initial_revision"]
+    );
+    let before = export("before.png");
+    for (x, y, pixel) in corrected.enumerate_pixels() {
+        if !(92..180).contains(&x) || !(105..143).contains(&y) {
+            assert_eq!(pixel, before.get_pixel(x, y));
+        }
+    }
+    let peak = |im: &ImageBuffer<image::Rgb<u16>, Vec<u16>>| {
+        (110..135).min_by_key(|&y| im.get_pixel(136, y)[0]).unwrap()
+    };
+    assert!(peak(&corrected).abs_diff(120) < peak(&before).abs_diff(120));
+    assert_eq!(
+        cli(&["history", "redo", result])["id"],
+        accepted["current_revision"]
+    );
+    cli(&["project", "validate"]);
+}
+
+#[test]
+fn identical_large_portraits_keep_their_contours() {
+    use serde_json::json;
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path();
+    let project = root.join("same.json");
+    let source = root.join("edge.png");
+    let request = root.join("request.json");
+    image::RgbImage::from_fn(800, 800, |_, y| {
+        image::Rgb([if y < 305 { 0 } else { 255 }; 3])
+    })
+    .save(&source)
+    .unwrap();
+    let external = |command: &str, data: Value| {
+        json_file(&request, data);
+        ok(&project, &["external", command, as_path(&request)])
+    };
+    ok(&project, &["project", "create"]);
+    let photo = &ok(&project, &["import", as_path(&source)])[0];
+    let prep = external("prepare", json!({"photo":photo["short_id"]}));
+    let candidate = external(
+        "import",
+        json!({
+            "preparation":prep["id"], "path":source, "portrait":true
+        }),
+    );
+    let preview = external(
+        "portrait",
+        json!({
+            "preparation":prep["id"], "candidate":candidate["id"],
+            "face":{"x":0,"y":0,"width":800,"height":800},
+            "mode":{"type":"original"},
+            "landmarks":{"type":"manual","jaw":[[300,305],[400,305]]}
+        }),
+    );
+    let jaw = &preview["regions"][3];
+    assert_eq!(jaw["matched"], 2);
+    assert_eq!(jaw["status"], "aligned");
+    assert_eq!(jaw["strokes"], json!([]));
+}

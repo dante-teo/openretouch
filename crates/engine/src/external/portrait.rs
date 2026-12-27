@@ -1,0 +1,427 @@
+mod matching;
+
+use super::{
+    AlignmentMode, AlignmentStatus, ExternalAlignmentRequest, ExternalAsset, ExternalPreparation,
+    PatchTransform, invalid, store, transform,
+};
+use crate::{
+    Adjustment, Edit, Error, ExportOptions, ImportMode, LiquifyStroke, Operation, OutputFormat,
+    Photo, PixelRegion, Project, Rect, Result, Retouch, color::Raster, pipeline, project, resource,
+};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+type XY = [f64; 2];
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PortraitRequest {
+    pub preparation: Uuid,
+    pub candidate: Uuid,
+    #[schemars(
+        description = "Face review crop in placement-local source pixels, including margin."
+    )]
+    pub face: PixelRegion,
+    #[serde(default)]
+    pub mode: AlignmentMode,
+    pub landmarks: PortraitLandmarks,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PortraitLandmarks {
+    Vision {
+        analysis: Uuid,
+        subject: Uuid,
+    },
+    Manual {
+        #[serde(default)]
+        left_eye: Vec<XY>,
+        #[serde(default)]
+        right_eye: Vec<XY>,
+        #[serde(default)]
+        lips: Vec<XY>,
+        #[serde(default)]
+        jaw: Vec<XY>,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+pub struct PortraitRegion {
+    pub region: String,
+    pub attempted: usize,
+    pub matched: usize,
+    pub status: PortraitStatus,
+    pub strokes: Vec<LiquifyStroke>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PortraitStatus {
+    Corrected,
+    Aligned,
+    InsufficientEvidence,
+    ReviewAlignment,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+pub struct PortraitReview {
+    pub id: Uuid,
+    pub request: PortraitRequest,
+    pub alignment: AlignmentStatus,
+    pub transform: PatchTransform,
+    pub regions: Vec<PortraitRegion>,
+    pub sheet: ExternalAsset,
+    pub review_notes: Vec<String>,
+    pub accepted_photo: Option<Uuid>,
+}
+
+fn translate(x: f64, y: f64) -> PatchTransform {
+    PatchTransform {
+        matrix: [[1., 0., x], [0., 1., y]],
+    }
+}
+
+impl PortraitRequest {
+    fn points(
+        &self,
+        project: &Project,
+        prep: &ExternalPreparation,
+        placement: PixelRegion,
+    ) -> Result<[Vec<XY>; 4]> {
+        let groups = match &self.landmarks {
+            PortraitLandmarks::Manual {
+                left_eye,
+                right_eye,
+                lips,
+                jaw,
+            } => [
+                left_eye.clone(),
+                right_eye.clone(),
+                lips.clone(),
+                jaw.clone(),
+            ],
+            PortraitLandmarks::Vision { analysis, subject } => {
+                let data = project.vision_analysis(*analysis)?;
+                if data.photo_id != prep.manifest.photo_id
+                    || data.source_blake3 != prep.manifest.source_blake3
+                    || data.input.stage_key != prep.stage_key()
+                    || (data.width, data.height) != prep.manifest.stage_size
+                {
+                    return Err(invalid(
+                        "use vision landmarks from the prepared source stage",
+                    ));
+                }
+                let mesh = &data
+                    .subjects
+                    .iter()
+                    .find(|s| s.id == *subject && s.face_landmarks.len() == 478)
+                    .ok_or_else(|| invalid("select a single subject with an assigned face mesh"))?
+                    .face_landmarks;
+                let indices: [&[usize]; 4] = [
+                    &[33, 160, 159, 158, 133, 153, 145, 144],
+                    &[362, 385, 386, 387, 263, 373, 374, 380],
+                    &[
+                        61, 37, 0, 267, 291, 314, 17, 84, 78, 82, 13, 312, 308, 317, 14, 87,
+                    ],
+                    &[
+                        234, 93, 132, 58, 172, 136, 150, 149, 176, 148, 152, 377, 400, 378, 379,
+                        365, 397, 288, 361, 323, 454,
+                    ],
+                ];
+                indices.map(|ids| {
+                    ids.iter()
+                        .filter_map(|&i| {
+                            let p = &mesh[i];
+                            (p.visibility.unwrap_or(1.) >= 0.6 && p.presence.unwrap_or(1.) >= 0.6)
+                                .then_some([
+                                    p.x as f64 - placement.x as f64,
+                                    p.y as f64 - placement.y as f64,
+                                ])
+                        })
+                        .collect()
+                })
+            }
+        };
+        let f = self.face;
+        if groups.iter().map(Vec::len).sum::<usize>() > 128
+            || groups.iter().flatten().any(|&[x, y]| {
+                !(f.x as f64..(f.x + f.width) as f64).contains(&x)
+                    || !(f.y as f64..(f.y + f.height) as f64).contains(&y)
+            })
+        {
+            return Err(invalid(
+                "provide at most 128 source landmarks inside the face crop",
+            ));
+        }
+        Ok(groups)
+    }
+}
+
+fn correction(regions: &[PortraitRegion]) -> Result<Option<Adjustment>> {
+    let strokes: Vec<_> = regions
+        .iter()
+        .flat_map(|r| r.strokes.iter().cloned())
+        .collect();
+    if strokes.is_empty() {
+        return Ok(None);
+    }
+    let parameters = Retouch::Liquify {
+        strokes,
+        max_displacement: 64.,
+        anatomy: None,
+        constraints: None,
+    };
+    parameters.validate(None)?;
+    Ok(Some(Adjustment::Retouch {
+        parameters,
+        masks: None,
+        group: None,
+    }))
+}
+
+fn review_sheet(
+    source: Raster,
+    before: Raster,
+    after: Raster,
+    regions: &[PortraitRegion],
+) -> Result<Raster> {
+    const HEADER: u32 = 24;
+    const FOOTER: u32 = 44;
+    let (w, h) = (source.width, source.height);
+    let mut sheet = pipeline::canvas(w * 3, h + HEADER + FOOTER)?;
+    for (i, (label, raster)) in [("Source", source), ("Candidate", before), ("Result", after)]
+        .into_iter()
+        .enumerate()
+    {
+        pipeline::label(&mut sheet, label, i as u32 * w + 2, 8);
+        pipeline::blit(&mut sheet, &raster, i as u32 * w, HEADER);
+    }
+    for (index, region) in regions.iter().enumerate() {
+        let status = match region.status {
+            PortraitStatus::Corrected => "corrected",
+            PortraitStatus::InsufficientEvidence => "weak",
+            PortraitStatus::ReviewAlignment => "review",
+            PortraitStatus::Aligned => "aligned",
+        };
+        let x = (index % 2) as u32 * w * 3 / 2 + 2;
+        let y = h + HEADER + 8 + (index / 2) as u32 * 16;
+        pipeline::label(
+            &mut sheet,
+            &format!("{}  {status}", region.region.replace('_', " ")),
+            x,
+            y,
+        );
+    }
+    Ok(sheet)
+}
+
+impl Project {
+    pub fn preview_portrait(
+        &mut self,
+        request: PortraitRequest,
+        receipt: Option<&str>,
+    ) -> Result<PortraitReview> {
+        let key = project::signature("portrait", &request)?;
+        if let Some(saved) = project::receipt(&self.db, receipt, &key)? {
+            return Ok(saved);
+        }
+        let prep = self.external_preparation(request.preparation)?;
+        let candidate = store::candidate(&prep, request.candidate)?;
+        let original = candidate
+            .original
+            .as_ref()
+            .ok_or_else(|| invalid("import with portrait:true to retain the native file"))?;
+        store::verify(self, prep.id, original)?;
+        if prep.masks.is_some()
+            || candidate.content
+                != (PixelRegion {
+                    x: 0,
+                    y: 0,
+                    width: candidate.asset.width,
+                    height: candidate.asset.height,
+                })
+        {
+            return Err(invalid(
+                "portrait correction requires an unmasked preparation and full candidate content",
+            ));
+        }
+        let face = request.face;
+        let place = candidate.placement;
+        if !Rect::from(face).fits(Rect::image(place.width, place.height))
+            || face.width < 112
+            || face.height < 48
+            || face.width.max(face.height) > face.width.min(face.height) * 3
+        {
+            return Err(invalid(
+                "use a face crop of at least 112 by 48 pixels within the placement",
+            ));
+        }
+        let groups = request.points(self, &prep, place)?;
+        let alignment = self.align_external(ExternalAlignmentRequest {
+            preparation: prep.id,
+            candidate: candidate.id,
+            placement: None,
+            mode: request.mode.clone(),
+            stable_regions: vec![],
+            evidence: false,
+            overlay_opacity: 0.5,
+        })?;
+        let qualified = matches!(
+            alignment.status,
+            AlignmentStatus::Qualified
+                | AlignmentStatus::LocalInconsistency
+                | AlignmentStatus::UserSpecified
+        );
+        let matrix = if qualified {
+            alignment.proposals[0].transform
+        } else {
+            alignment.nominal_transform
+        };
+        let crop = prep.manifest.crop;
+        let area = |a: &ExternalAsset| u64::from(a.width) * u64::from(a.height);
+        resource::check_bytes(
+            32 * area(&prep.pinned_input) + 48 * area(&candidate.asset) + 80_000_000,
+        )?;
+        let source = pipeline::region(
+            &store::pixels(self, prep.id, &prep.pinned_input)?,
+            PixelRegion {
+                x: place.x - crop.x + face.x,
+                y: place.y - crop.y + face.y,
+                ..face
+            },
+        );
+        let mut image = store::pixels(self, prep.id, &candidate.asset)?;
+        let scale = (candidate.content.width as f64 / place.width as f64)
+            .max(1.)
+            .min(720. / face.width.max(face.height) as f64);
+        let w = (face.width as f64 * scale).round() as u32;
+        let h = (face.height as f64 * scale).round() as u32;
+        let zoom =
+            PatchTransform::scale(w as f64 / face.width as f64, h as f64 / face.height as f64);
+        let panel = translate(-(face.x as f64), -(face.y as f64)).then(zoom);
+        let view = matrix.then(panel);
+        let before = transform::resample(image.clone(), view, w, h)?;
+        let source = transform::resample(source, zoom, w, h)?;
+        let regions = matching::regions(&source, &before, face, panel, view, groups, qualified);
+        if let Some(adjustment) = correction(&regions)? {
+            let op = Operation {
+                id: Uuid::new_v4(),
+                enabled: true,
+                strength: 1.,
+                adjustment,
+                anchor: None,
+                preset: None,
+            };
+            resource::with_retained_bytes(32 * u64::from(w) * u64::from(h), || {
+                crate::retouch::apply(
+                    self,
+                    &self.photo(&prep.manifest.photo_id.to_string())?,
+                    &mut image,
+                    &op,
+                    1.,
+                    false,
+                )
+            })?;
+        }
+        let after = transform::resample(image, view, w, h)?;
+        let sheet = review_sheet(source, before, after, &regions)?;
+        let id = Uuid::new_v4();
+        let sheet = store::encode(
+            self,
+            prep.id,
+            &format!("portrait-{id}.png"),
+            &sheet,
+            OutputFormat::Png,
+            &ExportOptions {
+                bits: Some(8),
+                ..Default::default()
+            },
+            &Default::default(),
+        )?;
+        let review = PortraitReview {
+            id,
+            request,
+            alignment: alignment.status,
+            transform: matrix,
+            regions,
+            sheet,
+            review_notes: vec![
+                "Check pose, expression, occlusions and the face outline before accepting.".into(),
+                "Geometry cannot verify invented details such as teeth or jewelry.".into(),
+            ],
+            accepted_photo: None,
+        };
+        self.mutation(receipt, &key, |tx| {
+            let mut prepared = store::preparation_in(tx, prep.id)?;
+            prepared.portraits.push(review.clone());
+            store::save(tx, &prepared)?;
+            Ok(review)
+        })
+    }
+
+    pub fn accept_portrait(
+        &mut self,
+        preparation: Uuid,
+        id: Uuid,
+        receipt: Option<&str>,
+    ) -> Result<Photo> {
+        let key = project::signature("accept-portrait", &(preparation, id))?;
+        if let Some(saved) = project::receipt(&self.db, receipt, &key)? {
+            return Ok(saved);
+        }
+        let prep = self.external_preparation(preparation)?;
+        let review = prep
+            .portraits
+            .iter()
+            .find(|r| r.id == id)
+            .ok_or_else(|| invalid("unknown portrait review"))?;
+        let adjustment = correction(&review.regions)?
+            .ok_or_else(|| invalid("no supported correction to accept"))?;
+        let candidate = store::candidate(&prep, review.request.candidate)?;
+        let original = candidate
+            .original
+            .as_ref()
+            .ok_or_else(|| invalid("missing native candidate"))?;
+        store::verify(self, preparation, original)?;
+        store::verify(self, preparation, &review.sheet)?;
+        let mut photo = self.prepare_import(self.root.join(&original.path), ImportMode::Copy)?;
+        photo.name = format!(
+            "Portrait {}",
+            candidate.label.as_deref().unwrap_or("restoration")
+        );
+        if photo.asset_hash != candidate.source_blake3 {
+            return Err(Error::source_modified(
+                "portrait differs from reviewed input",
+            ));
+        }
+        self.mutation(receipt, &key, |tx| {
+            let mut prep = store::preparation_in(tx, preparation)?;
+            let review = prep
+                .portraits
+                .iter_mut()
+                .find(|r| r.id == id)
+                .ok_or_else(|| invalid("unknown portrait review"))?;
+            if let Some(photo) = review.accepted_photo {
+                return project::photo_in(tx, &photo.to_string());
+            }
+            project::insert_photo(tx, &photo)?;
+            let mut revision = project::revision_in(tx, photo.id, photo.initial_revision)?;
+            project::prepare_edit(
+                tx,
+                &photo,
+                &mut revision,
+                Edit::Add {
+                    adjustment,
+                    strength: 1.,
+                    index: None,
+                },
+            )?;
+            photo.current_revision = project::commit_revision(tx, revision)?.id;
+            review.accepted_photo = Some(photo.id);
+            store::save(tx, &prep)?;
+            Ok(photo)
+        })
+    }
+}

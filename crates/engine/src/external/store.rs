@@ -32,7 +32,7 @@ pub(super) fn preparation_in(db: &Connection, id: Uuid) -> Result<ExternalPrepar
     Ok(serde_json::from_str(&value)?)
 }
 
-fn save(db: &Connection, preparation: &ExternalPreparation) -> Result<()> {
+pub(super) fn save(db: &Connection, preparation: &ExternalPreparation) -> Result<()> {
     db.execute(
         "UPDATE external_preparations SET record=?2 WHERE id=?1",
         params![
@@ -226,7 +226,7 @@ pub(super) fn pixels(project: &Project, id: Uuid, record: &ExternalAsset) -> Res
     })
 }
 
-fn encode(
+pub(super) fn encode(
     project: &Project,
     id: Uuid,
     name: &str,
@@ -447,6 +447,7 @@ fn prepare_assets(
         stage_binding: None,
         masks: request.masks.clone(),
         candidates: vec![],
+        portraits: vec![],
     })
 }
 
@@ -554,7 +555,26 @@ impl Project {
             &format!("candidate-{id}.rgba32f"),
             &raster,
         )?;
+        let original = if request.portrait {
+            let mut copy = crate::storage::staging_file(&directory(self, preparation.id))?;
+            std::io::copy(&mut file, copy.as_file_mut())?;
+            let name = format!("portrait-{id}.image");
+            let record = observation(
+                preparation.id,
+                &name,
+                (raster.width, raster.height),
+                copy.as_file_mut(),
+            )?;
+            if record.blake3 != source_blake3 {
+                return Err(Error::source_modified("portrait changed during import"));
+            }
+            publish(copy, self, preparation.id, &name)?;
+            Some(record)
+        } else {
+            None
+        };
         let candidate = ExternalCandidate {
+            original,
             id,
             label: request.label,
             asset,
@@ -575,6 +595,9 @@ impl Project {
                 .is_ok_and(|prep| prep.candidates.iter().all(|c| c.id != id))
         {
             let _ = fs::remove_file(self.root.join(&candidate.asset.path));
+            if let Some(original) = &candidate.original {
+                let _ = fs::remove_file(self.root.join(&original.path));
+            }
         }
         result
     }

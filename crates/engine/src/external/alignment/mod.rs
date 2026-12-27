@@ -1,6 +1,6 @@
 mod evidence;
 mod fit;
-mod search;
+pub(super) mod search;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -88,7 +88,7 @@ fn half() -> f32 {
     0.5
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum AlignmentStatus {
     Qualified,
@@ -177,13 +177,13 @@ pub struct ExternalAlignment {
 }
 
 #[derive(Clone, Copy)]
-struct Pair {
-    candidate: XY,
-    reference: XY,
-    score: Option<f32>,
+pub(super) struct Pair {
+    pub(super) candidate: XY,
+    pub(super) reference: XY,
+    pub(super) score: Option<f32>,
 }
 
-fn distance([x, y]: XY, [u, v]: XY) -> f64 {
+pub(super) fn distance([x, y]: XY, [u, v]: XY) -> f64 {
     (x - u).hypot(y - v)
 }
 

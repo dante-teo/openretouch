@@ -201,6 +201,33 @@ OPENRETOUCH_MEMORY_MIB=0 OPENRETOUCH_UPSCALE_WORKER=/dev/null \
 cargo test --locked -p openretouch --features e2e -- --test-threads=4
 ```
 
+### Portrait matching and project compatibility
+
+[Portrait review](portrait-restoration.md) saves evidence before acceptance.
+Keep the following invariants when changing matching or persistence.
+
+- Resample the source and candidate to the same panel dimensions before
+  comparing edges. Different filtering paths can create a false displacement
+  on identical inputs. The original face crop limits the search grid, while
+  the resulting strokes use native candidate coordinates.
+- A retained candidate original or a saved portrait review requires project
+  format 2. Version 1 writers can silently discard those assets on save.
+  Keep [the version check](../crates/engine/src/project_file.rs) in sync with
+  [the external asset list](../crates/engine/src/external/mod.rs). Check
+  `.result.data.schema_version` from `project info`. The top-level
+  `.schema_version` describes the CLI response protocol.
+- Acceptance creates a separate photo. Its initial revision must still render
+  after the external file is removed. Compare lossless exports of the initial
+  and accepted revisions to check pixels outside the warp.
+
+For a focused check, run these synthetic cases without models or personal photos.
+
+```bash
+cargo test --locked -p openretouch --features e2e --test retouch_workflows -- --exact \
+  identical_large_portraits_keep_their_contours \
+  portrait_review_preserves_native_candidate_and_undo
+```
+
 ### Patch review and export progress
 
 - [Patch review](../examples/visual-showcase.md#check-the-applied-patch-at-native-resolution)
