@@ -64,8 +64,8 @@ Save a tighter crop around the kitten and daisies as a new revision. The full fr
 
 - **Develop and grade.** Work with camera RAW, HEIC, JPEG, PNG, or TIFF. Adjust exposure, curves, white balance, and color, or build a reusable look from a reference photo.
 - **Retouch at native resolution.** Heal blemishes, repair flyaways, and refine skin texture. Use soft masks to target an area and protect nearby detail. For edits made in another tool, bring the result back as an aligned, editable patch.
-- **Review before committing.** Compare exact revisions, zoom into a region, inspect masks and donor pixels, or render a correction trial before accepting it.
-- **Deliver a whole shoot.** Reuse edit and export presets, dry-run a batch to catch filename collisions, and resume interrupted work. Export color-managed JPEG, PNG, or TIFF with control over ICC profiles, metadata, sizing, and watermarks.
+- **Review individual edits.** Compare revisions, inspect masks and donor pixels, or preview a correction before accepting it. After applying an external patch, [check its seams at 100%](examples/visual-showcase.md#check-the-applied-patch-at-native-resolution).
+- **Deliver a whole shoot.** Reuse presets, check for filename collisions, [follow export progress](examples/upscale.md#follow-an-export), and resume interrupted batches. Export color-managed JPEG, PNG, or TIFF with control over ICC profiles, metadata, sizing, and watermarks.
 
 ## Install
 
@@ -110,6 +110,17 @@ openretouch --project edit.json export "$photo_id" -o final.jpg
 Open `before-after.jpg` to see the original and edited revision side by side. `edit.json` keeps the edit history, so you can reopen the same project and keep working.
 
 Imports reference your originals by default. Use `import --copy` to embed a copy in the project file, or `photos relink PHOTO_ID NEW_PATH` if an original moves. Masks and external patch inputs are embedded in the project.
+
+### Check a patch or a running export
+
+Once you have a [patch definition](examples/visual-showcase.md#round-trip-an-external-edit-as-a-patch), `external apply patch-apply.json --review` saves the edit and prints paths to native-size PNGs. Each sheet shows the operation input, result and mask. For an **already applied** patch, use the first command below to inspect it without creating another revision.
+
+```sh
+openretouch --project edit.json external evidence PHOTO_ID OPERATION_ID --view review
+openretouch --project edit.json batch show BATCH_ID --live
+```
+
+Replace the IDs with those from your project. Run the second command in another terminal during a [batch export](examples/upscale.md#follow-an-export). Quality can show completed tiles within the current photo. The final tile finishes inference. Check the batch status for delivery completion.
 
 ### Opening an older `.orp` project
 

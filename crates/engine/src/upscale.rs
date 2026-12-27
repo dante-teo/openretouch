@@ -125,6 +125,36 @@ pub(crate) fn run(
     }
     let base = blend.then_some(raster);
 
+    use crate::ExportStage;
+    let quality = mode == ExportUpscale::Quality;
+    let mut stage = if quality {
+        ExportStage::LoadingModel
+    } else {
+        ExportStage::Inference
+    };
+    let mut tiles = None;
+    let mut last_poll = None;
+    let mut observe = || {
+        if quality
+            && let Ok(file) = crate::assets::open_regular(
+                directory.path(),
+                std::path::Path::new("output.progress"),
+            )
+            && let Ok((done, total)) =
+                serde_json::from_reader::<_, (Option<u32>, Option<u32>)>(file.take(128))
+        {
+            stage = ExportStage::Inference;
+            if let Some((n, t)) = done.zip(total)
+                && t > 0
+                && n <= t
+                && tiles.is_none_or(|(prev, count)| count == t && n >= prev)
+            {
+                tiles = Some((n, t));
+            }
+        }
+        project.report_progress(stage, tiles);
+    };
+    observe();
     let result = crate::native_process::capture(
         command
             .arg(input)
@@ -133,8 +163,17 @@ pub(crate) fn run(
         &format!("{label} upscale worker"),
         Duration::from_secs(60 * 60),
         64 * 1024,
-        |_| project.check_render_cancellation(),
+        |_| {
+            project.check_render_cancellation()?;
+            let now = std::time::Instant::now();
+            if last_poll.is_none_or(|last| now.duration_since(last) >= Duration::from_millis(200)) {
+                observe();
+                last_poll = Some(now);
+            }
+            Ok(())
+        },
     )?;
+    observe();
     if !result.status.success() {
         let diagnostic = String::from_utf8_lossy(&result.stderr);
         return Err(Error::new(
@@ -147,6 +186,7 @@ pub(crate) fn run(
         ));
     }
     project.check_render_cancellation()?;
+    project.report_progress(ExportStage::Compositing, None);
     let output = File::open(output)?;
     if output.metadata()?.len() != output_bytes {
         return Err(Error::new(

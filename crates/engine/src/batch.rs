@@ -736,7 +736,9 @@ impl Project {
             let mut item = batch.photos[index].clone();
             let started = Instant::now();
             item.error = None;
+            self.progress.batch = Some((id, index + 1, batch.photos.len()));
             let outcome = self.run_batch_photo(id, &batch, &mut item, &target_paths);
+            self.progress.batch = None;
             if let Err(error) = outcome {
                 item.status = match error.code {
                     ErrorCode::RevisionConflict
@@ -1032,7 +1034,7 @@ impl Project {
                 "output directory now resolves to a different location",
             ));
         }
-        let request_id = format!("batch-{batch}-out-{}-{index}", photo.id);
+        let request_id = output_request(batch, photo.id, index);
         let key = signature("render", &request)?;
         if let Some(job) = receipt(&self.db, Some(&request_id), &key)? {
             let record = self.job(job)?;
@@ -1047,4 +1049,8 @@ impl Project {
                 .map(|job| job.id)
         }
     }
+}
+
+pub(crate) fn output_request(batch: Uuid, photo: Uuid, index: usize) -> String {
+    format!("batch-{batch}-out-{photo}-{index}")
 }

@@ -355,14 +355,24 @@ pub(super) enum ExternalCommand {
     #[command(
         about = "Apply or replace an external patch using a JSON definition and expected revision"
     )]
-    Apply { definition: PathBuf },
+    Apply {
+        definition: PathBuf,
+        #[arg(help = "Generate a native before, after and mask sheet after committing")]
+        #[arg(long)]
+        review: bool,
+    },
     #[command(about = "Render an accepted patch's actual blend and restoration evidence")]
     Evidence {
         #[command(flatten)]
         target: Target,
         operation: Uuid,
-        #[arg(long, value_enum, default_value_t = ExternalViewArg::Native)]
-        view: ExternalViewArg,
+        #[arg(long, value_enum, default_value_t = EvidenceView::Native)]
+        view: EvidenceView,
+        #[arg(
+            help = "Compare original or a revision UUID to the full selected revision in review mode"
+        )]
+        #[arg(long)]
+        baseline: Option<Selection>,
     },
     #[command(about = "Inspect an external patch's dependency state")]
     Inspect {
@@ -370,6 +380,17 @@ pub(super) enum ExternalCommand {
         target: Target,
         operation: Uuid,
     },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub(super) enum EvidenceView {
+    Native,
+    Context,
+    Masks,
+    Difference,
+    Diagnostics,
+    #[value(help = "Native operation input, result and mask, with surrounding pixels")]
+    Review,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -705,14 +726,39 @@ pub(super) fn external(context: &Context<'_>, command: ExternalCommand) -> Resul
             target,
             operation,
             view,
-        } => Ok(Response::ExternalComparison(
-            context.open()?.external_patch_evidence(
-                &target.photo,
-                &target.revision,
-                operation,
-                view.into(),
-            )?,
-        )),
+            baseline,
+        } => {
+            let project = context.open()?;
+            let view = match view {
+                EvidenceView::Review => {
+                    return Ok(Response::PatchReview(project.external_patch_review(
+                        &target.photo,
+                        &target.revision,
+                        operation,
+                        baseline.as_ref(),
+                    )?));
+                }
+                EvidenceView::Native => ExternalView::Native,
+                EvidenceView::Context => ExternalView::Context,
+                EvidenceView::Masks => ExternalView::Masks,
+                EvidenceView::Difference => ExternalView::Difference,
+                EvidenceView::Diagnostics => ExternalView::Diagnostics,
+            };
+            if baseline.is_some() {
+                return Err(Error::new(
+                    ErrorCode::InvalidArgument,
+                    "--baseline requires --view review",
+                ));
+            }
+            Ok(Response::ExternalComparison(
+                project.external_patch_evidence(
+                    &target.photo,
+                    &target.revision,
+                    operation,
+                    view,
+                )?,
+            ))
+        }
         ExternalCommand::Decide {
             preparation,
             candidate,
@@ -725,11 +771,33 @@ pub(super) fn external(context: &Context<'_>, command: ExternalCommand) -> Resul
         ExternalCommand::Align { definition } => Ok(Response::ExternalAlignment(
             context.open()?.align_external(read_json(&definition)?)?,
         )),
-        ExternalCommand::Apply { definition } => Ok(Response::Revision(
-            context
-                .open()?
-                .apply_external(read_json(&definition)?, request)?,
-        )),
+        ExternalCommand::Apply { definition, review } => {
+            let application: PatchApplication = read_json(&definition)?;
+            let (replace, index) = (application.replace, application.index);
+            let mut project = context.open()?;
+            let revision = project.apply_external(application, request)?;
+            if !review {
+                return Ok(Response::Revision(revision));
+            }
+            let ops = &revision.graph.operations;
+            let operation_id = replace.unwrap_or_else(|| ops[index.unwrap_or(ops.len() - 1)].id);
+            let result = project.external_patch_review(
+                &revision.photo_id.to_string(),
+                &Selection::Revision(revision.id),
+                operation_id,
+                None,
+            );
+            let (review, review_error) = match result {
+                Ok(sheet) => (Some(sheet), None),
+                Err(error) => (None, Some(error)),
+            };
+            Ok(Response::ReviewedPatch {
+                revision,
+                operation_id,
+                review,
+                review_error,
+            })
+        }
         ExternalCommand::Inspect { target, operation } => Ok(Response::PatchDependency(
             context
                 .open()?

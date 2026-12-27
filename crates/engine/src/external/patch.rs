@@ -1,3 +1,6 @@
+mod sheets;
+pub use sheets::{PatchReview, PatchSheet};
+
 use rayon::prelude::*;
 use rusqlite::Connection;
 use schemars::JsonSchema;
@@ -769,10 +772,13 @@ fn prepare_restoration(
 enum RenderPatchMode {
     Apply,
     Evidence,
+    Sheet,
     Review,
 }
 
 struct PatchRender {
+    detail: Vec<f32>,
+    restored: Vec<f32>,
     image: Raster,
     area: PixelRegion,
     weights: Vec<f32>,
@@ -793,7 +799,11 @@ fn render_patch(
     let patch_pixels = u64::from(area.width) * u64::from(area.height);
     let imported_pixels = u64::from(candidate.asset.width) * u64::from(candidate.asset.height);
     let scaled = (area.width, area.height) != (candidate.content.width, candidate.content.height);
+    let capture_restoration = matches!(mode, RenderPatchMode::Sheet);
     let mut patch_bytes = 64 * patch_pixels + 16 * imported_pixels;
+    if capture_restoration {
+        patch_bytes += 4 * patch_pixels;
+    }
     if scaled {
         patch_bytes += 32 * patch_pixels.max(imported_pixels);
     }
@@ -874,6 +884,7 @@ fn render_patch(
     } else {
         vec![]
     };
+    let mut detail_weights = Vec::new();
     let mut band_transition = None;
     if let Some(settings) = settings {
         let detail = settings
@@ -899,6 +910,18 @@ fn render_patch(
                 .as_ref()
                 .map(|(raster, mask, strength)| (raster, mask.as_slice(), *strength)),
         );
+        if capture_restoration && let Some((pinned, mut mask, amount)) = detail {
+            for (i, weight) in mask.iter_mut().enumerate() {
+                if *weight > 0.0 {
+                    *weight = if composite::detail_eligible(&pinned, &external, i) {
+                        *weight * amount
+                    } else {
+                        0.0
+                    };
+                }
+            }
+            detail_weights = mask;
+        }
         if settings.seam != PatchSeam::Alpha
             && settings.seam_strength > 0.0
             && settings.seam_radius > 0.0
@@ -953,14 +976,24 @@ fn render_patch(
             settings.unwrap().seam_strength * 0.55,
         );
     }
+    let mut restoration_weights = if capture_restoration {
+        Vec::with_capacity(weights.len())
+    } else {
+        Vec::new()
+    };
     if !matches!(mode, RenderPatchMode::Apply) {
         for (i, (weight, pixel)) in weights.iter_mut().zip(&external.pixels).enumerate() {
             let (external_weight, restored) =
                 composite_weights(*weight * strength, pixel[3].clamp(0.0, 1.0), restore, i);
+            if capture_restoration {
+                restoration_weights.push(restored);
+            }
             *weight = restored + external_weight;
         }
     }
     Ok(PatchRender {
+        detail: detail_weights,
+        restored: restoration_weights,
         image: composited,
         area,
         weights,

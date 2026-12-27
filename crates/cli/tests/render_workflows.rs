@@ -1193,3 +1193,100 @@ fn separate_fixture_roots_keep_their_cache_and_outputs() {
     assert!(cache_b.is_dir());
     assert_eq!(fs::read(output_b).unwrap(), pixels_b);
 }
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn quality_progress_is_visible_during_a_batch_and_keeps_stdout_clean() {
+    use serde_json::json;
+    use std::{
+        io::Write,
+        os::unix::{ffi::OsStrExt, fs::PermissionsExt},
+        time::Duration,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let project = root.join("live.json");
+    let source = root.join("source.png");
+    image::RgbImage::new(8, 8).save(&source).unwrap();
+    ok(&project, &["project", "create"]);
+    ok(&project, &["import", as_path(&source)]);
+    let config = root.join("config.json");
+    let id = uuid::Uuid::new_v4();
+    json_file(
+        &config,
+        json!({"version":1,"id":id,"name":"Quality","format":"png","options":{"upscale":"quality","upscale_level":2}}),
+    );
+    ok(&project, &["export-presets", "import", as_path(&config)]);
+    json_file(
+        &config,
+        json!({"deliveries":[{"preset":id,"name":"quality","directory":root}]}),
+    );
+    let plan = ok(&project, &["batch", "plan", as_path(&config)]);
+    let batch = as_str(&plan["id"]);
+    fs::create_dir_all(root.join(".venv/bin")).unwrap();
+    fs::create_dir(root.join("model")).unwrap();
+    fs::write(root.join("model/model_index.json"), "{}").unwrap();
+    let fifo = root.join("continue");
+    let path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    let mut gate = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(fifo)
+        .unwrap();
+    let worker = root.join(".venv/bin/python");
+    fs::write(
+        &worker,
+        r#"#!/bin/sh
+set -eu
+printf '[8,15]' > "${8%.rgba}.progress"
+read -r resume < continue
+printf '[15,15]' > "${8%.rgba}.progress"
+dd if=/dev/zero of="$8" bs=4096 count=1 2>/dev/null
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&worker, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut runner = common::Running::start(
+        command(&project)
+            .env("OPENRETOUCH_KANDINSKY_DIR", root)
+            .env("OPENRETOUCH_RENDER_PROFILE", "1")
+            .args(["batch", "run", batch, "--progress", "json"]),
+    )
+    .unwrap();
+    let live = || ok(&project, &["batch", "show", batch, "--live"]);
+    runner
+        .wait_until("worker tile snapshot", |_| {
+            live()["progress"]["completed_tiles"] == 8
+        })
+        .unwrap();
+    let snapshot = live();
+    let event = &snapshot["progress"];
+    assert_eq!(event["total_tiles"], 15);
+    assert_eq!(event["batch_id"], batch);
+    let job = as_str(&event["job_id"]);
+    assert_eq!(
+        ok(&project, &["jobs", "show", job, "--live"])["progress"]["completed_tiles"],
+        8
+    );
+    writeln!(gate, "resume").unwrap();
+    let mut result = runner.finish(Duration::from_secs(60)).unwrap();
+    let stream = std::mem::take(&mut result.stderr);
+    assert_eq!(decode(result, 0)["result"]["data"]["status"], "completed");
+    let events: Vec<Value> = std::str::from_utf8(&stream)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(
+        events
+            .iter()
+            .any(|e| e["completed_tiles"] == 8 && e["stage"] == "inference")
+    );
+    let (profile, progress) = events.split_last().unwrap();
+    assert_eq!(progress.last().unwrap()["stage"], "publishing");
+    assert_eq!(profile["type"], "render_profile");
+    assert_eq!(profile["profile"]["job"], job);
+    assert_eq!(profile["profile"]["stages"]["publish"]["calls"], 1);
+    assert!(live()["progress"].is_null());
+}

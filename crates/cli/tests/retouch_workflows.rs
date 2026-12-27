@@ -729,6 +729,7 @@ fn external_regional_candidates_preserve_protection_and_render_after_file_remova
     let target = mask(10, 8, 10, 9);
     let hard = mask(12, 8, 2, 9);
     let detail = mask(16, 10, 2, 3);
+    let texture = mask(12, 10, 3, 3);
     let excluded = mask(19, 15, 1, 2);
     write(
         json!({"photo":photo, "revision":{"type":"revision","id":base},"stage":1,"padding":2,
@@ -898,7 +899,8 @@ fn external_regional_candidates_preserve_protection_and_render_after_file_remova
 
     write(
         json!({"preparation":id,"candidate":alternate,"expected_revision":applied["id"],
-            "replace":op,"blend":{"restoration":{"masks":{"target":detail},"strength":1.0}}
+            "replace":op,"blend":{"restoration":{"masks":{"target":detail},"strength":1.0},
+                "compositing":{"detail_restore":{"masks":{"target":texture},"strength":1.0}}}
         }),
     );
     let refined = ok(&project, &["external", "apply", as_path(&definition)]);
@@ -913,6 +915,23 @@ fn external_regional_candidates_preserve_protection_and_render_after_file_remova
     );
     assert_eq!(evidence["measurements"][0]["outside_mask_changes"], 0);
     assert_eq!(evidence["panel_mappings"][1]["artifact"]["x"], 10.0);
+    let review = ok(
+        &project,
+        &["external", "evidence", photo, op, "--view", "review"],
+    );
+    let sheet = image::open(as_str(&review["sheets"][0]["artifact"]["path"]))
+        .unwrap()
+        .to_rgb8();
+    assert_eq!(sheet.dimensions(), (120, 32));
+    let cyan = sheet[(80 + 14, 10)].0;
+    assert!(cyan[1] > cyan[0] && cyan[2] > cyan[0], "{cyan:?}");
+    assert!(cyan[2] > sheet[(80 + 15, 10)][2]);
+    assert!(cyan[2] > sheet[(80 + 12, 10)][2]);
+    assert_eq!(sheet[(0, 0)], sheet[(40, 0)]);
+    for (x, channel) in [(12, 0), (15, 1), (16, 2)] {
+        let tint = sheet[(80 + x, 10)].0;
+        assert_eq!(tint[channel], *tint.iter().max().unwrap(), "{x} {tint:?}");
+    }
 
     let half = ok(
         &project,
@@ -1028,7 +1047,16 @@ fn external_full_frame_import_uses_oriented_alpha_and_independent_opacity() {
         json!({"preparation":id,"candidate":candidate["id"],"expected_revision":source[0]["current_revision"],
         "strength":0.5,"blend":{"opacity":0.5}}),
     );
-    let revision = ok(&root, &["external", "apply", as_path(&args)]);
+    let reviewed = ok(&root, &["external", "apply", as_path(&args), "--review"]);
+    let revision = &reviewed["revision"];
+    let review = &reviewed["review"];
+    assert_eq!(review["revision_id"], revision["id"]);
+    let sheet = image::open(as_str(&review["sheets"][0]["artifact"]["path"]))
+        .unwrap()
+        .to_rgb8();
+    assert_eq!(sheet.dimensions(), (48, 16));
+    assert_eq!(sheet[(0, 6)], sheet[(16, 6)]);
+    assert!(sheet[(47, 6)][1] > sheet[(32, 6)][1]);
     let operation = &revision["graph"]["operations"][0];
     assert_eq!(operation["strength"], 0.5);
     assert_eq!(
@@ -1039,6 +1067,7 @@ fn external_full_frame_import_uses_oriented_alpha_and_independent_opacity() {
     let actual = image::open(result).unwrap().to_rgb8();
     assert_eq!(actual.get_pixel(0, 6).0, [90, 90, 90]);
     assert!((110..155).contains(&actual.get_pixel(15, 6).0[0]));
+    assert_eq!(sheet[(31, 6)], actual[(15, 6)]);
 
     let aligned = dir.path().join("aligned.png");
     write(json!({
@@ -1048,7 +1077,33 @@ fn external_full_frame_import_uses_oriented_alpha_and_independent_opacity() {
         "replace": operation["id"],
         "blend": {"alignment": {"matrix": [[2.0, 0.0, -6.0], [0.0, 2.0, 0.0]]}}
     }));
-    ok(&root, &["external", "apply", as_path(&args)]);
+    let response = decode(
+        command(&root)
+            .env("OPENRETOUCH_INSPECTION_MIB", "0")
+            .args(["external", "apply", as_path(&args), "--review"])
+            .bounded_output()
+            .unwrap(),
+        0,
+    );
+    let replacement = &response["result"]["data"];
+    assert_eq!(replacement["operation_id"], operation["id"]);
+    assert!(replacement["review"].is_null());
+    assert_eq!(replacement["review_error"]["code"], "unsupported");
+    let full = ok(
+        &root,
+        &[
+            "external",
+            "evidence",
+            photo,
+            as_str(&operation["id"]),
+            "--view",
+            "review",
+            "--baseline",
+            "original",
+        ],
+    );
+    assert_eq!(full["revision_id"], replacement["revision"]["id"]);
+    assert_eq!(full["baseline_revision_id"], source[0]["current_revision"]);
     ok(&root, &["export", photo, "-o", as_path(&aligned)]);
     let aligned = image::open(aligned).unwrap().to_rgb8();
     assert_eq!(aligned.get_pixel(15, 6).0, [90, 90, 90]);
@@ -2378,5 +2433,55 @@ fn external_registration_is_inspectable_and_reopens_without_the_return_file() {
     assert_eq!(
         revised["graph"]["operations"][1]["adjustment"]["parameters"]["blend"]["alignment"],
         *matrix
+    );
+}
+
+#[test]
+fn revision_review_reserves_the_baseline_during_a_cold_render() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("review.json");
+    let source = dir.path().join("source.png");
+    let patch = dir.path().join("patch.png");
+    let definition = dir.path().join("definition.json");
+    image::RgbImage::new(1024, 1024).save(&source).unwrap();
+    image::RgbImage::new(16, 16).save(&patch).unwrap();
+    ok(&project, &["project", "create"]);
+    let photos = ok(&project, &["import", as_path(&source)]);
+    let photo = as_str(&photos[0]["short_id"]);
+    let external = |action: &str, data: Value| {
+        json_file(&definition, data);
+        ok(&project, &["external", action, as_path(&definition)])
+    };
+    let prepared = external(
+        "prepare",
+        json!({"photo":photo,"crop":{"x":0,"y":0,"width":16,"height":16}}),
+    );
+    let candidate = external("import", json!({"preparation":prepared["id"],"path":patch}));
+    let applied = external(
+        "apply",
+        json!({"preparation":prepared["id"],"candidate":candidate["id"],"expected_revision":photos[0]["current_revision"]}),
+    );
+    let op = as_str(&applied["graph"]["operations"][0]["id"]);
+    let result = command(&project)
+        .env("OPENRETOUCH_MEMORY_MIB", "64")
+        .env("OPENRETOUCH_CACHE_MIB", "0")
+        .args([
+            "external",
+            "evidence",
+            photo,
+            op,
+            "--view",
+            "review",
+            "--baseline",
+            "original",
+        ])
+        .bounded_output()
+        .unwrap();
+    let error = decode(result, 5);
+    assert_eq!(error["error"]["code"], "unsupported");
+    assert!(
+        as_str(&error["error"]["message"]).contains("estimated raster memory 56623104 bytes"),
+        "{error}"
     );
 }

@@ -10,7 +10,29 @@ fn setting(name: &str) -> Option<std::ffi::OsString> {
     std::env::var_os(name)
 }
 
+thread_local! {
+    static RETAINED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+pub(crate) fn with_retained_bytes<T>(bytes: u64, render: impl FnOnce() -> Result<T>) -> Result<T> {
+    struct Restore(u64);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            RETAINED.set(self.0);
+        }
+    }
+    check_bytes(bytes)?;
+    let previous = RETAINED.get();
+    let _restore = Restore(previous);
+    RETAINED.set(previous + bytes);
+    render()
+}
+
 pub(crate) fn budget() -> Result<u64> {
+    Ok(configured_budget()?.saturating_sub(RETAINED.get()))
+}
+
+fn configured_budget() -> Result<u64> {
     const MIB: u64 = 1024 * 1024;
     let Some(value) = setting("OPENRETOUCH_MEMORY_MIB") else {
         return Ok(3072 * MIB);

@@ -15,11 +15,27 @@ bash spikes/test.sh
 The default runs locked workspace tests, model-free upscale in the separate
 vision workspace and fast Python cases once. After dependencies are cached,
 use `CARGO_NET_OFFLINE=true bash spikes/test.sh`. No service, model, media tool
-or release build is needed. Core also checks both workspaces with rustfmt and
-Clippy (type checking included), compiles Python, checks documentation links and tests CI guards with
-`bash spikes/test-ci-guards.sh` (offline substitutes).
-The script defaults Cargo/test/Rayon workers to two and numeric libraries to
-one for functional tests. Set `CARGO_INCREMENTAL=0` for CI comparisons.
+or release build is needed. The script defaults Cargo/test/Rayon workers to
+two and numeric libraries to one for functional tests. Set `CARGO_INCREMENTAL=0`
+for CI comparisons.
+
+[Core validation](../.github/workflows/validation.yml) also runs these checks
+separately from `bash spikes/test.sh`.
+
+```bash
+python3 spikes/check_comments.py
+cargo fmt --all --check
+cargo fmt --manifest-path crates/vision/Cargo.toml --check
+cargo clippy --locked --workspace --tests -- -D warnings
+cargo clippy --manifest-path crates/vision/Cargo.toml --locked --no-default-features --bin openretouch-upscale --tests -- -D warnings
+python3 -m compileall -q spikes
+python3 spikes/check-doc-links.py
+bash spikes/test-ci-guards.sh
+```
+
+The comment checker scans tracked files by default. Pass new source paths
+explicitly to check them before staging. It also rejects Rust doc comments.
+Use Clap attributes such as `#[arg(help = "...")]` for CLI help.
 
 ```bash
 # Focus first; use -- --list to find exact Rust names.
@@ -168,8 +184,10 @@ commands and `common::cli(root)` for protocol-only commands. The helpers share
 a cache within the fixture, discard inherited OpenRetouch settings and disable
 implicit RAW/upscale worker discovery. Set overrides after constructing the
 command. Use `bounded_output()` for both success and error cases; the deadline
-is a hang guard, not a latency assertion. Keep JSON stderr empty except where a
-test explicitly enables and checks profiling. For competing project writes,
+only guards against hangs. Keep stderr empty in `--json` tests unless the test
+explicitly checks progress or profiling. With `--progress json` and profiling
+enabled together, parse each stderr line as JSON and verify the final stdout
+response separately. For competing project writes,
 `common::competing` holds the document lock until each private workspace contains the expected loaded original or prepared mask.
 Spawning both processes is not a readiness signal.
 Test both completion orders without replacing the concurrent case.
@@ -182,6 +200,26 @@ OPENRETOUCH_CACHE_DIR=/dev/null OPENRETOUCH_RENDER_PROFILE=1 \
 OPENRETOUCH_MEMORY_MIB=0 OPENRETOUCH_UPSCALE_WORKER=/dev/null \
 cargo test --locked -p openretouch --features e2e -- --test-threads=4
 ```
+
+### Patch review and export progress
+
+- [Patch review](../examples/visual-showcase.md#check-the-applied-patch-at-native-resolution)
+  runs after the revision is committed. Keep the operation and revision IDs
+  available on evidence failure. When comparing full revisions, reserve the
+  patch buffers during both renders and the baseline during the second.
+  The cold-render budget case in `retouch_workflows` disables the render cache
+  so a warm decode cannot hide a missing reservation.
+- [Export progress](../examples/upscale.md#follow-an-export) is temporary.
+  Readers check the job, attempt, photo and writer lock. The OS releases the
+  lock if the exporter exits. A missing snapshot alone cannot establish that
+  a job failed. Test interruption by releasing the writer without normal cleanup.
+- When updating the runtime in [setup-kandinsky.sh](../examples/setup-kandinsky.sh),
+  review the private tile iterator and commit check in
+  [kandinsky.py](../crates/engine/src/kandinsky.py) together. Unknown builds
+  fall back to stage reporting. GPU tile counts must reflect completed work.
+  The model-free batch test checks polling and JSON output. For an optional
+  hardware check, use a multi-tile Quality export with `OPENRETOUCH_REQUIRE_GPU=1`
+  on that command and confirm that counts advance before publication.
 
 ### Engine and vision unit fixtures
 

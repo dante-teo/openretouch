@@ -379,6 +379,9 @@ pub(super) enum BatchCommand {
     #[command(about = "Show saved batch status and incomplete photos")]
     Show {
         batch: Uuid,
+        #[arg(help = "Show current export stage and available tile counts")]
+        #[arg(long, conflicts_with = "details")]
+        live: bool,
         #[arg(long)]
         details: bool,
     },
@@ -437,7 +440,12 @@ pub(super) enum JobsCommand {
         paging: Paging,
     },
     #[command(about = "Read job state, plan and any artifact metadata or failure")]
-    Show { job: Uuid },
+    Show {
+        job: Uuid,
+        #[arg(help = "Show current export stage and available tile counts")]
+        #[arg(long)]
+        live: bool,
+    },
     #[command(about = "Check that the published artifact still matches its recorded checksum")]
     Verify { job: Uuid },
     #[command(about = "Prevent a running job from publishing its artifact")]
@@ -664,8 +672,21 @@ pub(super) fn batch(context: &Context<'_>, command: BatchCommand) -> Result<Resp
         BatchCommand::List { paging } => Ok(Response::Batches(
             context.open()?.batches(paging.offset, paging.limit)?,
         )),
-        BatchCommand::Show { batch, details } => {
-            Ok(receipts::batch(context.open()?.batch(batch)?, details))
+        BatchCommand::Show {
+            batch,
+            details,
+            live,
+        } => {
+            let project = context.open()?;
+            let batch = project.batch(batch)?;
+            if live {
+                return Ok(Response::BatchProgress {
+                    id: batch.id,
+                    status: batch.status,
+                    progress: project.batch_progress(&batch),
+                });
+            }
+            Ok(receipts::batch(batch, details))
         }
         BatchCommand::Photos { batch, paging } => Ok(Response::BatchPhotos(
             context
@@ -700,7 +721,18 @@ pub(super) fn jobs(context: &Context<'_>, command: JobsCommand) -> Result<Respon
         JobsCommand::List { paging } => Ok(Response::Jobs(
             context.open()?.jobs(paging.offset, paging.limit)?,
         )),
-        JobsCommand::Show { job } => Ok(Response::Job(context.open()?.job(job)?)),
+        JobsCommand::Show { job, live } => {
+            let project = context.open()?;
+            let job = project.job(job)?;
+            if live {
+                return Ok(Response::JobProgress {
+                    id: job.id,
+                    progress: project.job_progress(&job),
+                    status: job.status,
+                });
+            }
+            Ok(Response::Job(job))
+        }
         JobsCommand::Verify { job } => {
             Ok(Response::Artifact(context.open()?.verified_artifact(job)?))
         }

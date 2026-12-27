@@ -4,11 +4,12 @@ mod editing;
 mod retouch;
 mod review;
 
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
 use clap::{Args, Parser, Subcommand};
 use openretouch_engine::{
-    Error, ErrorCode, PixelRegion, Project, Rect, RenderInput, Result, doctor,
+    Error, ErrorCode, ExportProgress, PixelRegion, Project, Rect, RenderInput, Result, doctor,
 };
 use uuid::Uuid;
 
@@ -41,6 +42,9 @@ pub(crate) struct Cli {
     #[arg(help = "Emit one JSON response on stdout, including on errors")]
     #[arg(long, global = true)]
     json: bool,
+    #[arg(help = "Live export updates on stderr. Auto uses interactive terminals without --json")]
+    #[arg(long, global = true, value_enum, default_value_t = ProgressMode::Auto)]
+    progress: ProgressMode,
     #[arg(help = "Path to a .json project file")]
     #[arg(long, global = true, value_name = "FILE")]
     project: Option<PathBuf>,
@@ -268,7 +272,50 @@ fn parse_rect(value: &str) -> std::result::Result<Rect, &'static str> {
     })
 }
 
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum ProgressMode {
+    Auto,
+    Off,
+    Human,
+    Json,
+}
+
+fn json_progress(event: &ExportProgress) {
+    if let Ok(line) = serde_json::to_string(event) {
+        let _ = writeln!(std::io::stderr().lock(), "{line}");
+    }
+}
+
+fn human_progress(event: &ExportProgress) {
+    use openretouch_engine::ExportStage;
+    let stage = match event.stage {
+        ExportStage::Preparing => "Preparing",
+        ExportStage::LoadingModel => "Loading model",
+        ExportStage::Inference => "Inference",
+        ExportStage::Compositing => "Compositing",
+        ExportStage::Encoding => "Encoding",
+        ExportStage::Publishing => "Publishing",
+    };
+    let seconds = event.elapsed_ms / 1000;
+    let tiles = event
+        .completed_tiles
+        .zip(event.total_tiles)
+        .map(|(n, t)| format!(" · {n}/{t} tiles"))
+        .unwrap_or_default();
+    let _ = writeln!(
+        std::io::stderr().lock(),
+        "Photo {}/{} · {:.8} · {stage}{} · {:02}:{:02}",
+        event.photo_index,
+        event.photo_count,
+        event.photo_id.to_string(),
+        tiles,
+        seconds / 60,
+        seconds % 60
+    );
+}
+
 struct Context<'a> {
+    progress: ProgressMode,
     project: Option<&'a Path>,
     request: Option<&'a str>,
 }
@@ -280,7 +327,16 @@ impl Context<'_> {
     }
 
     fn open(&self) -> Result<Project> {
-        Project::open(self.path()?)
+        let mut project = Project::open(self.path()?)?;
+        match self.progress {
+            ProgressMode::Json => {
+                project.set_progress_observer(json_progress);
+                project.set_json_render_profiles(true);
+            }
+            ProgressMode::Human => project.set_progress_observer(human_progress),
+            ProgressMode::Off | ProgressMode::Auto => {}
+        }
+        Ok(project)
     }
 
     fn render(&self, input: RenderInput, output: Output) -> Result<Response> {
@@ -292,6 +348,12 @@ impl Context<'_> {
 
 pub(crate) fn run(cli: Cli) -> Result<Response> {
     let context = Context {
+        progress: match cli.progress {
+            ProgressMode::Auto if !cli.json && std::io::stderr().is_terminal() => {
+                ProgressMode::Human
+            }
+            mode => mode,
+        },
         project: cli.project.as_deref(),
         request: cli.request_id.as_deref(),
     };

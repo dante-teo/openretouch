@@ -1,5 +1,8 @@
 """Bridge OpenRetouch premultiplied sRGB and Kandinsky ImageSR 2.0 Full 4B."""
+import json
 import os
+from concurrent.futures import ThreadPoolExecutor
+from importlib.metadata import distribution, PackageNotFoundError
 import sys
 from pathlib import Path
 
@@ -33,8 +36,65 @@ if size != image.size:
 pipe = KandinskyImageSRPipeline.from_pretrained(
     model, dtype=torch.bfloat16, local_files_only=True,
 ).to(device)
-with torch.inference_mode():
+
+progress = Path(output).with_suffix(".progress")
+
+
+def report(done=None, total=None):
+    try:
+        temporary = progress.with_suffix(".tmp")
+        temporary.write_text(json.dumps([done, total]))
+        temporary.replace(progress)
+    except OSError:
+        pass
+
+
+def completed(event, done, total):
+    event.synchronize()
+    report(done, total)
+
+
+def observe_tiles(pipeline, observer):
+    try:
+        source_info = distribution("kandinsky-image-sr").read_text("direct_url.json")
+        commit = json.loads(source_info or "{}").get("vcs_info", {}).get("commit_id")
+    except (PackageNotFoundError, ValueError, OSError, AttributeError):
+        return
+    if commit != "f8119222e190be41486adda7c5153751c198ff39":
+        return
+    predictions = getattr(pipeline, "_tile_predictions", None)
+    if not callable(predictions):
+        return
+
+    def observed(chunks, *args, **kwargs):
+        batches = list(chunks)
+        total = sum(map(len, batches))
+        done = 0
+        report(0, total)
+        for chunk, prediction in predictions(iter(batches), *args, **kwargs):
+            yield chunk, prediction
+            done += len(chunk)
+            if device == "cpu":
+                report(done, total)
+                continue
+            try:
+                event = getattr(torch, device).Event()
+                event.record()
+                observer.submit(completed, event, done, total)
+            except (AttributeError, RuntimeError, TypeError, NotImplementedError):
+                continue
+        final_tiles[:] = [done, total]
+
+    pipeline._tile_predictions = observed
+
+
+final_tiles = []
+report()
+with ThreadPoolExecutor(max_workers=1) as observer, torch.inference_mode():
+    observe_tiles(pipe, observer)
     result = pipe(image, upscale_factor=factor, creativity=int(creativity)).images[0]
+if final_tiles:
+    report(*final_tiles)
 image = result.convert("RGB").resize((tw, th), Image.Resampling.LANCZOS)
 coverage = Image.fromarray(alpha[:, :, 0]).resize((tw, th), Image.Resampling.BILINEAR)
 with Path(output).open("wb") as stream:

@@ -64,8 +64,8 @@ OpenRetouch 是一款面向终端用户和 AI 智能体的开源无损修图工�
 
 - **显影与调色。** 处理相机 RAW、HEIC、JPEG、PNG 或 TIFF，调整曝光、曲线、白平衡和色彩，也可以根据参考照片制作可复用的调色预设。
 - **按原始分辨率精修。** 修复瑕疵、处理碎发、细调皮肤纹理。用柔边蒙版限定修图范围，保护周围细节。也可以把其他工具的修改对齐后导入，作为可编辑的局部补丁。
-- **先看效果，再确认修改。** 并排比较指定的修订版本，放大检查局部、蒙版和取样像素，或者先渲染候选修正，再决定是否采用。
-- **批量交付整组照片。** 复用修图与导出预设，先试运行检查文件名冲突，再按需恢复中断的任务。导出经过色彩管理的 JPEG、PNG 或 TIFF，自定义 ICC 配置文件、元数据、尺寸和水印。
+- **逐步检查修图效果。** 并排比较修订版本，查看蒙版和取样像素，或先预览修正效果再决定是否采用。合入外部补丁后，可以[按原始分辨率检查接缝](examples/visual-showcase.md#check-the-applied-patch-at-native-resolution)。
+- **批量交付整组照片。** 复用预设，预检文件名冲突，[查看单张导出进度](examples/upscale.md#follow-an-export)，也可以恢复中断的批次。导出经过色彩管理的 JPEG、PNG 或 TIFF，自定义 ICC 配置文件、元数据、尺寸和水印。
 
 ## 安装
 
@@ -110,6 +110,19 @@ openretouch --project edit.json export "$photo_id" -o final.jpg
 打开 `before-after.jpg`，即可并排查看原片和修改后的效果。`edit.json` 保存修订历史，重新打开同一个项目就能继续编辑。
 
 默认导入方式会引用原片路径。用 `import --copy` 可将原片副本嵌入项目文件。如果原片移动了，用 `photos relink PHOTO_ID NEW_PATH` 重新关联。蒙版和外部补丁的输入素材会嵌入项目。
+
+### 复查补丁或查看导出进度
+
+准备好[补丁定义文件](examples/visual-showcase.md#round-trip-an-external-edit-as-a-patch)后，`external apply patch-apply.json --review` 会先保存修改，再输出原尺寸 PNG 的路径。每张图从左到右依次显示这一步修改前、修改后的画面和蒙版。**已经合入的补丁**用下面第一条命令复查，不会新增修订。
+
+```sh
+openretouch --project edit.json external evidence PHOTO_ID OPERATION_ID --view review
+openretouch --project edit.json batch show BATCH_ID --live
+```
+
+把命令中的 ID 换成项目里的实际编号。第一条命令加上 `--baseline original`，可以对比原片和当前修订。绿色表示补丁覆盖，红色表示硬保护，蓝色表示恢复原有像素，青色表示恢复纹理。
+
+[批量导出](examples/upscale.md#follow-an-export)时，在另一个终端运行第二条命令。Quality 显示的分块数只代表当前照片的推理进度。全部分块完成后还要合成、编码和写入文件，批次状态为 `completed` 才表示整批交付完成。
 
 ### 打开旧版 `.orp` 项目
 

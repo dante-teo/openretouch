@@ -1,6 +1,6 @@
 # Recreate the visual showcase
 
-Use OpenRetouch 2.1 or newer, `jq`, and a shell. Save the photos you need at full resolution in a fresh folder using the names below. First run the helper block, then copy any recipe into the same terminal. Each recipe creates its own project and leaves the source photos untouched.
+Use a current OpenRetouch build, `jq`, and a shell. For the patch review recipe, check that `openretouch external apply --help` lists `--review`. Save the photos you need at full resolution in a fresh folder using the names below. First run the helper block, then copy any recipe into the same terminal. Each recipe creates its own project and leaves the source photos untouched.
 
 | Save as | Source and credit |
 | --- | --- |
@@ -336,13 +336,51 @@ run external compare "$preparation" > patch-candidates.json
 jq -er '.result.data.artifact.path' patch-candidates.json
 ```
 
-Open the printed comparison. If the candidate looks right, run the next block to commit it into the project and render the result.
+### Check the applied patch at native resolution
+
+Open the candidate comparison first. If you accept the result, run the block below. **Applying saves a revision before generating the review.** Keep the response file so you can inspect the same operation again, even after other edits. Reuse the request ID only to retry the same application. Give a replacement patch a new ID.
 
 ```sh
 jq -n --arg preparation "$preparation" --arg candidate "$candidate" --arg expected_revision "$revision" \
   '{$preparation,$candidate,$expected_revision,blend:{feather_pixels:24}}' > patch-apply.json
-result=$(run external apply patch-apply.json)
-operation=$(printf '%s\n' "$result" | jq -er '.result.data.graph.operations[-1].id')
+run external apply patch-apply.json --review --request-id flower-cleanup > patch-applied.json
+operation=$(jq -er '.result.data.operation_id' patch-applied.json)
+committed=$(jq -er '.result.data.revision.id' patch-applied.json)
+jq -r '.result.data | if .review_error then .review_error.message else .review.sheets[].artifact.path end' patch-applied.json
+```
+
+If the command prints a review error, [regenerate the sheets](#recheck-without-applying-again). Otherwise open the printed PNGs at 100%. The left panel shows the input to this operation, including earlier edits. The middle shows the patch after blending. The right overlays the mask on the result.
+
+| Overlay | What to inspect |
+| --- | --- |
+| Green | Effective patch coverage after feathering, opacity, strength and candidate transparency. Look for the old image showing through a weak edge. |
+| Red | Hard protection. Check that the protected pixels match the left panel. |
+| Blue | Whole pixels restored from the input saved during preparation. |
+| Cyan | Fine texture restored from that input within the remaining patch coverage. |
+
+Each panel includes up to 32 pixels of surrounding context. When the padded area exceeds 1,024 pixels on either axis, adjacent sheets overlap by 64 pixels. Each sheet records its pixel bounds in `region`. The inspection cache can evict old sheets. Copy any PNGs you want to keep to a separate folder.
+
+### Recheck without applying again
+
+If `review_error` is present and non-null, **the edit is already saved**. Resolve the reported issue, then regenerate the sheets with the recorded IDs. Use the same command whenever you need to isolate the step that introduced a seam.
+
+```sh
+run external evidence "$photo" "$operation" --revision "$committed" --view review \
+  | jq -er '.result.data.sheets[].artifact.path'
+```
+
+To check the finished edit, compare the original with the current revision, including edits made after the patch.
+
+```sh
+run external evidence "$photo" "$operation" --view review --baseline original \
+  | jq -er '.result.data.sheets[].artifact.path'
+```
+
+You can substitute a saved revision ID for `original` and select the revision shown in the middle panel with `--revision`. The selected revision must contain the operation. If a crop or warp prevents alignment, or the two full renders exceed the memory budget, omit `--baseline` to inspect the operation alone.
+
+For a dependency check, a difference map and the wider gallery comparison, run
+
+```sh
 run external inspect "$photo" "$operation" > patch-status.json
 run external evidence "$photo" "$operation" --view difference > patch-evidence.json
 run inspect compare "$photo" --roi 240,695,1810,1100 -o external-round-trip.jpg

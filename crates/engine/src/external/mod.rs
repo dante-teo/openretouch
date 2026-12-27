@@ -18,6 +18,7 @@ pub use transform::PatchTransform;
 
 pub use patch::{
     ExternalPatch, ExternalView, PatchApplication, PatchBlend, PatchDependency, PatchRestoration,
+    PatchReview, PatchSheet,
 };
 
 fn invalid(message: impl Into<String>) -> Error {

@@ -26,9 +26,65 @@ For portraits, lower creativity if the model invents texture. If you like the de
 
 Both modes use fit resizing and cap the long edge at 7,680 pixels. For example, a 3,000 × 2,000 photo at 4× produces 7,680 × 5,120 pixels. For Quality, the worker adjusts the input size to fit the selected factor. If the target is the same size or smaller, Fast and Quality at 2× or 4× skip inference. Quality at 1× still enhances the image.
 
+## Follow an export
+
+When stderr is a terminal, an interactive export or batch run shows updates like this one.
+
+```text
+Photo 3/5 · 279f4247 · Inference · 8/15 tiles · 01:42
+```
+
+This is the third photo in the saved plan. The current output has been running for 1 minute 42 seconds. The pinned Quality worker has finished 8 of its 15 inference tiles. **A full tile count only completes inference.** Compositing, encoding and publication can still take time.
+
+### Check a running batch from another terminal
+
+Replace `BATCH_ID` with the ID returned by `batch plan`. Use the same project and cache directory as the export. Each command reads one snapshot.
+
+```sh
+openretouch --project session.json --json batch show BATCH_ID --live \
+  | jq '.result.data | {status, progress}'
+```
+
+For a single output, take `job_id` from the progress record or find the job with `jobs list`.
+
+```sh
+openretouch --project session.json --json jobs show JOB_ID --live
+```
+
+| Observation | Interpretation |
+| --- | --- |
+| Tile counts are null | Check `stage`. Inference can start before the tile total is known. Some backends never report tiles. |
+| Time advances but the tile count stays the same | The export process is reporting while it waits. This alone cannot tell you whether inference is advancing. |
+| `progress` is null | No live snapshot is available. This can happen between outputs, after completion, when the cache is unavailable, or after an interruption. |
+| Saved status is `running` but snapshots have stopped | Check the exporting terminal and the cache location. If the process exited, inspect `batch show BATCH_ID --details` before using `batch resume BATCH_ID`. |
+
+The saved status confirms the outcome. Look for `completed` on a successful batch or `succeeded` on a successful job. Use `jobs verify JOB_ID` to check the published file against its recorded checksum.
+
+### Consume progress from a script
+
+The default `--progress auto` stays quiet with `--json` or redirected stderr. Choose `human` to force terminal-style updates, `off` to suppress them, or `json` to write one JSON object per line to stderr. The separate `--json` flag keeps stdout to one final response.
+
+```sh
+openretouch --project session.json --json --progress json batch run BATCH_ID \
+  >result.json 2>progress.jsonl
+jq -c 'select(.stage == "inference" and .completed_tiles != null) | {photo_index, photo_count, completed_tiles, total_tiles}' progress.jsonl
+jq '.result.data.status' result.json
+```
+
+The `jq` filter prints only updates with tile counts, including zero. To monitor all stages as they arrive, run `tail -f progress.jsonl` in another terminal.
+
+Stream records contain the same fields as `.result.data.progress` in a live snapshot.
+
+- Group updates by `job_id` and `attempt`. A retry may restart the count, and one photo may have several outputs. `batch_id` is null for a standalone export.
+- `photo_id` identifies the image. `photo_index` starts at 1 and refers to its position among `photo_count` photos.
+- `stage` can be `preparing`, `loading_model`, `inference`, `compositing`, `encoding` or `publishing`. Some exports skip stages. Read `completed_tiles` and `total_tiles` as absolute counts. Updates may repeat or skip intermediate counts.
+- `elapsed_ms` measures the current output attempt. `updated_at` is the snapshot time in Unix milliseconds.
+
+With `OPENRETOUCH_RENDER_PROFILE=1` and `--progress json`, profiling records share the stream. They have `"type":"render_profile"` and timing data in `profile`. Without JSON progress the benchmark prefix remains `openretouch.render_profile`.
+
 ## Settings and overrides
 
-The same example works as an `--settings` file or as the `options` object in an export preset.
+To reuse the [2× example](#quality-controls), save this JSON as `upscale.json` for `--settings` or use it as the `options` object in an export preset.
 
 ```json
 {"upscale":"quality","upscale_level":2,"upscale_creativity":3,"upscale_strength":0.6}

@@ -915,7 +915,18 @@ impl Project {
     }
 
     fn run_job(&mut self, job: Job, reuse: Option<&mut BatchRaster>) -> Result<Job> {
-        let _profile = crate::render_profile::RenderProfile::begin(job.id, job.attempt);
+        self.begin_progress(&job);
+        let result = self.execute_job(job, reuse);
+        self.end_progress();
+        result
+    }
+
+    fn execute_job(&mut self, job: Job, reuse: Option<&mut BatchRaster>) -> Result<Job> {
+        let _profile = crate::render_profile::RenderProfile::begin(
+            job.id,
+            job.attempt,
+            self.progress.json_profiles,
+        );
         let result = resource::budget().and_then(|budget| {
             self.render_execution.set(Some(RenderExecution {
                 job: job.id,
@@ -954,6 +965,7 @@ impl Project {
         if matches!(current.status, JobStatus::Failed) {
             return Err(failed_job(&current));
         }
+        self.report_progress(crate::ExportStage::Publishing, None);
         crate::render_profile::measure("publish", || self.publish(current))
     }
 
@@ -1075,6 +1087,7 @@ impl Project {
             .iter_mut()
             .for_each(Mapping::set_artifact_transform_id);
         let (width, height) = (raster.width, raster.height);
+        self.report_progress(crate::ExportStage::Encoding, None);
         let path = staging(job);
         let mut file = OpenOptions::new()
             .create_new(true)
@@ -1316,8 +1329,15 @@ mod tests {
         project.commit(tx).unwrap();
         fs::hard_link(staging(&pending), &pending.plan.path).unwrap();
         let root = project.file.path.clone();
-        drop(project);
+        project.begin_progress(&abandoned);
+        project.report_progress(ExportStage::Inference, Some((8, 15)));
         let mut reopened = Project::open(&root).unwrap();
+        assert_eq!(
+            reopened.job_progress(&abandoned).unwrap().completed_tiles,
+            Some(8)
+        );
+        drop(project);
+        assert!(reopened.job_progress(&abandoned).is_none());
         assert_eq!(
             reopened.cancel_job(pending.id, None).unwrap_err().code,
             ErrorCode::JobConflict

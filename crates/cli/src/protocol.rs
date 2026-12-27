@@ -124,6 +124,16 @@ pub(crate) enum Response {
     ExportPresets(Vec<ExportPreset>),
     WatermarkAsset(String),
     Batch(Batch),
+    BatchProgress {
+        id: Uuid,
+        status: BatchStatus,
+        progress: Option<ExportProgress>,
+    },
+    JobProgress {
+        id: Uuid,
+        status: JobStatus,
+        progress: Option<ExportProgress>,
+    },
     BatchReceipt(receipts::BatchReceipt),
     Batches(Page<BatchSummary>),
     BatchPhotos(Page<BatchPhoto>),
@@ -177,6 +187,13 @@ pub(crate) enum Response {
     ExternalPreparations(Vec<ExternalPreparation>),
     ExternalCandidate(ExternalCandidate),
     ExternalComparison(ExternalComparison),
+    PatchReview(PatchReview),
+    ReviewedPatch {
+        revision: Revision,
+        operation_id: Uuid,
+        review: Option<PatchReview>,
+        review_error: Option<Error>,
+    },
     ExternalAlignment(ExternalAlignment),
     PatchDependency(PatchDependency),
     ReviewReport(ReviewReport),
@@ -266,6 +283,49 @@ fn human(response: &Response, output: &mut impl Write) -> io::Result<()> {
                 )?;
             }
             Ok(())
+        }
+        Response::PatchReview(review)
+        | Response::ReviewedPatch {
+            review: Some(review),
+            ..
+        } => {
+            writeln!(
+                output,
+                "Revision {} · operation {}",
+                review.revision_id, review.operation_id
+            )?;
+            writeln!(output, "100% · {}", review.panels.join(" | "))?;
+            for page in &review.sheets {
+                let region = page.region;
+                writeln!(
+                    output,
+                    "{}×{} at {},{}  {}",
+                    region.width,
+                    region.height,
+                    region.x,
+                    region.y,
+                    page.artifact.path.display()
+                )?;
+            }
+            Ok(())
+        }
+        Response::ReviewedPatch {
+            revision,
+            operation_id,
+            review_error: Some(error),
+            ..
+        } => {
+            writeln!(
+                output,
+                "Saved revision {} · operation {}",
+                revision.id, operation_id
+            )?;
+            writeln!(output, "Review unavailable ({})", error.message)?;
+            writeln!(
+                output,
+                "Retry with external evidence {} {} --revision {} --view review",
+                revision.photo_id, operation_id, revision.id
+            )
         }
         Response::Jobs(jobs) => {
             for job in &jobs.items {

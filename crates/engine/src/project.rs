@@ -74,6 +74,7 @@ const SCHEMA: &[&str] = &[
 ];
 
 pub struct Project {
+    pub(crate) progress: crate::progress::Progress,
     pub(crate) root: PathBuf,
     pub(crate) db: Connection,
     pub(crate) file: ProjectFile,
@@ -539,6 +540,7 @@ impl Project {
             db,
             file,
             _workspace: workspace,
+            progress: Default::default(),
             render_execution: Default::default(),
             render_mask: Default::default(),
         })

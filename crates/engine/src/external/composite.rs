@@ -330,6 +330,10 @@ fn opaque_taps(raster: &Raster, i: usize) -> bool {
     .all(|j| raster.pixels[j][3] > 0.999)
 }
 
+pub(super) fn detail_eligible(pinned: &Raster, candidate: &Raster, i: usize) -> bool {
+    opaque_taps(pinned, i) && opaque_taps(candidate, i)
+}
+
 pub(super) fn change_candidate(
     source: &Raster,
     candidate: &mut Raster,
@@ -389,8 +393,7 @@ pub(super) fn change_candidate(
             }
             if let Some((pinned, weights, strength)) = detail
                 && weights[i] > 0.0
-                && opaque_taps(pinned, i)
-                && opaque_taps(original_detail.as_ref().unwrap(), i)
+                && detail_eligible(pinned, original_detail.as_ref().unwrap(), i)
             {
                 let scale = weights[i] * strength;
                 for (channel, value) in rgb.iter_mut().enumerate() {

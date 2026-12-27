@@ -21,6 +21,8 @@ mod pipeline;
 mod preset;
 mod preset_shape;
 mod preview;
+mod progress;
+pub use progress::{ExportProgress, ExportStage};
 mod project;
 mod project_file;
 mod quality;

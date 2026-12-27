@@ -51,19 +51,22 @@ struct Profile {
 pub(crate) struct RenderProfile {
     start: Option<Instant>,
     previous: Option<Profile>,
+    json_lines: bool,
 }
 
 impl RenderProfile {
-    pub(crate) fn begin(job: Uuid, attempt: u32) -> Self {
+    pub(crate) fn begin(job: Uuid, attempt: u32, json_lines: bool) -> Self {
         if std::env::var_os("OPENRETOUCH_RENDER_PROFILE").as_deref()
             != Some(std::ffi::OsStr::new("1"))
         {
             return Self {
+                json_lines,
                 start: None,
                 previous: None,
             };
         }
         Self {
+            json_lines,
             start: Some(Instant::now()),
             previous: ACTIVE.replace(Some(Profile {
                 job,
@@ -84,7 +87,12 @@ impl Drop for RenderProfile {
         {
             profile.elapsed_ns = start.elapsed().as_nanos().try_into().unwrap_or(u64::MAX);
             if let Ok(json) = serde_json::to_string(&profile) {
-                let _ = writeln!(io::stderr().lock(), "openretouch.render_profile {json}");
+                let mut stderr = io::stderr().lock();
+                if self.json_lines {
+                    let _ = writeln!(stderr, r#"{{"type":"render_profile","profile":{json}}}"#);
+                } else {
+                    let _ = writeln!(stderr, "openretouch.render_profile {json}");
+                }
             }
         }
     }
