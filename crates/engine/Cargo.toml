@@ -34,3 +34,6 @@ thiserror = "2"
 [target.'cfg(any(target_vendor = "apple", target_os = "linux"))'.dependencies]
 rustix = { version = "1", features = ["fs"] }
 libc = "0.2"
+
+[build-dependencies]
+cc = "1"

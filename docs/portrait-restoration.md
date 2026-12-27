@@ -32,6 +32,10 @@ Stage 0 pins the original before edits. Use an unmasked preparation and the enti
 
 ## 2. Locate the face automatically
 
+Choose one path for `portrait.json`. Use the default below for automatic alignment, [two-pass refinement](#two-pass-refinement-on-macos) for an already aligned PNG pair, or [supplied points](#supply-measurements-when-needed) to select particular features. All three paths continue at [step 3](#3-review-the-proposed-correction).
+
+### Default automatic detection
+
 Automatic detection runs on Apple Silicon and needs access to the Mac graphics service. OpenRetouch looks for `face.task` and MediaPipe Tasks 0.10.35 `libmediapipe.dylib` in this order.
 
 1. The directory set by `OPENRETOUCH_PORTRAIT_DIR`, if set.
@@ -48,6 +52,43 @@ jq -n --arg preparation "$prep" --arg candidate "$candidate" \
 ```
 
 OpenRetouch measures 478 points on each image at three scales. At least two scales must agree on a principal face. The review saves the resolved crop and points for regional selection. Keep the original two-ID request to repeat automatic detection. Reusing the resolved manual points limits refinement to the supplied groups. Inspect the outer eye corners, gaze, lip opening and visible teeth on the sheet. A different pose, an obscured face or several similarly sized faces can prevent a reliable match.
+
+### Two-pass refinement on macOS
+
+Choose `refine` to reproduce the custom `--refine` workflow. The guide supplies facial geometry and expression. The generated candidate supplies the output dimensions, lighting and texture. The engine uses the original framing, so check that the same face appears in the same position after scaling.
+
+- Use the full, unmasked stage 0 guide and the entire candidate from step 1. Both must be PNGs. The oriented aspect ratios must agree within 2%.
+- Every pixel in both images must be opaque. An unused alpha channel is fine. The worker processes RGB, so OpenRetouch rejects even partial transparency before measurement.
+- Omit `mode` and `face`. Manual transforms are rejected. A supplied face rectangle must contain the detected face and only controls the preview. It cannot restrict the correction.
+
+**Set up the worker once.** This path uses the system ColorSync sRGB profile, ImageMagick 7 with Little CMS on your `PATH`, and the legacy MediaPipe FaceMesh Python API. It does not use the default detector’s `face.task` or `OPENRETOUCH_PORTRAIT_DIR`. Run in a Mac session with graphics access. The reference comparison used ImageMagick 7.1.2-38 and the package versions below.
+
+```bash
+python3.12 -m venv "$HOME/.venvs/openretouch-refine"
+"$HOME/.venvs/openretouch-refine/bin/python" -m pip install \
+  mediapipe==0.10.21 opencv-contrib-python==4.11.0.86 numpy==1.26.4
+```
+
+**Create the request.** In the terminal from step 1, set the absolute interpreter path. OpenRetouch defaults to `python3` when the variable is unset. Check that the CLI lists `refine` before proceeding.
+
+```bash
+export OPENRETOUCH_REFINE_PYTHON="$HOME/.venvs/openretouch-refine/bin/python"
+openretouch schema portrait-request | jq -er '."$defs".PortraitLandmarks.oneOf[].properties.type.const | select(. == "refine")'
+jq -n --arg preparation "$prep" --arg candidate "$candidate" \
+  '{$preparation,$candidate,landmarks:{type:"refine"}}' > portrait.json
+```
+
+Continue to [step 3](#3-review-the-proposed-correction). Keep this `portrait.json` to repeat measurement. The saved review shows `mode.type` as `original` and `landmarks.type` as `manual` because it stores the resolved points for regional editing. Resubmitting those points selects manual matching. Acceptance, undo and export of the saved correction work without the worker.
+
+#### If the review stops
+
+| Symptom | What to check |
+| --- | --- |
+| A guide or candidate must be fully opaque | Check transparent borders and partially transparent pixels. If a solid background is appropriate, composite onto it deliberately and import the new PNG. |
+| Input differs from its recorded hash | OpenRetouch verifies both temporary copies before measurement. Restore the exact original if it changed. For an intentional replacement, import it again and use the new IDs. |
+| FaceMesh is missing or cannot create an OpenGL context | Check the configured interpreter and run in a Mac session with graphics access. Installing the default detector files will not fix this worker. |
+| Missing, ambiguous or unstable face | Check for competing faces, occlusion and changes in pose. At least two of three scales must identify a principal face in each image. |
+| Framing or displacement rejected | Check the orientation, crop and eye spacing. If the frames need global alignment, try the default automatic path. |
 
 ### Supply measurements when needed
 
@@ -89,7 +130,7 @@ jq '{alignment,refinement,regions:[.regions[]|{region,attempted,matched,status}]
 ort project extract-asset "$(jq -er '.sheet.path' review.json)" review.png
 ```
 
-Open `review.png`. From left to right the panels show the original, aligned candidate and proposed result. Both images are sampled at the same scale before matching. The 720-pixel limit on each panel’s long edge applies only to the preview. The project saves the sheet, alignment and proposed correction without changing the current revision of the original.
+Open `review.png`. From left to right the panels show the original, aligned candidate and proposed result. The 720-pixel limit on each panel’s long edge applies only to the preview. The project saves the sheet, alignment and proposed correction without changing the current revision of the original.
 
 ### Read the refinement measurements
 
@@ -97,6 +138,7 @@ Open `review.png`. From left to right the panels show the original, aligned cand
 | --- | --- |
 | `detections` | Successful scales on the reference and candidate, in that order. `[0,0]` means the request supplied points. |
 | `area` | Rectangle storing the patch in native candidate pixels. It can include unchanged pixels. The reviewed `request.face` uses reference placement coordinates. |
+| `outer_eye_distance` | Distance between the outer eye corners in candidate pixels. Multiply by `max_fine_fraction` to get the largest fine shift in pixels. |
 | `changed_pixels` | Pixels changed in the working raster. Rounding during 8-bit export can reduce the visible count. |
 | `structure_error` | Mean absolute medium-scale luminance difference before correction, after geometry and after fusion, in 8-bit display units. Compare values within the same review. Smaller values mean closer structural agreement. |
 | `max_fine_fraction` | Largest second-pass shift divided by the outer eye-corner distance. The limit is 0.018, or 3.6 pixels for a 200-pixel span. |
@@ -104,7 +146,9 @@ Open `review.png`. From left to right the panels show the original, aligned cand
 
 If the entire `refinement` field is absent, inspect the regional statuses and proposed strokes. A refined review can have empty `strokes` arrays even when a correction is ready.
 
-The matcher normalizes local contrast and rejects shifts without an improvement. It interpolates reliable shifts and limits adjacent differences to prevent folds. A gradient-weighted Lucas–Kanade pass resolves smaller edges around the eyes, nostrils and mouth. The combined field samples the native candidate once using bicubic interpolation. A soft mask transfers medium-scale differences around facial features and expression lines. Limited color changes stay near the eyes, nose and mouth. Check catchlights and skin transitions at 100% before delivery.
+**Two-pass refinement.** With `refine`, the first bicubic pass adjusts facial geometry. The second aligns finer edges around the eyes, nose and mouth. Expression recovery uses the lighting estimate from before the second pass. The middle `structure_error` value measures the first pass alone. Each region’s `matched` count includes points with positive patch reliability. These counts describe the result and never reduce the correction.
+
+**Default and supplied landmarks.** The matcher normalizes local contrast and rejects shifts without an improvement. It interpolates reliable shifts and limits adjacent differences to prevent folds. A gradient-weighted Lucas–Kanade pass resolves smaller edges around the eyes, nostrils and mouth. The combined field samples the native candidate once using bicubic interpolation. A soft mask transfers medium-scale differences around facial features and expression lines. Limited color changes stay near the eyes, nose and mouth. Check catchlights and skin transitions at 100% before delivery.
 
 | Region status in JSON | Sheet label | What to check |
 | --- | --- | --- |
@@ -113,7 +157,7 @@ The matcher normalizes local contrast and rejects shifts without an improvement.
 | `insufficient_evidence` | weak | No corrections were proposed for this region. Check visibility and point placement. |
 | `review_alignment` | review | Registration was ambiguous or lacked context. Review the framing before trying again. |
 
-A region needs at least two distinct matches covering at least one third of its supplied points. Refinement counts each reference and candidate grid location at most once per region. Repeated points still count toward `attempted`. The matcher checks local patches in both directions and looks for corresponding edges. Match counts measure geometric support. They cannot establish whether teeth, jewelry or other generated details are authentic.
+For default and supplied landmarks, a region needs at least two distinct matches covering at least one third of its supplied points. Refinement counts each reference and candidate grid location at most once per region. Repeated points still count toward `attempted`. The matcher checks local patches in both directions and looks for corresponding edges. Match counts measure geometric support. They cannot establish whether teeth, jewelry or other generated details are authentic.
 
 If `alignment` is `local_inconsistency`, inspect the pose and expression closely. Some regions can still receive corrections. To diagnose framing, run `ort external align` with a separate request containing the preparation and candidate IDs. See `openretouch schema portrait-request` for manual control points. Use `"mode":{"type":"original"}` only when you have verified that the frames already line up after scaling.
 
@@ -179,7 +223,7 @@ For example, use `{"name":"smile","area":{"type":"ellipse","rect":{"x":240,"y":3
 
 ## 4. Accept, compare and export
 
-Accept only after reviewing the sheet. At least one region must be `corrected`. Acceptance creates a separate photo with the imported candidate as its initial revision. The reviewed native correction is an editable external patch with adjustable strength. Sparse and older stroke reviews replay as Liquify operations. For refined reviews, acceptance also saves a preparation for the result patch, so `external list` can show a second preparation. Use the original preparation and review IDs to reopen the review.
+Accept only after reviewing the sheet. For a refined review, check that `refinement.correction` is present and non-null. For a stroke-only review, check that at least one region has strokes. Acceptance creates a separate photo with the imported candidate as its initial revision. The reviewed native correction is an editable external patch with adjustable strength. Sparse and older stroke reviews replay as Liquify operations. For refined reviews, acceptance also saves a preparation for the result patch, so `external list` can show a second preparation. Use the original preparation and review IDs to reopen the review.
 
 ```bash
 review=$(jq -er '.id' review.json)
@@ -194,6 +238,16 @@ Here `original` refers to the generated candidate on the new photo. The comparis
 ```bash
 ort export "$result" --revision original -o candidate.png
 ```
+
+### Compare against a reference PNG
+
+For the custom `--refine` comparison, export the newly accepted revision at full strength and native size in 8-bit sRGB. The standard PNG export above defaults to 16 bits. Use a fresh filename so the reference stays intact.
+
+```bash
+ort export "$result" --bits 8 -o native.png
+```
+
+Compare decoded RGB pixels with the expected `refined.png`. Compression and metadata can change file hashes even when the pixels match. The review’s `changed_pixels` compares the correction with the generated candidate, so it can be positive even when the export matches the reference exactly. See the [batch comparison procedure](development.md#verify-two-pass-portrait-refinement) for multiple pairs.
 
 ## Reopen a saved review
 

@@ -1,3 +1,5 @@
+#[cfg(target_os = "macos")]
+mod custom;
 mod flow;
 mod matching;
 mod mesh;
@@ -37,6 +39,8 @@ pub struct PortraitRequest {
 pub enum PortraitLandmarks {
     #[default]
     Automatic,
+    #[schemars(description = "Full-frame PNG refine with FaceMesh and ImageMagick on macOS.")]
+    Refine,
     Vision {
         analysis: Uuid,
         subject: Uuid,
@@ -116,7 +120,9 @@ impl PortraitRequest {
         placement: PixelRegion,
     ) -> Result<[Vec<XY>; 4]> {
         let groups = match &self.landmarks {
-            PortraitLandmarks::Automatic => return Err(invalid("unresolved portrait landmarks")),
+            PortraitLandmarks::Automatic | PortraitLandmarks::Refine => {
+                return Err(invalid("unresolved portrait landmarks"));
+            }
             PortraitLandmarks::Manual {
                 left_eye,
                 right_eye,
@@ -275,6 +281,15 @@ impl Project {
             ));
         }
         let place = candidate.placement;
+        if matches!(request.landmarks, PortraitLandmarks::Refine) {
+            if !matches!(
+                request.mode,
+                AlignmentMode::Automatic | AlignmentMode::Original
+            ) {
+                return Err(invalid("refine requires original framing"));
+            }
+            request.mode = AlignmentMode::Original;
+        }
         let alignment = self.align_external(ExternalAlignmentRequest {
             preparation: prep.id,
             candidate: candidate.id,
@@ -309,9 +324,26 @@ impl Project {
             },
         );
         let mut image = store::pixels(self, prep.id, &candidate.asset)?;
-        let detected = if matches!(request.landmarks, PortraitLandmarks::Automatic) {
-            let detector = crate::vision::PortraitDetector::locate(self)?;
-            let detected = mesh::Mesh::automatic(&detector, &reference, &image, matrix)?;
+        let (detected, rendered): (_, Option<refine::Refinement>) = match request.landmarks {
+            PortraitLandmarks::Automatic => {
+                let detector = crate::vision::PortraitDetector::locate(self)?;
+                let mesh = mesh::Mesh::automatic(&detector, &reference, &image, matrix)?;
+                (Some(mesh), None)
+            }
+            #[cfg(target_os = "macos")]
+            PortraitLandmarks::Refine => {
+                let (mesh, result) = custom::run(self, &prep, original, &reference, &image)?;
+                (Some(mesh), Some(result))
+            }
+            #[cfg(not(target_os = "macos"))]
+            PortraitLandmarks::Refine => {
+                return Err(invalid(
+                    "refine requires macOS with the ColorSync sRGB profile",
+                ));
+            }
+            PortraitLandmarks::Manual { .. } | PortraitLandmarks::Vision { .. } => (None, None),
+        };
+        if let Some(detected) = &detected {
             let (face, landmarks) = detected.source_points(matrix, place);
             if let Some(crop) = request.face
                 && !Rect::from(face).fits(Rect::from(crop))
@@ -322,10 +354,7 @@ impl Project {
             }
             request.face.get_or_insert(face);
             request.landmarks = landmarks;
-            Some(detected)
-        } else {
-            None
-        };
+        }
         let face = request
             .face
             .ok_or_else(|| invalid("provide a face crop with explicit landmarks"))?;
@@ -353,7 +382,10 @@ impl Project {
         let source = transform::resample(source, zoom, w, h)?;
         let id = Uuid::new_v4();
         let (regions, refinement) = if let Some(mesh) = mesh.filter(|_| qualified) {
-            let result = refine::run(&reference, &image, matrix, face, &mesh)?;
+            let result = match rendered {
+                Some(result) => result,
+                None => refine::run(&reference, &image, matrix, face, &mesh)?,
+            };
             let correction = if result.changed > 0 {
                 pipeline::blit(&mut image, &result.pixels, result.area.x, result.area.y);
                 Some(store::raster_file(

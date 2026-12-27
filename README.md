@@ -118,7 +118,9 @@ If a generated portrait changes the eyes, nose or smile, [automatically align fa
 
 To keep the original expression, [choose a source for each region](docs/portrait-restoration.md#use-different-sources-for-the-eyes-mouth-and-skin). You can [try several Quality strengths with one inference](examples/upscale.md#compare-strengths) and use the chosen export for the eyes and mouth while keeping skin and hair from the generated candidate.
 
-Automatic detection needs Apple Silicon and the [MediaPipe files](docs/portrait-restoration.md#2-locate-the-face-automatically). You can also [supply points manually](docs/portrait-restoration.md#supply-measurements-when-needed) without a model.
+Default automatic detection needs Apple Silicon and the [MediaPipe files](docs/portrait-restoration.md#2-locate-the-face-automatically). You can also [supply points manually](docs/portrait-restoration.md#supply-measurements-when-needed) without a model.
+
+On macOS, use [two-pass portrait refinement](docs/portrait-restoration.md#two-pass-refinement-on-macos) when the guide and generated PNG already share the same framing. Set `"landmarks":{"type":"refine"}`. Both images must be fully opaque. Creating the review requires ImageMagick and Python FaceMesh. You can accept, adjust and export the saved correction without them.
 
 **Project compatibility.** Keep a copy if you use an older editor. A portrait import requires format 2. Saving regional sources requires at least format 3, even after undo. **Saving a refined portrait review requires format 4**, even before you accept it. Ordinary patch previews and export reviews leave the format unchanged.
 

@@ -28,7 +28,7 @@ const FOLDS: &[usize] = &[
 
 pub(super) struct Region {
     pub name: &'static str,
-    indices: &'static [usize],
+    pub(super) indices: &'static [usize],
     pub radius: f32,
     pub weight: f32,
     pub focus: f32,

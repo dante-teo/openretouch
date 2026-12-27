@@ -3,7 +3,9 @@
 ## Unit and integration tests
 
 Use stable Rust (including rustfmt and Clippy) and Python 3.12 on Linux
-x86-64 or Apple Silicon. From the checkout root:
+x86-64 or Apple Silicon. On macOS, Cargo also builds the portrait kernel
+with a C++17 compiler from Xcode or the Command Line Tools. Core tests run
+without ImageMagick or FaceMesh. From the checkout root:
 
 ```bash
 python3.12 -m venv target/test-env
@@ -204,7 +206,10 @@ cargo test --locked -p openretouch --features e2e -- --test-threads=4
 ### Portrait matching and project compatibility
 
 [Portrait review](portrait-restoration.md) saves evidence before acceptance.
-Keep the following invariants when changing matching or persistence.
+The grid, match-count and crop-fade rules below apply to default and
+supplied landmarks. [Two-pass refinement](#verify-two-pass-portrait-refinement)
+has its own sampling rules. All paths share the project compatibility and
+acceptance requirements.
 
 - Resample the source and candidate to the same panel dimensions before
   comparing edges. Different filtering paths can create a false displacement
@@ -256,6 +261,60 @@ cargo test --locked -p openretouch --features e2e --test retouch_workflows -- --
   portrait_refinement_reopens_the_reviewed_asset_and_rejects_tampering \
   regional_sources_preserve_protections_and_report_actual_landmark_mix
 ```
+
+### Verify two-pass portrait refinement
+
+The macOS `refine` path uses the full candidate grid. Preserve these boundaries
+when changing [the engine](../crates/engine/src/external/portrait/custom.rs).
+
+1. Reject any nonopaque guide or candidate pixel before the RGB worker runs.
+   Verify the completed temporary files against the preparation’s source hash
+   and the retained candidate’s hash. A same-length substitution can pass a
+   size check. Keep the model-free transparency and substitution tests above.
+2. [The worker](../crates/engine/src/external/portrait/refine/landmarks.py)
+   orients and converts both inputs to 8-bit sRGB **before** resizing.
+   FaceMesh measures each frame at 1×, 0.78× and 1.35×. OpenCV resizes the
+   guide for patch matching. ImageMagick separately resizes it for fusion.
+   The native input has 478 rows of 11 doubles. Each row contains normalized
+   `x, y, sx, sy` for the guide and candidate, then `dx, dy` in candidate
+   pixels and patch reliability.
+3. [Geometry correction](../crates/engine/src/external/portrait/refine/restore.cpp)
+   requires at least 40 stable anchors and rejects local area ratios outside
+   0.5–1.7. Keep both bicubic passes and their separate rounding to 8 bits.
+   [Feature alignment](../crates/engine/src/external/portrait/refine/feature.hpp)
+   changes the second sample. [Expression recovery](../crates/engine/src/external/portrait/refine/expression.hpp)
+   retains the lighting estimate from the first pass. The review crop and
+   regional match counts do not attenuate the correction.
+
+The synthetic `two_pass_refine_matches_reference_rgb` test checks the RGB
+digest against the reference C++ executable. To check the complete workflow,
+use a Mac with graphics access and the [worker environment](portrait-restoration.md#two-pass-refinement-on-macos).
+The optional [CLI test](../crates/cli/tests/refine_parity.rs) runs separately
+from the daily suites. It selects immediate child folders containing
+`refined.png`. Each must also contain `quality.png` and `imagegen.png`.
+
+From the checkout root, set `PORTRAIT_CASES` to the parent of those folders.
+The test passes `FACE_PYTHON` to the portrait command as
+`OPENRETOUCH_REFINE_PYTHON`. Use a fresh output path for every run.
+
+```bash
+export PORTRAIT_CASES=/path/to/cases
+mkdir -p target
+run=$(mktemp -d "$PWD/target/refine-check.XXXXXXXX")
+FACE_PYTHON="$HOME/.venvs/openretouch-refine/bin/python" \
+  PORTRAIT_RESULTS="$run/results" \
+  cargo test --release --locked -p openretouch --features e2e --test refine_parity -- --ignored --nocapture
+```
+
+Check the case names and count in the log. Each case must report
+`changed=0 max=0 mae=0` for the accepted 8-bit export against the reference.
+These are differing pixels, maximum channel error and mean absolute channel
+error. The test validates each project and keeps `native.png` and `review.json`
+in its result folder. Inspect matching facial crops at 100% when diagnosing
+differences. Keep personal images and review files out of Git.
+
+The ten-pair macOS comparison covered 15,723,935 pixels with zero RGB
+differences. The test accepts any nonempty set of complete case folders.
 
 ### Patch review and export progress
 

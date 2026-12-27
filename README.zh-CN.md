@@ -117,7 +117,9 @@ openretouch --project edit.json export "$photo_id" -o final.jpg
 
 要保留眼神、抿嘴力度和露齿程度，可以[逐部位选来源](docs/portrait-restoration.md#use-different-sources-for-the-eyes-mouth-and-skin)。例如用选好的 Quality 版本覆盖双眼和嘴部，皮肤和发丝沿用生成候选。复查时可以分别看原片与候选的轮廓匹配情况，以及各部位实际采用的像素来源。
 
-自动检测需要 Apple Silicon 和 [MediaPipe 文件](docs/portrait-restoration.md#2-locate-the-face-automatically)。没有模型时，也可以[手动标注五官](docs/portrait-restoration.md#supply-measurements-when-needed)。
+默认的自动检测需要 Apple Silicon 和 [MediaPipe 文件](docs/portrait-restoration.md#2-locate-the-face-automatically)。没有模型时，也可以[手动标注五官](docs/portrait-restoration.md#supply-measurements-when-needed)。
+
+在 macOS 上，如果参考图和生成图构图一致，且两张 PNG 都完全不透明，可以设置 `"landmarks":{"type":"refine"}`，启用[两次采样的五官和表情校正](docs/portrait-restoration.md#two-pass-refinement-on-macos)。生成预览需要 ImageMagick 和 Python 版 FaceMesh。预览保存后，接受校正、调整强度和导出都不再需要这两个工具。
 
 **项目兼容性。** 如果还要使用旧版编辑器，先另存一份项目。用 `"portrait": true` 导入需要格式版本 2。保存分区来源至少需要版本 3，撤销后仍然如此。**保存人像精修预览就需要版本 4**，即使尚未接受校正。普通补丁预览和导出复查不会升级格式。
 

@@ -115,7 +115,7 @@ fn write_asset(
     Ok(result)
 }
 
-fn open_asset(project: &Project, id: Uuid, asset: &ExternalAsset) -> Result<File> {
+pub(super) fn open_asset(project: &Project, id: Uuid, asset: &ExternalAsset) -> Result<File> {
     let relative = relative(id);
     if asset.path.components().count() != 3 || !asset.path.starts_with(&relative) {
         return Err(Error::invalid_project("invalid external asset reference"));

@@ -1092,6 +1092,7 @@ dependencies = [
  "base64",
  "blake3",
  "bytemuck",
+ "cc",
  "flate2",
  "font8x8",
  "image",
