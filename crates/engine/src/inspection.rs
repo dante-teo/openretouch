@@ -10,6 +10,74 @@ use crate::{
     project::hash_path,
 };
 
+pub(crate) struct Package {
+    pub(crate) path: PathBuf,
+    staging: tempfile::TempDir,
+}
+
+impl Package {
+    pub(crate) fn new(project: &Project, path: &Path) -> Result<Self> {
+        let path = project.retained_review_directory(path)?;
+        let name = path
+            .file_name()
+            .ok_or_else(|| Error::argument("supply a new review directory"))?;
+        let parent = path.parent().unwrap().canonicalize()?;
+        let path = parent.join(name);
+        crate::project::path_text(&path)?;
+        if path.starts_with(&project.root) || path.starts_with(project.cache_root()) {
+            return Err(Error::argument(
+                "choose a review directory outside working storage",
+            ));
+        }
+        if path.symlink_metadata().is_ok() {
+            return Err(Error::new(
+                ErrorCode::OutputCollision,
+                format!(
+                    "{} already exists, choose a new review directory",
+                    path.display()
+                ),
+            ));
+        }
+        Ok(Self {
+            path,
+            staging: tempfile::Builder::new()
+                .prefix(crate::storage::TEMP_PREFIX)
+                .tempdir_in(parent)?,
+        })
+    }
+
+    pub(crate) fn directory(&self) -> &Path {
+        self.staging.path()
+    }
+
+    pub(crate) fn finish(self, manifest: &impl serde::Serialize) -> Result<()> {
+        let json = serde_json::to_string(manifest)?;
+        fs::write(self.directory().join("manifest.json"), &json)?;
+        let html = include_str!("export_review.html").replacen(
+            "{{MANIFEST}}",
+            &json.replace('<', "\\u003c"),
+            1,
+        );
+        fs::write(self.directory().join("index.html"), html)?;
+        #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+        {
+            use rustix::fs::{CWD, RenameFlags, renameat_with};
+            renameat_with(
+                CWD,
+                self.directory(),
+                CWD,
+                &self.path,
+                RenameFlags::NOREPLACE,
+            )
+            .map_err(std::io::Error::from)?;
+        }
+        #[cfg(not(any(target_vendor = "apple", target_os = "linux")))]
+        fs::rename(self.directory(), &self.path)?;
+        let _ = self.staging.keep();
+        Ok(())
+    }
+}
+
 pub(crate) fn directory(project: &Project, directory: &Path) -> Result<PathBuf> {
     if directory == project.review_artifact_directory() {
         crate::cache::prepare(directory)?;
@@ -27,22 +95,30 @@ pub(crate) fn publish(
     raster: &Raster,
     bits: Option<u8>,
 ) -> Result<(PathBuf, String)> {
+    let staged = stage_png(directory, raster, bits)?;
+    persist_png(project, directory, name, staged)
+}
+
+pub(crate) fn stage_png(
+    directory: &Path,
+    raster: &Raster,
+    bits: Option<u8>,
+) -> Result<tempfile::NamedTempFile> {
     let mut staged = crate::storage::staging_file(directory)?;
     let options = ExportOptions {
         bits,
         ..Default::default()
     };
-    let profile = options.profile.icc()?;
     export::encode(
         raster,
         OutputFormat::Png,
         90,
         &options,
         &Metadata::default(),
-        &profile,
+        &options.profile.icc()?,
         staged.as_file_mut(),
     )?;
-    persist_png(project, directory, name, staged)
+    Ok(staged)
 }
 
 pub(crate) fn persist_png(

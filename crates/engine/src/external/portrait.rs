@@ -84,7 +84,7 @@ fn translate(x: f64, y: f64) -> PatchTransform {
 }
 
 impl PortraitRequest {
-    fn points(
+    pub(super) fn points(
         &self,
         project: &Project,
         prep: &ExternalPreparation,
@@ -145,7 +145,8 @@ impl PortraitRequest {
             }
         };
         let f = self.face;
-        if groups.iter().map(Vec::len).sum::<usize>() > 128
+        if !Rect::from(f).fits(Rect::image(placement.width, placement.height))
+            || groups.iter().map(Vec::len).sum::<usize>() > 128
             || groups.iter().flatten().any(|&[x, y]| {
                 !(f.x as f64..(f.x + f.width) as f64).contains(&x)
                     || !(f.y as f64..(f.y + f.height) as f64).contains(&y)

@@ -9,6 +9,7 @@ mod delivery;
 mod error;
 mod export;
 mod export_preset;
+mod export_review;
 mod external;
 mod geometry;
 mod heif;
@@ -56,6 +57,7 @@ pub use export::{
     PngCompression, ProfileInfo, TiffCompression,
 };
 pub use export_preset::ExportPreset;
+pub use export_review::*;
 pub use external::*;
 pub use geometry::{AspectRatio, Canvas, Composition, Homography, Resample};
 pub use lens::{Distortion, LensMapping, LensProfile, LensSelection, RadialMap};
@@ -84,6 +86,7 @@ pub use sampling::{
 
 pub use selection::*;
 pub use style::*;
+pub use upscale::{UpscaleComparison, UpscaleVariant};
 pub use vision::*;
 
 pub use watermark::{Watermark, WatermarkAnchor, WatermarkPosition, WatermarkWidth};

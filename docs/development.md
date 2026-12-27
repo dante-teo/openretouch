@@ -219,17 +219,43 @@ Keep the following invariants when changing matching or persistence.
 - Acceptance creates a separate photo. Its initial revision must still render
   after the external file is removed. Compare lossless exports of the initial
   and accepted revisions to check pixels outside the warp.
+- [Regional sources](portrait-restoration.md#regional-source-rules) are part
+  of the external patch definition. A saved revision containing sources
+  requires project format 3, even when it is only in undo history. Keep the
+  field absent on previous single-source patches so their persisted stage
+  keys and receipts keep working. Preview and apply share validation.
+  Landmark match counts describe the reviewed primary candidate. Compute
+  actual selection weights after protection, opacity, alpha and later overrides.
 
 For a focused check, run these synthetic cases without models or personal photos.
 
 ```bash
 cargo test --locked -p openretouch --features e2e --test retouch_workflows -- --exact \
   identical_large_portraits_keep_their_contours \
-  portrait_review_preserves_native_candidate_and_undo
+  portrait_review_preserves_native_candidate_and_undo \
+  regional_sources_preserve_protections_and_report_actual_landmark_mix
 ```
 
 ### Patch review and export progress
 
+- [Delivery review](export-review.md) verifies a recorded single-image job,
+  decodes the artifact and checks the pinned revision’s coordinate mapping.
+  A review error must preserve the completed export. Reuse inspection points
+  only across matching source, framing, deformation and output dimensions.
+  The viewer and the optional native sheets use the same display panels.
+  `delivered_review_tracks_the_real_file_and_reopens_a_replaced_patch`
+  exercises the mapping, recheck and revision guard in `retouch_workflows`.
+  To check Difference at 100%, compare two PNGs with a shared translucent
+  edge and one changed color. The shared edge and fully transparent areas
+  should be black. Only the changed color should be visible.
+- [Quality comparisons](../examples/upscale.md#compare-strengths) share the
+  worker result before blending. Keep effective input pixels, output size,
+  model, runtime, level and Creativity in the key. A cache miss or checksum
+  failure follows the normal worker path. The synthetic `render_workflows`
+  case `quality_reuses_only_verified_unblended_inference` counts launches
+  and compares actual pixels across full exports and cropped comparisons.
+  Comparison, export and review share a resize plan. Replaying a saved
+  focus point in review must preserve its grid without invoking the worker.
 - [Patch review](../examples/visual-showcase.md#check-the-applied-patch-at-native-resolution)
   runs after the revision is committed. Keep the operation and revision IDs
   available on evidence failure. When comparing full revisions, reserve the

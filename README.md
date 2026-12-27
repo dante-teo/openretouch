@@ -65,6 +65,7 @@ Save a tighter crop around the kitten and daisies as a new revision. The full fr
 - **Develop and grade.** Work with camera RAW, HEIC, JPEG, PNG, or TIFF. Adjust exposure, curves, white balance, and color, or build a reusable look from a reference photo.
 - **Retouch at native resolution.** Heal blemishes, repair flyaways, and refine skin texture. Use soft masks to target an area and protect nearby detail. For edits made in another tool, bring the result back as an aligned, editable patch.
 - **Review individual edits.** Compare revisions, inspect masks and donor pixels, or preview a correction before accepting it. After applying an external patch, [check its seams at 100%](examples/visual-showcase.md#check-the-applied-patch-at-native-resolution).
+- **Check the delivered file.** [Walk patch edges on the actual export](docs/export-review.md), pin a problem, draft a local repair and compare the next export at the same coordinates.
 - **Deliver a whole shoot.** Reuse presets, check for filename collisions, [follow export progress](examples/upscale.md#follow-an-export), and resume interrupted batches. Export color-managed JPEG, PNG, or TIFF with control over ICC profiles, metadata, sizing, and watermarks.
 
 ## Install
@@ -115,7 +116,17 @@ Imports reference your originals by default. Use `import --copy` to embed a copy
 
 If a generated portrait changes the eyelids, smile or jawline, [compare it with the original and preview local corrections](docs/portrait-restoration.md). Acceptance creates a separate photo at the generated image’s native size. You can undo the correction and keep working on either photo.
 
-Check that `openretouch external portrait --help` is available. Importing with `"portrait": true` switches the project to **format version 2**. Keep a separate copy before importing if you need to open the project in a version 1 editor.
+To keep the original expression, [choose a source for each region](docs/portrait-restoration.md#use-different-sources-for-the-eyes-mouth-and-skin). You can [try several Quality strengths with one inference](examples/upscale.md#compare-strengths) and use the chosen export for the eyes and mouth while keeping skin and hair from the generated candidate.
+
+**Compatibility.** A `"portrait": true` import requires project format 2. Saving a patch with regional sources requires format 3, including after undo. Keep a copy first if you need an older editor. Previewing a patch or reviewing an export leaves the format unchanged.
+
+### Review a final export
+
+```sh
+openretouch --project edit.json export PHOTO_ID -o first.jpg --review --sheet-limit 3
+```
+
+Open `first.review/index.html` locally. Use the arrow keys to follow patch boundaries, `F` for the whole frame, `1` for 100% and `M` for the mask. Click a problem area, save a note and draft a repair. [Preview, apply and reopen the same spot](docs/export-review.md#repair-one-area-and-recheck-it). For a file you already exported, use `review export first.jpg -o another-review`.
 
 ### Check a patch or a running export
 
@@ -126,7 +137,9 @@ openretouch --project edit.json external evidence PHOTO_ID OPERATION_ID --view r
 openretouch --project edit.json batch show BATCH_ID --live
 ```
 
-Replace the IDs with those from your project. Run the second command in another terminal during a [batch export](examples/upscale.md#follow-an-export). Quality can show completed tiles within the current photo. The final tile finishes inference. Check the batch status for delivery completion.
+Replace the IDs with those from your project. In the [three-panel review](examples/visual-showcase.md#check-the-applied-patch-at-native-resolution), green shows the primary candidate and yellow shows a regional candidate. Use `--view masks` to check how much restoration remains after regional overrides.
+
+Run the second command in another terminal during a [batch export](examples/upscale.md#follow-an-export). Quality can show completed tiles within the current photo. The final tile finishes inference. Check the batch status for delivery completion.
 
 ### Opening an older `.orp` project
 

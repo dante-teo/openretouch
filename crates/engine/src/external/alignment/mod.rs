@@ -550,7 +550,6 @@ pub(super) fn review_regions(
     reference: &Raster,
     aligned: &Raster,
     stable: &[f32],
-    support: &[f32],
 ) -> Vec<AlignmentRegion> {
     let reg = Registration {
         reference,
@@ -566,14 +565,7 @@ pub(super) fn review_regions(
     proposal
         .regions
         .into_iter()
-        .filter(|tile| {
-            let r = tile.region;
-            tile.attempted >= 4
-                && (r.y..r.y + r.height).any(|y| {
-                    let i = (y * reference.width + r.x) as usize;
-                    support[i..i + r.width as usize].iter().any(|&w| w >= 0.25)
-                })
-        })
+        .filter(|tile| tile.attempted >= 4)
         .collect()
 }
 

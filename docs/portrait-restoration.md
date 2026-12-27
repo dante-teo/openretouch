@@ -1,8 +1,8 @@
 # Generative Portrait Restoration
 
-Use this workflow when you like a generated portrait’s lighting and texture but the eyes, smile or jawline have shifted. Start with one principal face in a similar pose, expression and framing. Generate the candidate in the tool of your choice. OpenRetouch uses the original for geometry and samples every output pixel from the candidate.
+Use this workflow when you like a generated portrait’s lighting and texture but the eyes, smile or jawline have shifted. Start with one principal face in a similar pose, expression and framing. Generate the candidate in the tool of your choice. After reviewing alignment, you can [choose pixel sources by region](#use-different-sources-for-the-eyes-mouth-and-skin) on the prepared photo or [correct geometry on a separate candidate photo](#4-accept-compare-and-export). The second path samples the candidate at its native size.
 
-**Check compatibility before importing.** Run `openretouch external portrait --help`. A portrait import immediately saves the project in **format version 2**, even if you never accept a correction. Version 1 editors, including the released OpenRetouch 2.7.0 CLI, refuse to open it. Keep a copy first if you still use an older editor. This build reads both formats. Ordinary imports and [external patches](../examples/visual-showcase.md#round-trip-an-external-edit-as-a-patch) keep a version 1 project in version 1.
+**Check compatibility before importing.** Run `openretouch external portrait --help` and `openretouch schema patch-sources`. A portrait import requires **format version 2** even if you never accept a correction. Saving a patch with `blend.sources` requires **version 3** because history can replay that edit after undo. This build reads all three formats. Ordinary imports and [single-source external patches](../examples/visual-showcase.md#round-trip-an-external-edit-as-a-patch) keep a version 1 project in version 1. Keep a copy before using a newer format if you also use an older editor.
 
 ## 1. Prepare the original and import the candidate
 
@@ -69,6 +69,67 @@ A region needs at least two distinct matches covering at least one third of its 
 If `alignment` is `local_inconsistency`, inspect the pose and expression closely. Some regions can still receive corrections. To diagnose framing, run `ort external align` with a separate request containing the preparation and candidate IDs. See `openretouch schema portrait-request` for manual control points. Use `"mode":{"type":"original"}` only when you have verified that the frames already line up after scaling.
 
 To revise the proposal, adjust the points or omit a questionable region, then repeat this step with a fresh PNG filename. Each preview has its own review ID. You can stop here without accepting anything.
+
+## Use different sources for the eyes, mouth and skin
+
+Follow steps 1–3 on a freshly imported original. This option adds one editable patch to that photo. It reuses the reviewed global alignment of the generated primary candidate. Proposed Liquify strokes stay in the portrait review. You can choose a source even for a feature with weak matching evidence if you can locate it on the original.
+
+The preparation determines the working resolution. Larger candidates are resampled into the placement. To work at a larger Quality export’s native size, import that export as a photo and prepare it as the base. Use `pinned` overrides to keep its features. Any landmarks must then be measured on that new base.
+
+With [Quality installed](../examples/upscale.md#install-quality), make a lossless copy at the source size. Keep the same framing as the preparation. You can [compare strengths](../examples/upscale.md#compare-strengths) first. In this example, 75% is a starting value. Use the original or another aligned file if you prefer its expression.
+
+```bash
+ort export "$photo" --revision original --upscale quality --upscale-level 1 \
+  --upscale-creativity 3 --upscale-strength 0.75 -o quality.png
+jq -n --arg preparation "$prep" \
+  '{$preparation,path:"quality.png",label:"Quality 75%"}' > quality-import.json
+quality=$(ort external import quality-import.json | jq -er '.result.data.id')
+review=$(jq -er '.id' review.json)
+revision=$(ort photos show "$photo" | jq -er '.result.data.current_revision')
+```
+
+The primary candidate supplies skin, hair and every other unprotected pixel outside the overrides. To restrict it to the face and hair, add a top-level `masks` object to the patch, using the resolved target and protection masks for this photo. The point groups in `face.json` determine the following three regions.
+
+```bash
+jq -n --arg preparation "$prep" --arg candidate "$candidate" \
+  --arg quality "$quality" --arg portrait_review "$review" \
+  --arg expected_revision "$revision" '
+  def keep($part; $padding):
+    {name:$part, area:{type:"landmarks",feature:$part,padding_pixels:$padding},
+     source:{type:"candidate",candidate:$quality},feather_pixels:4};
+  {$preparation,$candidate,$expected_revision,
+   blend:{sources:{$portrait_review,regions:[
+     keep("left_eye";12),keep("right_eye";12),keep("lips";16)
+   ]}}}' > features.json
+ort external preview features.json | jq -e '.result.data' > features-preview.json
+jq '{sheets:[.sheets[].artifact.path],sources}' features-preview.json
+```
+
+Inspect the PNG sheets at 100%. Check gaze direction, eyelid opening, lip tension and visible teeth. Read the [mask colors](../examples/visual-showcase.md#check-the-applied-patch-at-native-resolution) alongside `features-preview.json`.
+
+- **Which pixels were used?** `sources.regions` lists source IDs, hashes, full and blended pixel counts, effective bounds and any matching project export. `sources.geometry[].landmark_weights` gives the mean contribution at the supplied original points. For example, a mouth weight of 0.75 describes the sampled points. The rest of the mouth can have different weights.
+- **How well did the primary candidate align?** `matched` and `attempted` describe the primary candidate even when the eyes came from Quality. A status of `corrected` means the matcher proposed a local stroke. Check the expression visually even when every point matched.
+
+After approval, save the patch and [review the delivery](export-review.md).
+
+```bash
+ort external apply features.json --review
+ort export "$photo" -o restored.jpg --review --sheet-limit 3
+```
+
+If `review batch` flags `external_patch_misalignment`, inspect the affected area with the mask on. The primary alignment check needs at least one pixel in the tile where the primary candidate still contributes 25% or more. A fully pinned tile cannot trigger that check, but a tile spanning the edge of a repair can. Check replacement features separately at 100%.
+
+### Regional source rules
+
+| Field | Meaning |
+| --- | --- |
+| `blend.sources.portrait_review` | Optional ID from `external portrait` for this preparation and primary candidate. Keep its original placement, zero offset and reviewed alignment. Omit the ID for a general patch with masks or measured areas. |
+| `regions` | One to 16 uniquely named entries. Later entries take priority. A region changes only its selected pixels within the outer patch coverage. Zero strength and protected pixels retain the underlying result. |
+| `source` | `{"type":"pinned"}` uses the prepared input. `{"type":"candidate","candidate":"UUID"}` uses a file imported into the same preparation. Matching placements use nominal scaling. For different placements supply an explicit `alignment` transform mapping candidate content into patch-local pixels. |
+| `area` | `landmarks` uses the bounding box of `left_eye`, `right_eye`, `lips` or `jaw` plus 1–512 pixels of padding. It needs visible source points and a portrait review. `rectangle` and `ellipse` use a `rect` in patch-local pixels. `{"type":"mask","masks":{"target":"MASK_UUID"}}` uses a resolved selection with optional exclusions and protections. |
+| `strength` and `feather_pixels` | Defaults are 1 and 0. Lower strength blends with the underlying choice. Feathering fades inward. Candidate alpha, patch opacity, operation strength and protections still apply. |
+
+For example, use `{"name":"smile","area":{"type":"ellipse","rect":{"x":240,"y":350,"width":160,"height":64}},"source":{"type":"pinned"},"feather_pixels":6}` to restore the prepared smile. Adjust the rectangle to your own placement. Run `external preview` again after changing the definition. For a saved patch, use its replacement JSON from [export review](export-review.md#repair-one-area-and-recheck-it) so the edit keeps the same operation ID.
 
 ## 4. Accept, compare and export
 

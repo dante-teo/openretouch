@@ -20,8 +20,22 @@ use crate::{
 };
 
 const PORTRAIT_SCHEMA_VERSION: u32 = 2;
+const SOURCE_SCHEMA_VERSION: u32 = 3;
 
 pub(crate) fn required_version(db: &Connection) -> Result<u32> {
+    let has_sources: bool = db.query_row(
+        "SELECT EXISTS (
+            SELECT 1 FROM revisions AS r, json_each(r.graph, '$.operations') AS op
+            WHERE instr(r.graph, '\"sources\"') > 0
+              AND json_extract(op.value, '$.adjustment.type') = 'external_patch'
+              AND json_extract(op.value, '$.adjustment.parameters.blend.sources') IS NOT NULL
+        )",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_sources {
+        return Ok(SOURCE_SCHEMA_VERSION);
+    }
     let has_portraits: bool = db.query_row(
         "SELECT EXISTS (
             SELECT 1 FROM external_preparations
@@ -180,7 +194,7 @@ fn load(file: File, db: &Connection, root: &Path) -> Result<()> {
         .map_err(|e| Error::invalid_project(format!("invalid OpenRetouch JSON: {e}")))?;
     if !matches!(
         document.version,
-        BASE_SCHEMA_VERSION | PORTRAIT_SCHEMA_VERSION
+        BASE_SCHEMA_VERSION | PORTRAIT_SCHEMA_VERSION | SOURCE_SCHEMA_VERSION
     ) {
         return Err(Error::new(
             ErrorCode::Unsupported,

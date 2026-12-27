@@ -179,7 +179,7 @@ fn mix(taps: &[(usize, f32)], at: impl Fn(usize) -> Pixel) -> Pixel {
     result
 }
 
-pub(crate) fn resample(
+fn resample(
     project: &Project,
     raster: Cow<'_, Raster>,
     window: Rect,
@@ -265,95 +265,146 @@ fn update_mapping(mapping: &mut Mapping, prior: Rect, window: Rect, panel: Rect)
     Ok(())
 }
 
-pub(crate) fn resize<'a>(
-    project: &Project,
-    raster: Cow<'a, Raster>,
-    options: &crate::ExportOptions,
-    mapping: &mut Mapping,
-) -> Result<Cow<'a, Raster>> {
-    let defaults = ExportResize::default();
-    let upscale = options.upscale;
-    let factor = upscale.map(|mode| mode.factor(options.upscale_level));
-    let native_scale = f64::from(factor.unwrap_or(1));
-    let settings = options.resize.as_ref().unwrap_or(&defaults);
-    let mut window = Rect::image(raster.width, raster.height);
-    let original = window;
-    let allow_upscale = settings.allow_upscale || upscale.is_some();
-    let mut scale = if settings.width.is_some() || settings.height.is_some() {
-        let horizontal = settings
-            .width
-            .map_or(f64::INFINITY, |w| f64::from(w) / original.width);
-        let vertical = settings
-            .height
-            .map_or(f64::INFINITY, |h| f64::from(h) / original.height);
-        if settings.mode == ResizeMode::Crop {
-            horizontal.max(vertical)
+pub(crate) struct ResizePlan {
+    original: Rect,
+    window: Rect,
+    pub target: (u32, u32),
+    pub inference: Option<crate::upscale::Inference>,
+    filter: ExportResample,
+    padding: Option<(u32, u32)>,
+}
+
+impl ResizePlan {
+    pub(crate) fn new(width: u32, height: u32, options: &crate::ExportOptions) -> Result<Self> {
+        let defaults = ExportResize::default();
+        let upscale = options.upscale;
+        let factor = upscale.map(|mode| mode.factor(options.upscale_level));
+        let native_scale = f64::from(factor.unwrap_or(1));
+        let settings = options.resize.as_ref().unwrap_or(&defaults);
+        let mut window = Rect::image(width, height);
+        let original = window;
+        let allow_upscale = settings.allow_upscale || upscale.is_some();
+        let mut scale = if settings.width.is_some() || settings.height.is_some() {
+            let horizontal = settings
+                .width
+                .map_or(f64::INFINITY, |w| f64::from(w) / original.width);
+            let vertical = settings
+                .height
+                .map_or(f64::INFINITY, |h| f64::from(h) / original.height);
+            if settings.mode == ResizeMode::Crop {
+                horizontal.max(vertical)
+            } else {
+                horizontal.min(vertical)
+            }
         } else {
-            horizontal.min(vertical)
+            native_scale
+        };
+        if settings.mode == ResizeMode::Crop && scale > 1.0 && !allow_upscale {
+            return Err(Error::argument(
+                "cropping to the requested dimensions requires allow_upscale",
+            ));
         }
-    } else {
-        native_scale
-    };
-    if settings.mode == ResizeMode::Crop && scale > 1.0 && !allow_upscale {
-        return Err(Error::argument(
-            "cropping to the requested dimensions requires allow_upscale",
-        ));
+        if !allow_upscale {
+            scale = scale.min(1.0);
+        }
+        if let Some(edge) = settings.max_long_edge {
+            scale = scale.min(f64::from(edge) / original.width.max(original.height));
+        }
+        if let Some(edge) = settings.max_short_edge {
+            scale = scale.min(f64::from(edge) / original.width.min(original.height));
+        }
+        if upscale.is_some() {
+            scale = scale
+                .min(native_scale)
+                .min(f64::from(UPSCALE_MAX_EDGE) / original.width.max(original.height));
+        }
+        let target = if settings.mode == ResizeMode::Crop {
+            let width = settings.width.expect("validated crop width");
+            let height = settings.height.expect("validated crop height");
+            window.width = f64::from(width) / scale;
+            window.height = f64::from(height) / scale;
+            window.x = (original.width - window.width) * 0.5;
+            window.y = (original.height - window.height) * 0.5;
+            (width, height)
+        } else {
+            (
+                (original.width * scale).round().max(1.0) as u32,
+                (original.height * scale).round().max(1.0) as u32,
+            )
+        };
+        pipeline::check_size(target.0, target.1)?;
+        let inference = upscale
+            .zip(factor)
+            .filter(|&(_, level)| target.0 > width || target.1 > height || level == 1)
+            .map(|(mode, factor)| crate::upscale::Inference {
+                mode,
+                factor,
+                creativity: options.upscale_creativity.unwrap_or(4),
+            });
+        let padding = (settings.mode == ResizeMode::Pad).then(|| {
+            (
+                settings.width.expect("validated pad width"),
+                settings.height.expect("validated pad height"),
+            )
+        });
+        Ok(Self {
+            original,
+            window,
+            target,
+            inference,
+            filter: settings.filter,
+            padding,
+        })
     }
-    if !allow_upscale {
-        scale = scale.min(1.0);
-    }
-    if let Some(edge) = settings.max_long_edge {
-        scale = scale.min(f64::from(edge) / original.width.max(original.height));
-    }
-    if let Some(edge) = settings.max_short_edge {
-        scale = scale.min(f64::from(edge) / original.width.min(original.height));
-    }
-    if upscale.is_some() {
-        scale = scale
-            .min(native_scale)
-            .min(f64::from(UPSCALE_MAX_EDGE) / original.width.max(original.height));
-    }
-    let target = if settings.mode == ResizeMode::Crop {
-        let width = settings.width.expect("validated crop width");
-        let height = settings.height.expect("validated crop height");
-        window.width = f64::from(width) / scale;
-        window.height = f64::from(height) / scale;
-        window.x = (original.width - window.width) * 0.5;
-        window.y = (original.height - window.height) * 0.5;
-        (width, height)
-    } else {
-        (
-            (original.width * scale).round().max(1.0) as u32,
-            (original.height * scale).round().max(1.0) as u32,
-        )
-    };
-    pipeline::check_size(target.0, target.1)?;
-    let enhance_at_source = factor == Some(1);
-    let use_ai = options.upscale_strength.unwrap_or(1.) > 0.
-        || options.upscale_regions.iter().any(|r| r.strength > 0.);
-    let scaled = if let Some(mode) = upscale
-        && use_ai
-        && (target.0 > raster.width || target.1 > raster.height || enhance_at_source)
-    {
-        Cow::Owned(crate::upscale::run(
+
+    pub(crate) fn ordinary<'a>(
+        &self,
+        project: &Project,
+        raster: Cow<'a, Raster>,
+    ) -> Result<Cow<'a, Raster>> {
+        if self.target == (raster.width, raster.height) && self.window == self.original {
+            return Ok(raster);
+        }
+        Ok(Cow::Owned(resample(
             project,
             raster,
-            target,
-            mode,
-            options,
-            settings.filter,
-        )?)
-    } else if target == (raster.width, raster.height) && window == original {
-        raster
-    } else {
-        Cow::Owned(resample(project, raster, window, target, settings.filter)?)
-    };
-    if settings.mode == ResizeMode::Pad {
-        let width = settings.width.expect("validated pad width");
-        let height = settings.height.expect("validated pad height");
+            self.window,
+            self.target,
+            self.filter,
+        )?))
+    }
+
+    fn panel(&self) -> Rect {
+        let (width, height) = self.padding.unwrap_or(self.target);
+        Rect {
+            x: ((width - self.target.0) / 2).into(),
+            y: ((height - self.target.1) / 2).into(),
+            ..Rect::image(self.target.0, self.target.1)
+        }
+    }
+
+    pub(crate) fn map(&self, mapping: &mut Mapping) -> Result<()> {
+        update_mapping(mapping, self.original, self.window, self.panel())
+    }
+
+    pub(crate) fn render<'a>(
+        &self,
+        project: &Project,
+        raster: Cow<'a, Raster>,
+        mapping: &mut Mapping,
+        blend: Option<crate::upscale::Blend<'_>>,
+    ) -> Result<Cow<'a, Raster>> {
+        let scaled = match (self.inference, blend) {
+            (Some(worker), Some(blend)) if blend.enabled() => {
+                Cow::Owned(crate::upscale::run(project, raster, self, worker, blend)?.0)
+            }
+            _ => self.ordinary(project, raster)?,
+        };
+        self.map(mapping)?;
+        let Some((width, height)) = self.padding else {
+            return Ok(scaled);
+        };
         pipeline::check_size(width, height)?;
-        let x = (width - scaled.width) / 2;
-        let y = (height - scaled.height) / 2;
         let scaled_pixels = match &scaled {
             Cow::Owned(scaled) => scaled.pixels.len() as u64,
             Cow::Borrowed(_) => 0,
@@ -362,22 +413,27 @@ pub(crate) fn resize<'a>(
         let mut canvas = Raster {
             width,
             height,
-            pixels: vec![[0.0; 4]; width as usize * height as usize],
+            pixels: vec![[0.; 4]; width as usize * height as usize],
         };
-        pipeline::blit(&mut canvas, &scaled, x, y);
-        update_mapping(
-            mapping,
-            original,
-            window,
-            Rect {
-                x: x.into(),
-                y: y.into(),
-                ..Rect::image(target.0, target.1)
-            },
-        )?;
+        let panel = self.panel();
+        pipeline::blit(&mut canvas, &scaled, panel.x as u32, panel.y as u32);
         Ok(Cow::Owned(canvas))
-    } else {
-        update_mapping(mapping, original, window, Rect::image(target.0, target.1))?;
-        Ok(scaled)
     }
+}
+
+pub(crate) fn resize<'a>(
+    project: &Project,
+    raster: Cow<'a, Raster>,
+    options: &crate::ExportOptions,
+    mapping: &mut Mapping,
+) -> Result<Cow<'a, Raster>> {
+    ResizePlan::new(raster.width, raster.height, options)?.render(
+        project,
+        raster,
+        mapping,
+        Some(crate::upscale::Blend {
+            global: options.upscale_strength.unwrap_or(1.),
+            regions: &options.upscale_regions,
+        }),
+    )
 }

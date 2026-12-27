@@ -1,3 +1,8 @@
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod cache;
+mod comparison;
+pub use comparison::{UpscaleComparison, UpscaleVariant};
+
 use std::borrow::Cow;
 
 use crate::{Error, ExportUpscale, Project, Result, color::Raster};
@@ -6,23 +11,16 @@ use crate::{Error, ExportUpscale, Project, Result, color::Raster};
 pub(crate) fn run(
     project: &Project,
     raster: Cow<'_, Raster>,
-    target: (u32, u32),
-    mode: ExportUpscale,
-    options: &crate::ExportOptions,
-    filter: crate::ExportResample,
-) -> Result<Raster> {
-    use std::{
-        fs::File,
-        io::{BufReader, BufWriter, Read, Write},
-        path::PathBuf,
-        process::Command,
-        time::Duration,
-    };
+    plan: &crate::delivery::ResizePlan,
+    worker: Inference,
+    mix: Blend<'_>,
+) -> Result<(Raster, bool)> {
+    let target = plan.target;
+    let mode = worker.mode;
+    use std::{io::BufReader, path::PathBuf, process::Command};
 
     use crate::ErrorCode;
-    use crate::color::{
-        Pixel, linear_to_srgb, rec2020_to_srgb_linear, srgb_linear_to_rec2020, srgb_to_linear,
-    };
+    use crate::color::{Pixel, srgb_linear_to_rec2020, srgb_to_linear};
 
     fn configured_file(name: &str) -> Result<PathBuf> {
         std::env::var_os(name)
@@ -37,9 +35,8 @@ pub(crate) fn run(
             })
     }
 
-    let global = options.upscale_strength.unwrap_or(1.);
-    let blend = global != 1. || options.upscale_regions.iter().any(|r| r.strength != 1.);
-    let (mut command, label) = match mode {
+    let blend = mix.needs_base();
+    let (command, label, entry) = match mode {
         ExportUpscale::Quality => {
             let root = std::env::var_os("OPENRETOUCH_KANDINSKY_DIR")
                 .map(PathBuf::from)
@@ -57,9 +54,10 @@ pub(crate) fn run(
             let mut cmd = Command::new(python);
             cmd.args(["-I", "-c", include_str!("kandinsky.py")])
                 .arg(root.join("model"))
-                .arg(mode.factor(options.upscale_level).to_string())
-                .arg(options.upscale_creativity.unwrap_or(4).to_string());
-            (cmd, "Kandinsky ImageSR 2.0 Full 4B")
+                .arg(worker.factor.to_string())
+                .arg(worker.creativity.to_string());
+            let entry = cache::Entry::new(project, root, &raster, target, worker);
+            (cmd, "Kandinsky ImageSR 2.0 Full 4B", entry)
         }
         ExportUpscale::NmkdSuperscale8x => {
             let worker = if std::env::var_os("OPENRETOUCH_UPSCALE_WORKER").is_some() {
@@ -81,7 +79,7 @@ pub(crate) fn run(
 
             let mut cmd = Command::new(worker);
             cmd.arg(runtime).arg(model);
-            (cmd, "NMKD")
+            (cmd, "NMKD", None)
         }
     };
     let source = (raster.width, raster.height);
@@ -92,12 +90,108 @@ pub(crate) fn run(
     } else {
         0
     };
-    const WORKER_SCRATCH: u64 = 768 * 1024 * 1024;
-    project.check_render_bytes(
-        (owned_bytes + u64::from(source.0) * 16)
-            .max(source_bytes + WORKER_SCRATCH + if blend { owned_bytes } else { 0 })
-            .max(output_bytes + u64::from(target.0) * 16),
-    )?;
+    project.check_render_bytes(owned_bytes.max(output_bytes + u64::from(target.0) * 16))?;
+    let cached = entry
+        .as_ref()
+        .map(|entry| entry.read(project))
+        .transpose()?
+        .flatten();
+    let hit = cached.is_some();
+    let packed = cached.as_ref().is_some_and(|(_, packed)| *packed);
+    let (output, base) = if let Some((file, _)) = cached {
+        (file, blend.then_some(raster))
+    } else {
+        const WORKER_SCRATCH: u64 = 768 * 1024 * 1024;
+        project.check_render_bytes(
+            (owned_bytes + u64::from(source.0) * 16)
+                .max(source_bytes + WORKER_SCRATCH + if blend { owned_bytes } else { 0 }),
+        )?;
+        run_worker(
+            project,
+            raster,
+            target,
+            command,
+            label,
+            mode == ExportUpscale::Quality,
+            blend,
+        )?
+    };
+    let mut pack = entry.is_some() && !hit;
+    project.report_progress(crate::ExportStage::Compositing, None);
+    let mut output = BufReader::new(output);
+    let mut pixels: Vec<Pixel> = if let Some(base) = base {
+        plan.ordinary(project, base)?.into_owned().pixels
+    } else {
+        vec![[0.0; 4]; (output_bytes / 16) as usize]
+    };
+    let mut row = vec![[0.0f32; 4]; target.0 as usize];
+    for (y, dest) in pixels.chunks_exact_mut(target.0 as usize).enumerate() {
+        project.check_render_cancellation()?;
+        cache::read_row(&mut output, &mut row, packed)?;
+        if pack {
+            pack = row.iter().copied().all(cache::packs_exactly);
+        }
+        for pixel in &mut row {
+            let [r, g, b, a] = *pixel;
+            if pixel.iter().any(|value| !value.is_finite()) || !(0.0..=1.0).contains(&a) {
+                return Err(Error::new(
+                    ErrorCode::Inference,
+                    "invalid upscale output samples",
+                ));
+            }
+            *pixel = if a > 0.0 {
+                let [r, g, b] = srgb_linear_to_rec2020(
+                    [r, g, b].map(|value| srgb_to_linear((value / a).clamp(0.0, 1.0))),
+                );
+                [r * a, g * a, b * a, a]
+            } else {
+                [0.0; 4]
+            };
+        }
+        if blend {
+            for (x, (out, ai)) in dest.iter_mut().zip(&row).enumerate() {
+                *out = mix.pixel(*out, *ai, target, x, y);
+            }
+        } else {
+            dest.copy_from_slice(&row);
+        }
+    }
+    project.check_render_cancellation()?;
+    if let Some(entry) = entry.filter(|_| !hit) {
+        entry.save(project, pack, output.into_inner());
+        project.check_render_cancellation()?;
+    }
+    Ok((
+        Raster {
+            width: target.0,
+            height: target.1,
+            pixels,
+        },
+        hit,
+    ))
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn run_worker<'a>(
+    project: &Project,
+    raster: Cow<'a, Raster>,
+    target: (u32, u32),
+    mut command: std::process::Command,
+    label: &str,
+    quality: bool,
+    blend: bool,
+) -> Result<(std::fs::File, Option<Cow<'a, Raster>>)> {
+    use crate::{
+        ErrorCode,
+        color::{linear_to_srgb, rec2020_to_srgb_linear},
+    };
+    use std::{
+        fs::File,
+        io::{BufWriter, Read, Write},
+        time::Duration,
+    };
+    let source = (raster.width, raster.height);
+    let output_bytes = u64::from(target.0) * u64::from(target.1) * 16;
     let directory = tempfile::tempdir()?;
     let input = directory.path().join("input.rgba");
     let output = directory.path().join("output.rgba");
@@ -126,7 +220,7 @@ pub(crate) fn run(
     let base = blend.then_some(raster);
 
     use crate::ExportStage;
-    let quality = mode == ExportUpscale::Quality;
+
     let mut stage = if quality {
         ExportStage::LoadingModel
     } else {
@@ -186,7 +280,7 @@ pub(crate) fn run(
         ));
     }
     project.check_render_cancellation()?;
-    project.report_progress(ExportStage::Compositing, None);
+
     let output = File::open(output)?;
     if output.metadata()?.len() != output_bytes {
         return Err(Error::new(
@@ -194,73 +288,57 @@ pub(crate) fn run(
             "Upscale worker returned unexpected raster dimensions",
         ));
     }
-    let mut output = BufReader::new(output);
-    let mut pixels: Vec<Pixel> = if let Some(base) = base {
-        crate::delivery::resample(
-            project,
-            base,
-            crate::Rect::image(source.0, source.1),
-            target,
-            filter,
-        )?
-        .pixels
-    } else {
-        vec![[0.0; 4]; (output_bytes / 16) as usize]
-    };
-    let mut row = vec![[0.0f32; 4]; target.0 as usize];
-    for (y, dest) in pixels.chunks_exact_mut(target.0 as usize).enumerate() {
-        project.check_render_cancellation()?;
-        output.read_exact(bytemuck::cast_slice_mut(&mut row))?;
-        for pixel in &mut row {
-            let [r, g, b, a] = *pixel;
-            if pixel.iter().any(|value| !value.is_finite()) || !(0.0..=1.0).contains(&a) {
-                return Err(Error::new(
-                    ErrorCode::Inference,
-                    "invalid upscale output samples",
-                ));
-            }
-            *pixel = if a > 0.0 {
-                let [r, g, b] = srgb_linear_to_rec2020(
-                    [r, g, b].map(|value| srgb_to_linear((value / a).clamp(0.0, 1.0))),
-                );
-                [r * a, g * a, b * a, a]
-            } else {
-                [0.0; 4]
-            };
-        }
-        if blend {
-            for (x, (out, ai)) in dest.iter_mut().zip(&row).enumerate() {
-                let s = strength_at(global, &options.upscale_regions, target, x, y);
-                for (v, a) in out.iter_mut().zip(ai) {
-                    *v = *v * (1. - s) + a * s;
-                }
-            }
-        } else {
-            dest.copy_from_slice(&row);
-        }
-    }
-    Ok(Raster {
-        width: target.0,
-        height: target.1,
-        pixels,
-    })
+    Ok((output, base))
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub(crate) fn run(
     _: &Project,
     _: Cow<'_, Raster>,
-    _: (u32, u32),
-    _: ExportUpscale,
-    _: &crate::ExportOptions,
-    _: crate::ExportResample,
-) -> Result<Raster> {
+    _: &crate::delivery::ResizePlan,
+    _: Inference,
+    _: Blend<'_>,
+) -> Result<(Raster, bool)> {
     Err(Error::unsupported(
         "AI upscaling is supported on macOS and Linux",
     ))
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
+#[derive(Clone, Copy)]
+pub(crate) struct Inference {
+    pub mode: ExportUpscale,
+    pub factor: u8,
+    pub creativity: u8,
+}
+
+pub(crate) struct Blend<'a> {
+    pub global: f32,
+    pub regions: &'a [crate::UpscaleRegion],
+}
+
+impl Blend<'_> {
+    pub(crate) fn enabled(&self) -> bool {
+        self.global > 0. || self.regions.iter().any(|r| r.strength > 0.)
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn needs_base(&self) -> bool {
+        self.global != 1. || self.regions.iter().any(|r| r.strength != 1.)
+    }
+
+    fn pixel(
+        &self,
+        base: crate::color::Pixel,
+        ai: crate::color::Pixel,
+        target: (u32, u32),
+        x: usize,
+        y: usize,
+    ) -> crate::color::Pixel {
+        let strength = strength_at(self.global, self.regions, target, x, y);
+        std::array::from_fn(|i| base[i] * (1. - strength) + ai[i] * strength)
+    }
+}
+
 fn strength_at(
     mut value: f32,
     regions: &[crate::UpscaleRegion],

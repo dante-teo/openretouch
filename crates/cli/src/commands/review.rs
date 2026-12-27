@@ -13,6 +13,77 @@ use crate::protocol::{Response, read_json};
 use crate::receipts;
 
 #[derive(Args)]
+pub(super) struct AfterExport {
+    #[arg(
+        long,
+        help = "Decode the delivered file and save an offline comparison beside it"
+    )]
+    review: bool,
+    #[arg(
+        long,
+        requires = "review",
+        help = "New directory for the review instead of OUTPUT_STEM.review"
+    )]
+    review_dir: Option<PathBuf>,
+    #[command(flatten)]
+    selection: ExportSelection,
+}
+
+#[derive(Args)]
+pub(super) struct ExportSelection {
+    #[arg(long, help = "Previous full export file or job UUID on the same grid")]
+    baseline: Option<PathBuf>,
+    #[arg(
+        long,
+        help = "Reopen locations from a review manifest or downloaded notes JSON"
+    )]
+    reuse_regions: Option<PathBuf>,
+    #[arg(
+        long = "operation",
+        value_delimiter = ',',
+        help = "External patch UUIDs, default all active patches"
+    )]
+    operations: Vec<Uuid>,
+    #[arg(long = "roi", value_parser = parse_roi, help = "Add an exported-pixel region x,y,width,height, repeatable")]
+    regions: Vec<PixelRegion>,
+    #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u8).range(0..=24),
+        help = "Also write native comparison PNGs for the first N locations (up to 24)")]
+    sheet_limit: u8,
+}
+
+impl ExportSelection {
+    fn options(self, output: Option<PathBuf>) -> ExportReviewOptions {
+        ExportReviewOptions {
+            output,
+            baseline: self.baseline,
+            reuse_regions: self.reuse_regions,
+            operations: self.operations,
+            regions: self.regions,
+            sheet_limit: self.sheet_limit,
+        }
+    }
+}
+
+impl AfterExport {
+    pub(super) fn options(self) -> Result<Option<ExportReviewOptions>> {
+        let options = self.selection.options(self.review_dir);
+        if !self.review
+            && (options.baseline.is_some()
+                || options.reuse_regions.is_some()
+                || options.sheet_limit > 0
+                || !options.operations.is_empty()
+                || !options.regions.is_empty())
+        {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                "export review options require --review",
+            ));
+        }
+        Ok(self.review.then_some(options))
+    }
+}
+
+#[derive(Args)]
 pub(super) struct ReviewFilters {
     #[arg(help = "Only inspect these operation UUIDs")]
     #[arg(long = "operation", value_delimiter = ',')]
@@ -47,6 +118,21 @@ impl ReviewFilters {
 
 #[derive(Subcommand)]
 pub(super) enum ReviewCommand {
+    #[command(
+        about = "Reopen a verified export at 100% with patch masks, repair definitions and saved locations"
+    )]
+    Export {
+        #[arg(help = "Exported file in this project or its job UUID")]
+        file: PathBuf,
+        #[arg(
+            short,
+            long,
+            help = "New directory for the review (default OUTPUT_STEM.review)"
+        )]
+        output: Option<PathBuf>,
+        #[command(flatten)]
+        selection: ExportSelection,
+    },
     #[command(about = "Review all current photos, or select photos and exact revisions")]
     #[command(group(clap::ArgGroup::new("review_output").args(["artifacts_dir", "temporary_artifacts"])))]
     Batch {
@@ -266,6 +352,13 @@ pub(super) fn review(context: &Context<'_>, command: ReviewCommand) -> Result<Re
     }
     let project = Project::open_for_review(context.path()?)?;
     match command {
+        ReviewCommand::Export {
+            file,
+            output,
+            selection,
+        } => Ok(Response::ExportReview(
+            project.review_export(&file, selection.options(output))?,
+        )),
         ReviewCommand::Batch {
             photos,
             mut targets,

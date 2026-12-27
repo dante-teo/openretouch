@@ -115,7 +115,39 @@ openretouch --project edit.json export "$photo_id" -o final.jpg
 
 如果生成图改变了眼睛的开合、笑容或下颌线，可以[对照原片预览局部校正](docs/portrait-restoration.md)。确认后，项目会新增一张保留生成图原始尺寸的照片。校正可以撤销，原片的当前修订保持不变。
 
-先运行 `openretouch external portrait --help`，确认当前版本支持此功能。使用 `"portrait": true` 导入时，项目就会切换到**格式版本 2**。如果还需要用只支持格式版本 1 的旧版软件打开项目，请在导入前另存一份。
+要保留眼神、抿嘴力度和露齿程度，可以[逐部位选来源](docs/portrait-restoration.md#use-different-sources-for-the-eyes-mouth-and-skin)。例如用选好的 Quality 版本覆盖双眼和嘴部，皮肤和发丝沿用生成候选。复查时可以分别看原片与候选的轮廓匹配情况，以及各部位实际采用的像素来源。
+
+**项目兼容性。** 用 `"portrait": true` 导入需要格式版本 2。保存带分区来源的补丁需要格式版本 3，撤销后历史记录仍会保留该补丁。如果还要使用旧版编辑器，先另存一份项目。仅预览补丁或复查导出不会升级格式。
+
+### 从成片定位问题并局部返修
+
+```sh
+openretouch --project edit.json export PHOTO_ID -o first.jpg --review --sheet-limit 3
+```
+
+打开本地的 `first.review/index.html`。右侧显示从最终文件解码的成片。用左右方向键沿补丁边缘移动，按 `F` 看整图、`1` 看 100% 局部、`M` 切换蒙版。`--sheet-limit 3` 会额外输出前三处的原尺寸对照 PNG。已有导出文件可以直接用 `review export first.jpg -o another-review` 复查。
+
+点击有问题的位置，写下备注，依次点 **Pin location** 和 **Save notes**。展开 **Draft a local repair**，选择补丁制作时的底图或另一份候选，调整范围和羽化，保存返修 JSON。将下载的两个文件放在工作目录，分别命名为 `notes.json` 和 `repair.json`。
+
+```sh
+openretouch --project edit.json external preview repair.json
+openretouch --project edit.json external apply repair.json --review
+openretouch --project edit.json export PHOTO_ID -o second.jpg --review \
+  --baseline first.jpg --reuse-regions notes.json
+```
+
+第一条命令只预览，确认后再执行后两条。打开 `second.review/index.html` 就能对照前后两次导出的同一处。两次导出要保持同一张照片、构图、形变和输出尺寸。[完整流程与坐标说明](docs/export-review.md)
+
+返修后，把参照切到 **Previous export**，关掉蒙版，用 **Difference** 找出变化，再并排看手臂边缘和附近的砖缝。两张预览图会分别叠在相同的深色背景上。黑色表示显示效果相同，透明度和原始像素值仍可能不同。
+
+### 一次推理比较多个 Quality 强度
+
+```sh
+openretouch --project edit.json inspect upscale PHOTO_ID --upscale-level 2 \
+  --upscale-creativity 3 --strengths 0.5,0.75,1 -o strengths
+```
+
+打开 `strengths/index.html`，在同一处切换 50%、75%、100%。用 **Save export settings** 保存参数后，传给 `export --settings`。只改强度或局部混合区域时，若缓存仍有效就会复用推理结果。也可以用 `--roi x,y,width,height` 指定成片上的区域。[Quality 设置与缓存](examples/upscale.md#compare-strengths)
 
 ### 复查补丁或查看导出进度
 
@@ -126,7 +158,9 @@ openretouch --project edit.json external evidence PHOTO_ID OPERATION_ID --view r
 openretouch --project edit.json batch show BATCH_ID --live
 ```
 
-把命令中的 ID 换成项目里的实际编号。第一条命令加上 `--baseline original`，可以对比原片和当前修订。绿色表示补丁覆盖，红色表示硬保护，蓝色表示恢复原有像素，青色表示恢复纹理。
+把命令中的 ID 换成项目里的实际编号。第一条命令加上 `--baseline original`，可以对比原片和当前修订。在 **review** 三联图里，绿色表示主候选，黄色表示分区候选，红色表示硬保护，蓝色表示从制作补丁时的底图恢复像素，青色表示恢复纹理。羽化边缘可能混色。
+
+如果只想看恢复范围，把第一条命令改为 `--view masks`。这时绿色表示补丁的总覆盖范围，蓝色表示分区覆盖后实际保留的恢复量。两者可以重叠。
 
 [批量导出](examples/upscale.md#follow-an-export)时，在另一个终端运行第二条命令。Quality 显示的分块数只代表当前照片的推理进度。全部分块完成后还要合成、编码和写入文件，批次状态为 `completed` 才表示整批交付完成。
 

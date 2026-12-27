@@ -536,19 +536,13 @@ fn operation_local_mask(op: &Operation) -> Option<&LocalMask> {
 }
 
 fn operation_mask_ids(op: &Operation) -> Vec<Uuid> {
+    if let Adjustment::ExternalPatch { parameters } = &op.adjustment {
+        return parameters.local_masks().flat_map(LocalMask::ids).collect();
+    }
     let mut ids: Vec<_> = operation_local_mask(op)
         .into_iter()
         .flat_map(LocalMask::ids)
         .collect();
-    if let Adjustment::ExternalPatch { parameters, .. } = &op.adjustment {
-        ids.extend(
-            parameters
-                .blend
-                .restoration
-                .iter()
-                .flat_map(|r| r.masks.ids()),
-        );
-    }
     if let Adjustment::Retouch {
         parameters: Retouch::Skin { correction },
         ..

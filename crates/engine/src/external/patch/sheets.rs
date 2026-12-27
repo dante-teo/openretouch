@@ -2,6 +2,8 @@ use super::*;
 
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct PatchReview {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub preview: bool,
     pub photo_id: Uuid,
     pub revision_id: Uuid,
     pub operation_id: Uuid,
@@ -9,6 +11,8 @@ pub struct PatchReview {
     pub placement: PixelRegion,
     pub panels: [String; 3],
     pub sheets: Vec<PatchSheet>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sources: Option<SourceReport>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -42,6 +46,13 @@ fn regions(area: PixelRegion, width: u32, height: u32) -> Vec<PixelRegion> {
     pages
 }
 
+fn mask_color(patch: &PatchRender, hard: &[f32], i: usize) -> [f32; 3] {
+    let restored = patch.restored[i];
+    let external = patch.weights[i] - restored;
+    let selected = patch.selected.get(i).copied().unwrap_or_default();
+    [hard[i].max(selected), external, patch.restoration_weight(i)]
+}
+
 fn review_sheet(
     region: PixelRegion,
     before: &Raster,
@@ -69,10 +80,7 @@ fn review_sheet(
                 if after.is_none() {
                     middle[col] = patch.image.pixels[i];
                 }
-                let restored = patch.restored[i];
-                let external = patch.weights[i] - restored;
-                let detail = patch.detail.get(i).copied().unwrap_or_default() * external;
-                tint = [hard[i], external, restored + detail];
+                tint = mask_color(patch, hard, i);
             }
             let [r, g, b, _] = middle[col];
             overlay[col] = [
@@ -87,6 +95,70 @@ fn review_sheet(
 }
 
 impl Project {
+    fn review_patch_input(
+        &self,
+        photo: &Photo,
+        revision: &crate::Revision,
+        index: usize,
+        prefix: &[Stage],
+    ) -> Result<(Raster, PatchRender)> {
+        let op = &revision.graph.operations[index];
+        let Adjustment::ExternalPatch { parameters } = &op.adjustment else {
+            return Err(invalid("expected an external patch"));
+        };
+        check_dependencies(self, photo, op, &prefix[..=index])?;
+        let prepared = store::preparation_in(&self.db, parameters.preparation)?;
+        let (input, _) = self.render_prefix_scaled(photo, revision.clone(), index, None)?;
+        let strength = if op.enabled {
+            revision.graph.operation_strength(op) as f32
+        } else {
+            0.
+        };
+        let rendered = render_patch(
+            self,
+            &input,
+            &prefix[index],
+            &prepared,
+            parameters,
+            strength,
+            RenderPatchMode::Sheet,
+        )?;
+        Ok((input, rendered))
+    }
+
+    pub(crate) fn export_patch_input(
+        &self,
+        photo: &Photo,
+        revision: &crate::Revision,
+        index: usize,
+        prefix: &[Stage],
+    ) -> Result<(Raster, PixelRegion, image::RgbImage, Option<SourceReport>)> {
+        let (input, rendered) = self.review_patch_input(photo, revision, index, prefix)?;
+        let area = rendered.area;
+        let Adjustment::ExternalPatch { parameters } = &revision.graph.operations[index].adjustment
+        else {
+            unreachable!()
+        };
+        let retained = input.pixels.len() as u64 * 16
+            + rendered.weights.len() as u64 * 24
+            + (rendered.detail.len() + rendered.selected.len()) as u64 * 4;
+        let hard = resource::with_retained_bytes(retained, || {
+            resource::check_bytes(rendered.weights.len() as u64 * 8)?;
+            hard_weights(
+                self,
+                &input,
+                &prefix[index],
+                parameters.masks.as_ref(),
+                area,
+            )
+        })?;
+        let mask = image::RgbImage::from_fn(area.width, area.height, |x, y| {
+            let color = mask_color(&rendered, &hard, (y * area.width + x) as usize);
+            image::Rgb(color.map(|v| (v.clamp(0., 1.) * 255.).ceil() as u8))
+        });
+        Ok((input, area, mask, rendered.sources))
+    }
+
     pub fn external_patch_review(
         &self,
         photo: &str,
@@ -96,11 +168,27 @@ impl Project {
     ) -> Result<PatchReview> {
         let photo = self.photo(photo)?;
         let revision = self.revision(&photo.id.to_string(), selection)?;
-        let (index, op, patch) = patch_operation(&revision, operation)?;
+        self.patch_sheets(photo, revision, operation, baseline, false)
+    }
+
+    pub fn preview_external_patch(&self, application: &PatchApplication) -> Result<PatchReview> {
+        let prepared = self.verify_application(application)?;
+        let (revision, operation) = store::proposed_patch(&self.db, &prepared, application)?;
+        let photo = self.photo(&revision.photo_id.to_string())?;
+        self.patch_sheets(photo, revision, operation, None, true)
+    }
+
+    fn patch_sheets(
+        &self,
+        photo: Photo,
+        revision: crate::Revision,
+        operation: Uuid,
+        baseline: Option<&crate::Selection>,
+        preview: bool,
+    ) -> Result<PatchReview> {
+        let (index, _, patch) = patch_operation(&revision, operation)?;
         let prefix = stages(&photo, &revision.graph)?;
         let stage = &prefix[index];
-        check_dependencies(self, &photo, op, &prefix[..=index])?;
-        let prepared = store::preparation_in(&self.db, patch.preparation)?;
         let base = baseline
             .map(|s| self.revision(&photo.id.to_string(), s))
             .transpose()?;
@@ -116,25 +204,12 @@ impl Project {
                 ));
             }
         }
-        let (input, _) = self.render_prefix_scaled(&photo, revision.clone(), index, None)?;
-        let strength = if op.enabled {
-            revision.graph.operation_strength(op) as f32
-        } else {
-            0.
-        };
-        let rendered = render_patch(
-            self,
-            &input,
-            stage,
-            &prepared,
-            patch,
-            strength,
-            RenderPatchMode::Sheet,
-        )?;
+        let (input, rendered) = self.review_patch_input(&photo, &revision, index, &prefix)?;
         let area = rendered.area;
         let pages = regions(area, input.width, input.height);
         let retained = input.pixels.len() as u64 * 16;
-        let patch_bytes = rendered.weights.len() as u64 * 28 + rendered.detail.len() as u64 * 4;
+        let patch_bytes = rendered.weights.len() as u64 * 28
+            + (rendered.detail.len() + rendered.selected.len()) as u64 * 4;
         let sheet_bytes = pages
             .iter()
             .map(|r| u64::from(r.width) * u64::from(r.height) * 96)
@@ -171,18 +246,22 @@ impl Project {
                 "the review pages do not fit together in the inspection cache",
             ));
         }
+        let mut legend = String::from(
+            "green: patch coverage, red: hard protection, blue: full pixel restoration, cyan: detail restoration",
+        );
+        if rendered.sources.is_some() {
+            legend.push_str(", yellow: regional candidate");
+        }
         Ok(PatchReview {
+            preview,
             photo_id: photo.id,
             revision_id: revision.id,
             operation_id: operation,
             baseline_revision_id: base.map(|b| b.id),
             placement: area,
-            panels: [
-                labels[0].into(),
-                labels[1].into(),
-                "green: patch coverage, red: hard protection, blue: full pixel restoration, cyan: detail restoration".into(),
-            ],
+            panels: [labels[0].into(), labels[1].into(), legend],
             sheets,
+            sources: rendered.sources,
         })
     }
 }

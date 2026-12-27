@@ -357,6 +357,10 @@ pub(super) enum ExternalCommand {
     #[command(about = "Create a separate native photo with the reviewed, undoable portrait warp")]
     AcceptPortrait { preparation: Uuid, review: Uuid },
     #[command(
+        about = "Review a proposed patch and its regional pixel sources without saving an edit"
+    )]
+    Preview { definition: PathBuf },
+    #[command(
         about = "Apply or replace an external patch using a JSON definition and expected revision"
     )]
     Apply {
@@ -787,6 +791,10 @@ pub(super) fn external(context: &Context<'_>, command: ExternalCommand) -> Resul
         )?)),
         ExternalCommand::Align { definition } => Ok(Response::ExternalAlignment(
             context.open()?.align_external(read_json(&definition)?)?,
+        )),
+        ExternalCommand::Preview { definition } => Ok(Response::PatchReview(
+            Project::open_for_review(context.path()?)?
+                .preview_external_patch(&read_json(&definition)?)?,
         )),
         ExternalCommand::Apply { definition, review } => {
             let application: PatchApplication = read_json(&definition)?;

@@ -1290,3 +1290,202 @@ dd if=/dev/zero of="$8" bs=4096 count=1 2>/dev/null
     assert_eq!(profile["profile"]["stages"]["publish"]["calls"], 1);
     assert!(live()["progress"].is_null());
 }
+
+#[cfg(all(
+    any(target_os = "macos", target_os = "linux"),
+    target_endian = "little"
+))]
+#[test]
+fn quality_reuses_only_verified_unblended_inference() {
+    use serde_json::json;
+    use std::os::unix::fs::PermissionsExt;
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path();
+    let project = root.join("edit.json");
+    let model = root.join("model/model_index.json");
+    let worker = root.join(".venv/bin/python");
+    let distribution = root.join(".venv/lib/python3.12/site-packages/torch-1.dist-info");
+    fs::create_dir_all(distribution.join("licenses/third_party/a/b/c/d/e/f/g")).unwrap();
+    fs::write(distribution.join("RECORD"), "installed worker libraries").unwrap();
+    fs::create_dir_all(model.parent().unwrap()).unwrap();
+    fs::create_dir_all(worker.parent().unwrap()).unwrap();
+    fs::write(&model, "{}").unwrap();
+    fs::write(
+        &worker,
+        r#"#!/bin/sh
+echo "$5 $6" >> calls
+n=$((${11} * ${12}))
+while [ "$n" -gt 0 ]; do
+  printf '\000\000\000\000\000\000\000\000\000\000\000\000\000\000\200\077'
+  n=$((n-1))
+done > "$8"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&worker, fs::Permissions::from_mode(0o700)).unwrap();
+    image::RgbImage::from_pixel(4, 2, image::Rgb([255; 3]))
+        .save(root.join("base.png"))
+        .unwrap();
+    ok(&project, &["project", "create"]);
+    let photos = ok(&project, &["import", "base.png"]);
+    let photo = as_str(&photos[0]["short_id"]);
+    let run = |args: &[&str], cache: &str| {
+        let output = command(&project)
+            .args(args)
+            .env("OPENRETOUCH_KANDINSKY_DIR", root)
+            .env("OPENRETOUCH_CACHE_MIB", cache)
+            .bounded_output()
+            .unwrap();
+        decode(output, 0)["result"]["data"].clone()
+    };
+    let calls = || {
+        fs::read_to_string(root.join("calls"))
+            .unwrap()
+            .lines()
+            .count()
+    };
+    let compare = run(
+        &[
+            "inspect",
+            "upscale",
+            photo,
+            "--upscale-level",
+            "2",
+            "--roi",
+            "2,0,5,4",
+            "-o",
+            "choices",
+        ],
+        "2",
+    );
+    assert_eq!(compare["cache_hit"], false);
+    assert_eq!(compare["variants"].as_array().unwrap().len(), 3);
+    assert_eq!(calls(), 1);
+    let panel = |n| {
+        image::open(root.join(format!("choices/strength-{n}.png")))
+            .unwrap()
+            .to_rgb8()
+    };
+    assert_eq!(panel(1).dimensions(), (5, 4));
+    for (n, expected) in [(1, 188u8), (2, 137), (3, 0)] {
+        assert!(panel(n)[(0, 0)][0].abs_diff(expected) <= 1);
+    }
+    json_file(
+        &root.join("options.json"),
+        json!({"upscale":"quality","upscale_level":2,"upscale_strength":0.5,"upscale_regions":[{"x":0.5,"y":0,"width":0.5,"height":1,"strength":1}]}),
+    );
+    let warm = run(
+        &[
+            "inspect",
+            "upscale",
+            photo,
+            "--settings",
+            "options.json",
+            "--roi",
+            "3,0,2,4",
+            "--strengths",
+            "0.5,1",
+            "-o",
+            "sheet.png",
+        ],
+        "2",
+    );
+    assert_eq!(warm["cache_hit"], true);
+    let strip = image::open(root.join("sheet.png")).unwrap().to_rgb8();
+    assert_eq!(strip[(0, 0)], panel(1)[(1, 0)]);
+    assert_eq!(strip[(1, 0)], panel(3)[(0, 0)]);
+    json_file(
+        &root.join("pins.json"),
+        json!({"grid":compare["grid"],"locations":[{"region":compare["region"],"focus":[3,1],"note":"Inspect"}]}),
+    );
+    let delivered = run(
+        &[
+            "export",
+            photo,
+            "--settings",
+            "options.json",
+            "--review",
+            "--reuse-regions",
+            "pins.json",
+            "-o",
+            "warm.png",
+        ],
+        "2",
+    );
+    let review = &delivered["review"];
+    assert_eq!(review["grid"], compare["grid"], "{delivered}");
+    assert_eq!(review["locations"][0]["focus"], json!([3, 1]));
+    let reference = image::open(root.join("warm.review/revision.png"))
+        .unwrap()
+        .to_rgb8();
+    assert_eq!(reference.dimensions(), (8, 4));
+    assert!(reference.pixels().all(|p| p.0 == [255; 3]));
+    let warm = image::open(root.join("warm.png")).unwrap().to_rgb8();
+    assert_eq!(warm[(3, 0)], strip[(0, 0)]);
+    assert_eq!(warm[(4, 0)], strip[(1, 0)]);
+    assert_eq!(calls(), 1);
+    let cached = fs::read_dir(cache_dir(&project).join("cache-v1"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.metadata().unwrap().len() == 32 + 8 * 4 * 3)
+        .unwrap();
+    fs::write(cached, vec![0; 32 + 8 * 4 * 3]).unwrap();
+    let export = |output, creativity, limit| {
+        run(
+            &[
+                "export",
+                photo,
+                "--upscale",
+                "quality",
+                "--upscale-level",
+                "2",
+                "--upscale-creativity",
+                creativity,
+                "-o",
+                output,
+            ],
+            limit,
+        )
+    };
+    export("recovered.png", "4", "2");
+    assert_eq!(calls(), 2);
+    export("new.png", "5", "2");
+    assert_eq!(calls(), 3);
+    fs::write(model, "{\"version\":2}").unwrap();
+    export("model.png", "5", "2");
+    assert_eq!(calls(), 4);
+    export("uncached.png", "5", "0");
+    assert_eq!(calls(), 5);
+    ok(&project, &["op", "exposure", photo, "--ev=-1"]);
+    export("edited.png", "5", "2");
+    assert_eq!(calls(), 6);
+    let worker_source = fs::read_to_string(&worker).unwrap();
+    fs::write(&worker, worker_source.replace(r"\200\077", r"\000\077")).unwrap();
+    export("alpha.png", "5", "2");
+    export("cached-alpha.png", "5", "2");
+    assert_eq!(calls(), 7);
+    let alpha = image::open(root.join("cached-alpha.png"))
+        .unwrap()
+        .to_rgba8();
+    assert_eq!(alpha[(0, 0)].0, [0, 0, 0, 128]);
+    assert_eq!(
+        alpha,
+        image::open(root.join("alpha.png")).unwrap().to_rgba8()
+    );
+    run(
+        &[
+            "export",
+            photo,
+            "--upscale",
+            "quality",
+            "--upscale-level",
+            "1",
+            "--upscale-creativity",
+            "5",
+            "-o",
+            "native.png",
+        ],
+        "2",
+    );
+    assert_eq!(calls(), 8);
+}

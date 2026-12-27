@@ -26,6 +26,33 @@ For portraits, lower creativity if the model invents texture. If you like the de
 
 Both modes use fit resizing and cap the long edge at 7,680 pixels. For example, a 3,000 × 2,000 photo at 4× produces 7,680 × 5,120 pixels. For Quality, the worker adjusts the input size to fit the selected factor. If the target is the same size or smaller, Fast and Quality at 2× or 4× skip inference. Quality at 1× still enhances the image.
 
+## Compare strengths
+
+With [Quality installed](#install-quality), run this once to compare 50%, 75% and 100% at the same zoom and coordinates.
+
+```sh
+openretouch --project session.json inspect upscale PHOTO_ID \
+  --upscale-level 2 --upscale-creativity 3 --strengths 0.5,0.75,1 -o strengths
+```
+
+Open `strengths/index.html` locally. Drag either pane to pan both. Choose a fixed reference on the left, then click the strength buttons to change the right panel. **Save export settings** downloads `quality-settings.json`. Move it into the working directory and use it for the same photo and revision.
+
+```sh
+openretouch --project session.json export PHOTO_ID --settings quality-settings.json \
+  -o chosen.jpg --review
+```
+
+The comparison uses the export’s linear-light blend before sharpening, watermarks, output profile conversion and encoding. [Review the delivered file](../docs/export-review.md) to see these final steps. If you pin points in a comparison, pass the downloaded notes to `export --review --reuse-regions`. Even a cropped preview saves full output coordinates.
+
+For a quick PNG strip, give `-o` a new `.png` filename. `--roi` takes `x,y,width,height` in **output pixels** and crops the comparison after inference. Use two to eight distinct strengths between 0 and 1. Omitting `--strengths` selects `0.5,0.75,1`. Include `0` to see ordinary resizing. The command accepts `--settings` and retains regional overrides, so a fully overridden region can look identical at every global strength.
+
+```sh
+openretouch --project session.json inspect upscale PHOTO_ID --settings quality-settings.json \
+  --strengths 0,0.5,0.75,1 --roi 100,100,256,192 -o detail.png
+```
+
+Each comparison runs inference at most once. Across commands, Quality reuses the unblended worker result when the rendered pixels, output size, level, Creativity and local model and runtime identifiers match. Changing the comparison crop, strength or regional blends can reuse the same result. A missing, corrupt or evicted entry triggers fresh inference. Read `.result.data.cache_hit` with `--json`. The cache shares OpenRetouch’s bounded local render storage. Set `OPENRETOUCH_CACHE_MIB=0` on the command to skip disk caching. The model installation is still required for a cache lookup.
+
 ## Follow an export
 
 When stderr is a terminal, an interactive export or batch run shows updates like this one.

@@ -207,6 +207,8 @@ enum Command {
         preset: Option<Uuid>,
         #[command(flatten)]
         upscale: UpscaleArgs,
+        #[command(flatten)]
+        review: review::AfterExport,
     },
     #[command(about = "Plan, inspect and run persistent recipe and delivery batches")]
     Batch {
@@ -397,7 +399,8 @@ pub(crate) fn run(cli: Cli) -> Result<Response> {
             settings,
             preset,
             upscale,
-        } => delivery::export(&context, target, output, settings, preset, upscale),
+            review,
+        } => delivery::export(&context, target, output, settings, preset, upscale, review),
         Command::ExportPresets { command } => delivery::export_presets(&context, command),
         Command::Watermarks { command } => delivery::watermarks(&context, command),
         Command::Batch { command } => delivery::batch(&context, command),

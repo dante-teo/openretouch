@@ -630,87 +630,108 @@ impl Project {
         if let Some(revision) = receipt(&self.db, request_id, &key)? {
             return Ok(revision);
         }
-        application.blend.validate_luminance_match()?;
-        let prepared = preparation_in(&self.db, application.preparation)?;
-        verify(
-            self,
-            prepared.id,
-            &candidate(&prepared, application.candidate)?.asset,
-        )?;
-        verify(self, prepared.id, &prepared.pinned_input)?;
-        let photo_id = prepared.manifest.photo_id;
+        self.verify_application(&application)?;
         self.mutation(request_id, &key, |tx| {
-            let photo = project::photo_in(tx, &photo_id.to_string())?;
-            check_expected(&photo, Some(application.expected_revision))?;
-            let mut revision = revision_in(tx, photo_id, photo.current_revision)?;
             let mut prepared = preparation_in(tx, application.preparation)?;
-            let parameters = ExternalPatch {
-                preparation: prepared.id,
-                candidate: application.candidate,
-                placement: application.placement,
-                blend: application.blend,
-                masks: application.masks.or_else(|| prepared.masks.clone()),
-            };
-            let input = match application.replace {
-                Some(id) => revision
-                    .graph
-                    .operations
-                    .iter()
-                    .position(|op| {
-                        op.id == id && matches!(op.adjustment, Adjustment::ExternalPatch { .. })
-                    })
-                    .filter(|index| {
-                        application
-                            .index
-                            .is_none_or(|requested| requested == *index)
-                    })
-                    .ok_or_else(|| {
-                        invalid("replacement must identify a matching external patch operation")
-                    })?,
-                None => application.index.unwrap_or(revision.graph.operations.len()),
-            };
-            let prefix = stages(&photo, &revision.graph)?;
-            let stage = prefix
-                .get(input)
-                .ok_or_else(|| invalid("patch insertion index is out of range"))?;
-            let selected = candidate(&prepared, parameters.candidate)?;
-            let area =
-                super::patch::check_placement(&prepared, selected.placement, &parameters, stage)?;
-            parameters.check_resampling(selected.content, area)?;
-            if stage.key != prepared.stage_key() && !application.allow_stale {
-                return Err(Error::new(
-                    ErrorCode::RetouchNeedsReview,
-                    "patch input changed; inspect the placement and set allow_stale to apply",
-                ));
+            let (revision, _) = proposed_patch(tx, &prepared, &application)?;
+            for id in application.blend.candidates(application.candidate) {
+                candidate_mut(&mut prepared, id)?.decision = CandidateDecision::Accepted;
             }
-            if let Some(masks) = &parameters.masks {
-                selection::check_local(tx, &photo, masks, &prefix[..=input])?;
-            }
-            for restoration in parameters.restorations() {
-                selection::check_local(tx, &photo, &restoration.masks, &prefix[..=input])?;
-            }
-            let adjustment = Adjustment::ExternalPatch { parameters };
-            let edit = match application.replace {
-                Some(id) => Edit::Update {
-                    id,
-                    adjustment: Some(adjustment),
-                    strength: Some(application.strength),
-                    enabled: None,
-                },
-                None => Edit::Add {
-                    adjustment,
-                    strength: application.strength,
-                    index: Some(input),
-                },
-            };
-            revision.graph.edit(&photo, revision.id, edit)?;
-            selection::validate_local_refs(tx, &photo, &revision)?;
-            candidate_mut(&mut prepared, application.candidate)?.decision =
-                CandidateDecision::Accepted;
             save(tx, &prepared)?;
             project::commit_revision(tx, revision)
         })
     }
+
+    pub(in crate::external) fn verify_application(
+        &self,
+        application: &PatchApplication,
+    ) -> Result<ExternalPreparation> {
+        application.blend.validate()?;
+        application.blend.validate_luminance_match()?;
+        let prepared = preparation_in(&self.db, application.preparation)?;
+        let patch = application.patch(&prepared);
+        patch.check_sources(&prepared)?;
+        patch.verify_inputs(self, &prepared, true)?;
+        Ok(prepared)
+    }
+}
+
+impl PatchApplication {
+    fn patch(&self, prepared: &ExternalPreparation) -> ExternalPatch {
+        ExternalPatch {
+            preparation: prepared.id,
+            candidate: self.candidate,
+            placement: self.placement,
+            blend: self.blend.clone(),
+            masks: self.masks.clone().or_else(|| prepared.masks.clone()),
+        }
+    }
+}
+
+pub(super) fn proposed_patch(
+    tx: &Connection,
+    prepared: &ExternalPreparation,
+    application: &PatchApplication,
+) -> Result<(Revision, Uuid)> {
+    let photo_id = prepared.manifest.photo_id;
+    let photo = project::photo_in(tx, &photo_id.to_string())?;
+    check_expected(&photo, Some(application.expected_revision))?;
+    let mut revision = revision_in(tx, photo_id, photo.current_revision)?;
+
+    let parameters = application.patch(prepared);
+    let input = match application.replace {
+        Some(id) => revision
+            .graph
+            .operations
+            .iter()
+            .position(|op| op.id == id && matches!(op.adjustment, Adjustment::ExternalPatch { .. }))
+            .filter(|index| {
+                application
+                    .index
+                    .is_none_or(|requested| requested == *index)
+            })
+            .ok_or_else(|| {
+                invalid("replacement must identify a matching external patch operation")
+            })?,
+        None => application.index.unwrap_or(revision.graph.operations.len()),
+    };
+    let prefix = stages(&photo, &revision.graph)?;
+    let stage = prefix
+        .get(input)
+        .ok_or_else(|| invalid("patch insertion index is out of range"))?;
+    let selected = candidate(prepared, parameters.candidate)?;
+    let area = super::patch::check_placement(prepared, selected.placement, &parameters, stage)?;
+    super::transform::check_resampling(
+        (selected.content.width, selected.content.height),
+        parameters.primary_transform(prepared)?,
+        area.width,
+        area.height,
+    )?;
+    if stage.key != prepared.stage_key() && !application.allow_stale {
+        return Err(Error::new(
+            ErrorCode::RetouchNeedsReview,
+            "patch input changed; inspect the placement and set allow_stale to apply",
+        ));
+    }
+    parameters.check_masks(tx, &photo, &prefix[..=input])?;
+    let adjustment = Adjustment::ExternalPatch { parameters };
+    let edit = match application.replace {
+        Some(id) => Edit::Update {
+            id,
+            adjustment: Some(adjustment),
+            strength: Some(application.strength),
+            enabled: None,
+        },
+        None => Edit::Add {
+            adjustment,
+            strength: application.strength,
+            index: Some(input),
+        },
+    };
+    revision.graph.edit(&photo, revision.id, edit)?;
+    selection::validate_local_refs(tx, &photo, &revision)?;
+    let id = revision.graph.operations[input].id;
+    Ok((revision, id))
 }
 
 pub(super) fn candidate(preparation: &ExternalPreparation, id: Uuid) -> Result<&ExternalCandidate> {

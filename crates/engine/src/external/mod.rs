@@ -19,8 +19,9 @@ pub use portrait::*;
 pub use transform::PatchTransform;
 
 pub use patch::{
-    ExternalPatch, ExternalView, PatchApplication, PatchBlend, PatchDependency, PatchRestoration,
-    PatchReview, PatchSheet,
+    ExternalPatch, ExternalView, FaceFeature, PatchApplication, PatchBlend, PatchDependency,
+    PatchRestoration, PatchReview, PatchSheet, PatchSources, PixelSource, SourceArea,
+    SourceContribution, SourceIdentity, SourceRegion, SourceReport, SourceSupport,
 };
 
 fn invalid(message: impl Into<String>) -> Error {

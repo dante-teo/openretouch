@@ -355,10 +355,13 @@ If the command prints a review error, [regenerate the sheets](#recheck-without-a
 
 | Overlay | What to inspect |
 | --- | --- |
-| Green | Effective patch coverage after feathering, opacity, strength and candidate transparency. Look for the old image showing through a weak edge. |
+| Green | Primary candidate coverage. Look for the old image showing through a weak edge. |
+| Yellow | A regional candidate contributes here. Check its transition into the primary candidate at 100%. |
 | Red | Hard protection. Check that the protected pixels match the left panel. |
 | Blue | Whole pixels restored from the input saved during preparation. |
 | Cyan | Fine texture restored from that input within the remaining patch coverage. |
+
+Colors can mix at feathered edges. If a regional candidate completely replaces a restoration, the overlay turns yellow there. A pinned override restores the prepared input and appears blue.
 
 Each panel includes up to 32 pixels of surrounding context. When the padded area exceeds 1,024 pixels on either axis, adjacent sheets overlap by 64 pixels. Each sheet records its pixel bounds in `region`. The inspection cache can evict old sheets. Copy any PNGs you want to keep to a separate folder.
 
@@ -380,6 +383,14 @@ run external evidence "$photo" "$operation" --view review --baseline original \
 
 You can substitute a saved revision ID for `original` and select the revision shown in the middle panel with `--revision`. The selected revision must contain the operation. If a crop or warp prevents alignment, or the two full renders exceed the memory budget, omit `--baseline` to inspect the operation alone.
 
+To check restoration coverage on the operation input, use the two-panel mask view.
+
+```sh
+run external evidence "$photo" "$operation" --view masks | jq -er '.result.data.artifact.path'
+```
+
+Here green shows total effective coverage, red shows hard protection, and blue shows how much restoration survives regional overrides. Green and blue can overlap. Use `--view review` to distinguish individual source types.
+
 For a dependency check, a difference map and the wider gallery comparison, run
 
 ```sh
@@ -387,6 +398,8 @@ run external inspect "$photo" "$operation" > patch-status.json
 run external evidence "$photo" "$operation" --view difference > patch-evidence.json
 run inspect compare "$photo" --roi 240,695,1810,1100 -o external-round-trip.jpg
 ```
+
+For a final check after resizing and encoding, [review the delivered file and reopen a repair at the same coordinates](../docs/export-review.md).
 
 ## Build a labeled contact sheet
 

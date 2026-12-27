@@ -505,6 +505,7 @@ fn review_reports_a_shifted_patch_and_accepts_a_matching_patch_control() {
     let project = root.join("patch-review.json");
     let source = root.join("texture.png");
     let control = root.join("control.png");
+    let pinned_control = root.join("pinned.png");
     DynamicImage::ImageRgba16(ImageBuffer::from_fn(220, 168, |x, y| {
         let n = (x * 23 + y * 41 + (x * y) % 53) % 43;
         let band = if (x + 2 * y) % 17 < 6 { 14500 } else { 0 };
@@ -514,8 +515,17 @@ fn review_reports_a_shifted_patch_and_accepts_a_matching_patch_control() {
     .save(&source)
     .unwrap();
     fs::copy(&source, &control).unwrap();
+    fs::copy(&source, &pinned_control).unwrap();
     ok(&project, &["project", "create"]);
-    let imported = ok(&project, &["import", as_path(&source), as_path(&control)]);
+    let imported = ok(
+        &project,
+        &[
+            "import",
+            as_path(&source),
+            as_path(&control),
+            as_path(&pinned_control),
+        ],
+    );
     let request = root.join("request.json");
     let mut operations = Vec::new();
     for (index, photo) in imported.as_array().unwrap().iter().enumerate() {
@@ -527,7 +537,7 @@ fn review_reports_a_shifted_patch_and_accepts_a_matching_patch_control() {
         let pinned = extract_asset(&project, as_str(&prepared["manifest"]["image"]["path"]));
         let image = image::open(pinned).unwrap().into_rgba16();
         let candidate = root.join(format!("patch-{index}.png"));
-        if index == 0 {
+        if index != 1 {
             DynamicImage::ImageRgba16(ImageBuffer::from_fn(
                 image.width(),
                 image.height(),
@@ -547,14 +557,22 @@ fn review_reports_a_shifted_patch_and_accepts_a_matching_patch_control() {
             json!({"preparation":prepared["id"],"path":candidate}),
         );
         let saved = ok(&project, &["external", "import", as_path(&request)]);
+        let mut blend = json!({"feather_pixels":0});
+        if index == 2 {
+            blend["sources"] = json!({"regions":[{
+                "name":"original","source":{"type":"pinned"},
+                "area":{"type":"rectangle","rect":{"x":0,"y":0,"width":150,"height":108}}
+            }]});
+        }
         json_file(
             &request,
             json!({"preparation":prepared["id"],"candidate":saved["id"],
-            "expected_revision":photo["current_revision"],"blend":{"feather_pixels":0}}),
+            "expected_revision":photo["current_revision"],"blend":blend}),
         );
         let revision = ok(&project, &["external", "apply", as_path(&request)]);
         operations.push(revision["graph"]["operations"][0]["id"].clone());
     }
+    assert_eq!(operations.len(), 3);
     let review = ok(&project, &["review", "batch"]);
     let findings = review["findings"].as_array().unwrap();
     assert!(

@@ -1,5 +1,7 @@
 mod sheets;
+mod sources;
 pub use sheets::{PatchReview, PatchSheet};
+pub use sources::*;
 
 use rayon::prelude::*;
 use rusqlite::Connection;
@@ -55,6 +57,8 @@ pub struct PatchBlend {
     pub alignment: Option<super::PatchTransform>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compositing: Option<super::PatchComposite>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sources: Option<PatchSources>,
 }
 
 impl Default for PatchBlend {
@@ -72,6 +76,7 @@ impl Default for PatchBlend {
             restoration: None,
             alignment: None,
             compositing: None,
+            sources: None,
         }
     }
 }
@@ -98,6 +103,9 @@ impl PatchBlend {
         }
         if let Some(compositing) = &self.compositing {
             compositing.validate()?;
+        }
+        if let Some(sources) = &self.sources {
+            sources.validate()?;
         }
         let fraction = |v| (0.0..=1.0).contains(&v);
         let feather = |v| (0.0..=512.0).contains(&v);
@@ -193,20 +201,39 @@ impl ExternalPatch {
         )
     }
 
-    pub(super) fn check_resampling(
-        &self,
-        content: PixelRegion,
-        placement: PixelRegion,
-    ) -> Result<()> {
-        transform::check_resampling(
-            (content.width, content.height),
-            self.blend.alignment,
-            placement.width,
-            placement.height,
-        )
+    fn source_masks(&self) -> impl Iterator<Item = &LocalMask> {
+        self.blend
+            .sources
+            .iter()
+            .flat_map(|s| &s.regions)
+            .filter_map(|r| match &r.area {
+                SourceArea::Mask { masks } => Some(masks),
+                _ => None,
+            })
     }
 
-    pub(crate) fn validate_refs(&self, db: &Connection, photo: &Photo) -> Result<()> {
+    pub(crate) fn local_masks(&self) -> impl Iterator<Item = &LocalMask> {
+        self.masks
+            .iter()
+            .chain(self.restorations().map(|r| &r.masks))
+            .chain(self.source_masks())
+    }
+
+    pub(super) fn check_masks(
+        &self,
+        db: &Connection,
+        photo: &Photo,
+        prefix: &[Stage],
+    ) -> Result<()> {
+        self.local_masks()
+            .try_for_each(|m| selection::check_local(db, photo, m, prefix))
+    }
+
+    pub(crate) fn validate_refs(
+        &self,
+        db: &Connection,
+        photo: &Photo,
+    ) -> Result<ExternalPreparation> {
         let job = store::preparation_in(db, self.preparation)?;
         if job.manifest.photo_id != photo.id {
             return Err(invalid(
@@ -214,16 +241,13 @@ impl ExternalPatch {
             ));
         }
         store::candidate(&job, self.candidate)?;
-        for masks in self
-            .masks
-            .iter()
-            .chain(self.restorations().map(|r| &r.masks))
-        {
+        self.check_sources(&job)?;
+        for masks in self.local_masks() {
             for id in masks.ids() {
                 selection::check_photo(&selection::mask_in(db, id)?, photo)?;
             }
         }
-        Ok(())
+        Ok(job)
     }
 }
 
@@ -357,8 +381,7 @@ pub(crate) fn check_dependencies(
     else {
         return Ok(());
     };
-    patch.validate_refs(&project.db, photo)?;
-    let prepared = store::preparation_in(&project.db, patch.preparation)?;
+    let prepared = patch.validate_refs(&project.db, photo)?;
     let candidate = store::candidate(&prepared, patch.candidate)?;
     check_placement(
         &prepared,
@@ -366,15 +389,8 @@ pub(crate) fn check_dependencies(
         patch,
         prefix.last().unwrap(),
     )?;
-    if let Some(masks) = &patch.masks {
-        selection::check_local(&project.db, photo, masks, prefix)?;
-    }
-    for restoration in patch.restorations() {
-        selection::check_local(&project.db, photo, &restoration.masks, prefix)?;
-        store::verify(project, prepared.id, &prepared.pinned_input)?;
-    }
-    store::verify(project, prepared.id, &candidate.asset)?;
-    Ok(())
+    patch.check_masks(&project.db, photo, prefix)?;
+    patch.verify_inputs(project, &prepared, false)
 }
 
 pub(super) fn mask_weights(
@@ -772,17 +788,32 @@ fn prepare_restoration(
 enum RenderPatchMode {
     Apply,
     Evidence,
+    Masks,
     Sheet,
     Review,
 }
 
 struct PatchRender {
+    sources: Option<SourceReport>,
+    selected: Vec<f32>,
     detail: Vec<f32>,
     restored: Vec<f32>,
     image: Raster,
     area: PixelRegion,
     weights: Vec<f32>,
     alignment: Vec<AlignmentRegion>,
+}
+
+impl PatchRender {
+    fn primary_weight(&self, i: usize) -> f32 {
+        let selected = self.selected.get(i).copied().unwrap_or_default();
+        let restored = self.restored.get(i).copied().unwrap_or_default();
+        (self.weights[i] - restored - selected).max(0.)
+    }
+
+    fn restoration_weight(&self, i: usize) -> f32 {
+        self.restored[i] + self.detail.get(i).copied().unwrap_or_default() * self.primary_weight(i)
+    }
 }
 
 fn render_patch(
@@ -799,7 +830,12 @@ fn render_patch(
     let patch_pixels = u64::from(area.width) * u64::from(area.height);
     let imported_pixels = u64::from(candidate.asset.width) * u64::from(candidate.asset.height);
     let scaled = (area.width, area.height) != (candidate.content.width, candidate.content.height);
-    let capture_restoration = matches!(mode, RenderPatchMode::Sheet);
+    let review_alignment =
+        matches!(mode, RenderPatchMode::Review) && strength * patch.blend.opacity > 0.0;
+    let capture_masks = matches!(mode, RenderPatchMode::Sheet | RenderPatchMode::Masks);
+    let capture_restoration = capture_masks
+        || (review_alignment
+            && (patch.blend.sources.is_some() || patch.blend.restoration.is_some()));
     let mut patch_bytes = 64 * patch_pixels + 16 * imported_pixels;
     if capture_restoration {
         patch_bytes += 4 * patch_pixels;
@@ -817,10 +853,16 @@ fn render_patch(
     if patch.blend.gradient_iterations > 0 {
         patch_bytes += 36 * patch_pixels;
     }
+    if let Some(sources) = &patch.blend.sources {
+        patch_bytes = patch_bytes.max(sources.workspace(
+            project,
+            prepared,
+            patch_pixels,
+            capture_restoration,
+        )?);
+    }
     resource::check_bytes(20 * raster.pixels.len() as u64 + patch_bytes)?;
     let mut weights = mask_weights_region(project, raster, stage, patch.masks.as_ref(), area)?;
-    let review_alignment =
-        matches!(mode, RenderPatchMode::Review) && strength * patch.blend.opacity > 0.0;
     let mut stable = (settings.is_some() || review_alignment).then(|| {
         weights
             .iter()
@@ -870,17 +912,12 @@ fn render_patch(
         .transpose()?;
     let source = pipeline::region(raster, area);
     let input = candidate_content(project, prepared, candidate)?;
-    let matrix = patch.blend.alignment.unwrap_or_else(|| {
+    let matrix = patch.primary_transform(prepared)?.unwrap_or_else(|| {
         transform::nominal((input.width, input.height), area.width, area.height)
     });
     let mut external = transform::resample(input, matrix, area.width, area.height)?;
     let alignment = if review_alignment {
-        let coverage: Vec<_> = weights
-            .iter()
-            .zip(&external.pixels)
-            .map(|(&w, p)| w * p[3] * strength * patch.blend.opacity)
-            .collect();
-        alignment::review_regions(&source, &external, stable.as_ref().unwrap(), &coverage)
+        alignment::review_regions(&source, &external, stable.as_ref().unwrap())
     } else {
         vec![]
     };
@@ -910,7 +947,7 @@ fn render_patch(
                 .as_ref()
                 .map(|(raster, mask, strength)| (raster, mask.as_slice(), *strength)),
         );
-        if capture_restoration && let Some((pinned, mut mask, amount)) = detail {
+        if capture_masks && let Some((pinned, mut mask, amount)) = detail {
             for (i, weight) in mask.iter_mut().enumerate() {
                 if *weight > 0.0 {
                     *weight = if composite::detail_eligible(&pinned, &external, i) {
@@ -981,7 +1018,19 @@ fn render_patch(
     } else {
         Vec::new()
     };
-    if !matches!(mode, RenderPatchMode::Apply) {
+    let regional = patch
+        .blend
+        .sources
+        .as_ref()
+        .map(|_| sources::RegionalBlend {
+            project,
+            stage,
+            prepared,
+            patch,
+            source: &source,
+            coverage: weights.iter().map(|&w| w * strength).collect(),
+        });
+    if !matches!(mode, RenderPatchMode::Apply) || regional.is_some() {
         for (i, (weight, pixel)) in weights.iter_mut().zip(&external.pixels).enumerate() {
             let (external_weight, restored) =
                 composite_weights(*weight * strength, pixel[3].clamp(0.0, 1.0), restore, i);
@@ -991,14 +1040,33 @@ fn render_patch(
             *weight = restored + external_weight;
         }
     }
-    Ok(PatchRender {
+    let mut result = PatchRender {
+        sources: None,
+        selected: vec![],
         detail: detail_weights,
         restored: restoration_weights,
         image: composited,
         area,
         weights,
-        alignment,
-    })
+        alignment: vec![],
+    };
+    if let Some(regional) = regional {
+        drop(external);
+        drop(restoration);
+        drop(stable);
+        regional.apply(&mut result, matches!(mode, RenderPatchMode::Sheet))?;
+    }
+    result.alignment = alignment
+        .into_iter()
+        .filter(|tile| {
+            let r = tile.region;
+            (r.y..r.y + r.height).any(|y| {
+                let start = (y * area.width + r.x) as usize;
+                (start..start + r.width as usize).any(|i| result.primary_weight(i) >= 0.25)
+            })
+        })
+        .collect();
+    Ok(result)
 }
 
 pub(crate) fn review_patch(
@@ -1273,30 +1341,27 @@ impl Project {
         let mut panels = vec!["input".into()];
         let mut statistics = Vec::new();
         if is_masks {
-            let weights = if operation.is_some() {
-                render_patch(
+            let (weights, restoration) = if operation.is_some() {
+                let mut rendered = render_patch(
                     self,
                     &full,
                     stage,
                     prepared,
                     patch,
                     strength,
-                    RenderPatchMode::Evidence,
-                )?
-                .weights
+                    RenderPatchMode::Masks,
+                )?;
+                for i in 0..rendered.detail.len() {
+                    rendered.restored[i] = rendered.restoration_weight(i);
+                }
+                (rendered.weights, rendered.restored)
             } else {
-                mask_weights_region(self, &full, stage, patch.masks.as_ref(), view_area)?
+                let weights =
+                    mask_weights_region(self, &full, stage, patch.masks.as_ref(), view_area)?;
+                let restored = vec![0.; weights.len()];
+                (weights, restored)
             };
             let hard = hard_weights(self, &full, stage, patch.masks.as_ref(), view_area)?;
-            let mut restoration = vec![0.0_f32; weights.len()];
-            for rule in patch.restorations() {
-                let mut mask =
-                    mask_weights_region(self, &full, stage, Some(&rule.masks), view_area)?;
-                feather(&mut mask, view_area.width as usize, rule.feather_pixels);
-                for ((r, m), &w) in restoration.iter_mut().zip(mask).zip(&weights) {
-                    *r = r.max(rule.strength * m * w);
-                }
-            }
             let overlay = Raster {
                 width: native.width,
                 height: native.height,

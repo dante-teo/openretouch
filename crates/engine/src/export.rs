@@ -170,6 +170,10 @@ fn is_zero(value: &f32) -> bool {
 }
 
 impl ExportOptions {
+    pub(crate) fn needs_resize(&self) -> bool {
+        self.resize.is_some() || self.upscale.is_some()
+    }
+
     pub(crate) fn validate(&self, format: OutputFormat) -> Result<()> {
         self.bits(format)?;
         if (self.upscale_level.is_some() || self.upscale_creativity.is_some())

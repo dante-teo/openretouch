@@ -2617,3 +2617,283 @@ fn identical_large_portraits_keep_their_contours() {
     assert_eq!(jaw["status"], "aligned");
     assert_eq!(jaw["strokes"], json!([]));
 }
+
+#[test]
+fn delivered_review_tracks_the_real_file_and_reopens_a_replaced_patch() {
+    use serde_json::json;
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path();
+    let project = root.join("review.json");
+    let file = root.join("args.json");
+    let write = |value| json_file(&file, value);
+    let run = |args: &[&str]| ok(&project, args);
+    let args = as_path(&file);
+    image::RgbImage::from_fn(32, 16, |x, y| {
+        image::Rgb([(x * 7) as u8, (y * 15) as u8, 110])
+    })
+    .save(root.join("base.png"))
+    .unwrap();
+    image::RgbImage::from_pixel(10, 12, image::Rgb([240, 13, 5]))
+        .save(root.join("red.png"))
+        .unwrap();
+    run(&["project", "create"]);
+    let photos = run(&["import", "base.png"]);
+    let photo = as_str(&photos[0]["short_id"]);
+    write(json!({"photo":photo,"crop":{"x":2,"y":2,"width":10,"height":12}}));
+    let prep = run(&["external", "prepare", args]);
+    write(json!({"preparation":prep["id"],"path":"red.png","label":"</script><b>untrusted"}));
+    let candidate = run(&["external", "import", args]);
+    write(
+        json!({"preparation":prep["id"],"candidate":candidate["id"],"expected_revision":photos[0]["current_revision"]}),
+    );
+    let original = run(&["external", "apply", args]);
+    let op = &original["graph"]["operations"][0]["id"];
+    write(json!({"type":"geometry","parameters":{"flip_horizontal":true,"resample":"nearest"}}));
+    let rev = run(&["op", "add", photo, "--parameters", args]);
+    write(json!({"resize":{"width":16,"height":16,"mode":"pad"}}));
+    let result = run(&[
+        "export",
+        photo,
+        "-o",
+        "first.jpg",
+        "--quality",
+        "12",
+        "--settings",
+        args,
+        "--review",
+        "--roi",
+        "8,4,7,8",
+        "--sheet-limit",
+        "2",
+    ]);
+    assert_eq!(result["job"]["status"], "succeeded");
+    let review = &result["review"];
+    assert_eq!(review["revision_id"], rev["id"], "{result}");
+    let patch = &review["patches"][0];
+    assert_eq!(patch["operation_id"], *op);
+    let path = root.join("first.review");
+    let html = fs::read_to_string(path.join("index.html")).unwrap();
+    assert!(!html.contains("</script><b>untrusted"));
+    let mask = image::open(path.join(as_str(&patch["mask"])))
+        .unwrap()
+        .to_rgb8();
+    assert_eq!(mask[(10, 5)].0, [0, 255, 0]);
+    for (x, y) in [(9, 5), (10, 4), (12, 11), (15, 10)] {
+        assert_eq!(mask[(x, y)].0, [0; 3]);
+    }
+    let delivered = image::open(root.join("first.jpg")).unwrap().to_rgb8();
+    let final_panel = image::open(path.join("final.png")).unwrap().to_rgb8();
+    let rendered = image::open(path.join("revision.png")).unwrap().to_rgb8();
+    let sheet = image::open(as_str(&review["sheets"][0]["path"]))
+        .unwrap()
+        .to_rgb8();
+    assert_eq!(sheet.dimensions(), (21, 8));
+    assert_eq!(sheet[(9, 1)], final_panel[(10, 5)]);
+    assert_eq!(sheet[(16, 1)], mask[(10, 5)]);
+    assert_eq!(review["locations"][1]["focus"], json!([10, 5]));
+    assert_eq!(patch["placement"], prep["manifest"]["crop"]);
+    assert_eq!(patch["alternatives"], json!([]));
+    assert_ne!(rendered, final_panel);
+    assert!(
+        delivered
+            .iter()
+            .zip(final_panel.iter())
+            .all(|(a, b)| a.abs_diff(*b) <= 1)
+    );
+    let mut replacement: Value =
+        serde_json::from_slice(&fs::read(path.join(as_str(&patch["replacement"]))).unwrap())
+            .unwrap();
+    assert_eq!(replacement, patch["definition"]);
+    assert_eq!(replacement["expected_revision"], rev["id"]);
+    replacement["blend"]["opacity"] = json!(0.2);
+    json_file(&root.join("repair.json"), replacement);
+    let repaired = run(&["external", "apply", "repair.json"]);
+    assert_eq!(repaired["graph"]["operations"][0]["id"], *op);
+    assert_eq!(
+        repaired["graph"]["operations"][1],
+        rev["graph"]["operations"][1]
+    );
+    assert_eq!(
+        invoke(&project, &["external", "apply", "repair.json"], 4)["error"]["code"],
+        "revision_conflict"
+    );
+    let next = run(&["export", photo, "--settings", args, "-o", "repaired.png"]);
+    let bytes = fs::read(&project).unwrap();
+    let check = run(&[
+        "review",
+        "export",
+        as_str(&next["id"]),
+        "--baseline",
+        "first.jpg",
+        "--reuse-regions",
+        "first.review/manifest.json",
+    ]);
+    assert_eq!(check["locations"], review["locations"]);
+    assert_eq!(check["revision_id"], repaired["id"]);
+    assert_eq!(
+        image::open(root.join("repaired.review/previous.png"))
+            .unwrap()
+            .to_rgb8(),
+        final_panel
+    );
+    assert_eq!(bytes, fs::read(&project).unwrap());
+    let invalid_focus = root.join("outside.json");
+    json_file(
+        &invalid_focus,
+        json!({"grid":review["grid"],"locations":[
+            {"region":{"x":1,"y":1,"width":4,"height":4},"focus":[10,10],"note":"outside"}
+        ]}),
+    );
+    assert_eq!(
+        invoke(
+            &project,
+            &[
+                "review",
+                "export",
+                "first.jpg",
+                "--reuse-regions",
+                "outside.json",
+                "-o",
+                "invalid.review"
+            ],
+            2
+        )["error"]["code"],
+        "invalid_argument"
+    );
+    assert!(!root.join("invalid.review").exists());
+    let mismatch = run(&[
+        "export",
+        photo,
+        "-o",
+        "other.png",
+        "--review",
+        "--reuse-regions",
+        "first.review/manifest.json",
+    ]);
+    assert_eq!(mismatch["review_error"]["code"], "invalid_argument");
+    assert!(root.join("other.png").is_file());
+    fs::write(root.join("first.jpg"), "changed").unwrap();
+    assert_eq!(
+        invoke(&project, &["review", "export", "first.jpg"], 6)["error"]["code"],
+        "source_modified"
+    );
+}
+
+#[test]
+fn regional_sources_preserve_protections_and_report_actual_landmark_mix() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let project = root.join("portrait.json");
+    let request = root.join("args.json");
+    let cli = |args: &[&str]| ok(&project, args);
+    let external = |command: &str, data: Value| {
+        json_file(&request, data);
+        cli(&["external", command, "args.json"])
+    };
+    for (name, level) in [
+        ("source.png", 80),
+        ("candidate.png", 190),
+        ("detail.png", 32),
+    ] {
+        image::RgbImage::from_pixel(160, 96, image::Rgb([level; 3]))
+            .save(root.join(name))
+            .unwrap();
+    }
+    cli(&["project", "create"]);
+    let photo = &cli(&["import", "source.png"])[0];
+    let id = as_str(&photo["short_id"]);
+    let prep = external("prepare", json!({"photo":id}));
+    let candidate = external(
+        "import",
+        json!({"preparation":prep["id"],"path":"candidate.png","portrait":true}),
+    );
+    let detail = external(
+        "import",
+        json!({"preparation":prep["id"],"path":"detail.png","label":"Detail pass"}),
+    );
+    fs::remove_file(root.join("candidate.png")).unwrap();
+    fs::remove_file(root.join("detail.png")).unwrap();
+    let geometry = external(
+        "portrait",
+        json!({"preparation":prep["id"],"candidate":candidate["id"],
+        "mode":{"type":"original"},"face":{"x":0,"y":0,"width":160,"height":96},
+        "landmarks":{"type":"manual","left_eye":[[45,35],[55,35]],"right_eye":[[105,35]],"lips":[[73,71],[85,71]]}}),
+    );
+    let mask = |x, y, width, height| {
+        json_file(
+            &request,
+            json!({"definition":{"type":"rectangle","rect":{"x":x,"y":y,"width":width,"height":height}}}),
+        );
+        cli(&["masks", "resolve", id, "args.json"])["mask"]["id"].clone()
+    };
+    let target = mask(0, 0, 160, 96);
+    let hard = mask(48, 32, 4, 4);
+    let detail_source = json!({"type":"candidate","candidate":detail["id"]});
+    let patch = json!({"preparation":prep["id"],"candidate":candidate["id"],"expected_revision":photo["current_revision"],
+    "masks":{"target":target,"protections":[{"mask":hard,"mode":"hard","strength":1}]},
+    "blend":{"restoration":{"masks":{"target":mask(80,68,10,7)},"strength":1.0},
+    "sources":{"portrait_review":geometry["id"],"regions":[
+        {"name":"eye","area":{"type":"landmarks","feature":"left_eye","padding_pixels":5},"source":detail_source,"feather_pixels":3},
+        {"name":"mouth","area":{"type":"mask","masks":{"target":mask(65,65,28,14)}},"source":detail_source},
+        {"name":"lip edge","area":{"type":"ellipse","rect":{"x":69,"y":67,"width":9,"height":9}},"source":{"type":"pinned"},"strength":0.5}
+    ]}}});
+    let before = fs::read(&project).unwrap();
+    let mut invalid = patch.clone();
+    invalid["blend"]["sources"]["regions"][0]["area"]["feature"] = json!("jaw");
+    json_file(&request, invalid);
+    assert_eq!(
+        invoke(&project, &["external", "apply", "args.json"], 2)["error"]["code"],
+        "invalid_argument"
+    );
+    let preview = external("preview", patch.clone());
+    assert_eq!(preview["preview"], true);
+    assert_eq!(before, fs::read(&project).unwrap());
+    let evidence = &preview["sources"];
+    assert_eq!(
+        evidence["regions"][0]["source"]["source_blake3"],
+        detail["source_blake3"]
+    );
+    let features = &evidence["geometry"];
+    assert_eq!(
+        features[0]["bounds"],
+        json!({"x":45,"y":35,"width":11,"height":1})
+    );
+    assert!(features[3]["bounds"].is_null());
+    assert_eq!(features[0]["landmark_weights"]["eye"], 1.);
+    assert_eq!(features[1]["landmark_weights"]["primary"], 1.);
+    assert_eq!(features[2]["status"], "insufficient_evidence");
+    assert_eq!(features[2]["landmark_weights"]["mouth"], 0.75);
+    assert_eq!(features[2]["landmark_weights"]["lip edge"], 0.25);
+    let preview_image = image::open(as_str(&preview["sheets"][0]["artifact"]["path"]))
+        .unwrap()
+        .to_rgb8();
+    let rev = external("apply", patch);
+    let op = as_str(&rev["graph"]["operations"][0]["id"]);
+    let masks = cli(&["external", "evidence", id, op, "--view", "masks"]);
+    let overlay = image::open(as_str(&masks["artifact"]["path"]))
+        .unwrap()
+        .to_rgb8();
+    let blue = |x: u32| overlay[(160 + x, 71)][2];
+    assert!(blue(73) > blue(105) + 50);
+    assert_eq!(blue(85), blue(105));
+    assert_eq!(cli(&["project", "info"])["schema_version"], 3);
+    let result = cli(&["export", id, "-o", "composite.png", "--review"]);
+    assert_eq!(result["review"]["patches"][0]["sources"], *evidence);
+    let composite = image::open(root.join("composite.png")).unwrap().to_rgb8();
+    assert_eq!(
+        composite,
+        image::imageops::crop_imm(&preview_image, 160, 0, 160, 96).to_image()
+    );
+    for (x, y, v) in [(45, 35, 32), (49, 33, 80), (105, 35, 190), (85, 71, 32)] {
+        assert_eq!(composite[(x, y)].0, [v; 3]);
+    }
+    assert!((33..80).contains(&composite[(73, 71)][0]));
+    assert!((33..190).contains(&composite[(40, 35)][0]));
+    assert_eq!(
+        cli(&["history", "undo", id])["id"],
+        photo["current_revision"]
+    );
+    assert_eq!(cli(&["history", "redo", id])["id"], rev["id"]);
+    cli(&["project", "validate"]);
+}

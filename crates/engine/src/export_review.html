@@ -1,0 +1,438 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' file:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>OpenRetouch · Review</title>
+<style>
+:root { color-scheme:dark; font:14px/1.5 system-ui,sans-serif; color:#eee; background:#171819; --mint:#91e7cb; --line:#383a3c; --muted:#afb4ba }
+* { box-sizing:border-box }
+body { margin:0 }
+header,nav,footer,.row { display:flex; align-items:center; gap:8px; flex-wrap:wrap }
+header { padding:15px 20px; border-bottom:1px solid var(--line); gap:16px }
+.brand { display:flex; align-items:center; gap:9px; font-size:16px; font-weight:650; letter-spacing:-.5px }
+.brand:before { content:""; height:16px; width:16px; border:3px solid var(--mint); border-radius:50%; box-shadow:inset 4px -4px #449b83 }
+#title { color:var(--muted); overflow-wrap:anywhere; flex:1 }
+small,footer,p,label { color:var(--muted); font-size:12px }
+button,select,input,a { font:inherit; color:inherit; padding:7px 11px; border-radius:6px; border:1px solid #46494c; background:#2a2c2f; cursor:pointer; text-decoration:none; max-width:100% }
+button:hover,a:hover { background:#36393c }
+button[aria-pressed=true],.primary { background:var(--mint); color:#14221e; border-color:var(--mint); font-weight:600 }
+button:disabled { opacity:.42; cursor:default }
+input { cursor:text; background:#191b1c; width:100% }
+select { text-overflow:ellipsis }
+:focus-visible { outline:2px solid var(--mint); outline-offset:2px }
+[hidden] { display:none!important }
+main { display:grid; grid-template-columns:minmax(0,1fr) 288px; height:calc(100dvh - 66px); min-height:540px }
+section { display:flex; flex-direction:column; min-width:0 }
+nav,footer { padding:12px 16px }
+.spacer { flex:1 }
+#stage { flex:1; display:flex; background:#0e0f10; padding:1px 0; gap:1px; min-height:300px }
+.pane { position:relative; flex:1; overflow:hidden; background:#202123; cursor:grab; touch-action:none; user-select:none }
+.pane:active { cursor:grabbing }
+.pane img { position:absolute; left:0; top:0; pointer-events:none; transform-origin:0 0; max-width:none }
+.tag { background:#101113de; position:absolute; top:12px; left:12px; padding:4px 9px; font:12px/1.45 system-ui; border-radius:5px; pointer-events:none }
+#overlay { mix-blend-mode:screen; opacity:.64 }
+#final, #delta { background:#202123 }
+#delta { mix-blend-mode:difference }
+#box { position:absolute; pointer-events:none; border:1px solid var(--mint); box-shadow:0 0 0 1px #0005 }
+#point { position:absolute; pointer-events:none; width:18px; height:18px; transform:translate(-50%,-50%); border:2px solid var(--mint); border-radius:50%; box-shadow:0 0 0 1px #0009 }
+#point.pulse { width:40px; height:40px; animation:focus 1.6s ease-out forwards }
+@keyframes focus { 0%,55% { opacity:1 } 100% { opacity:0 } }
+#outline { position:absolute; inset:0; width:100%; height:100%; pointer-events:none }
+#outline polygon { stroke:var(--mint); stroke-width:2; fill:none; stroke-dasharray:6 3; filter:drop-shadow(0 0 1px black) }
+details { margin-top:12px }
+summary { color:var(--mint); cursor:pointer }
+details label { flex:1; min-width:0 }
+details input { padding:6px }
+aside { padding:18px; border-left:1px solid var(--line); overflow:auto }
+h2 { font-size:13px; margin:0 0 9px; font-weight:650 }
+p { margin:8px 0; overflow-wrap:anywhere }
+hr { border:none; border-top:1px solid var(--line); margin:18px 0 }
+aside select,aside a { display:block; width:100%; margin-bottom:9px }
+aside a { text-align:center }
+aside .row { margin:9px 0 }
+#position,#operation { font:12px/1.6 ui-monospace,monospace; color:var(--mint); overflow-wrap:anywhere }
+#warning,#error { color:#ffce93 }
+#legend span { display:inline-block; margin-right:6px }
+#legend span::before { content:'●'; margin-right:4px; color:var(--dot) }
+#sources button { color:var(--mint); padding:0 4px; margin-right:4px; font-size:12px }
+@media(max-width:850px) {
+  main { display:block; height:auto }
+  section { min-height:66dvh }
+  aside { border-top:1px solid var(--line); border-left:none }
+  #stage { min-height:48dvh }
+  header,nav,footer { padding:10px }
+  header { gap:6px 12px }
+  header #title { flex-basis:100%; order:4 }
+  header .brand { flex:1 }
+  nav .spacer { display:none }
+  nav .row { width:100% }
+  button,select,a { padding:6px 8px }
+}
+</style>
+<header>
+  <div class="brand">OpenRetouch</div><div id="title"></div><small id="size"></small>
+  <button id="manifest">Manifest</button>
+</header>
+<main>
+<section>
+  <nav>
+    <select id="view" aria-label="Display">
+      <option value="pair">Side by side</option><option value="single">Final only</option>
+      <option value="difference">Difference</option>
+    </select>
+    <select id="before" aria-label="Reference"></select>
+    <button id="mask" aria-pressed="false" title="Toggle patch overlay (M)">Mask</button>
+    <div class="spacer"></div>
+    <div class="row"><button id="fit" aria-pressed="true" title="Fit whole image (F)">Fit</button>
+    <button id="native" aria-pressed="false" title="One image pixel per screen pixel (1)">100%</button>
+    <button id="closer" aria-pressed="false">200%</button></div>
+  </nav>
+  <div id="stage">
+    <div class="pane" id="left"><img id="reference" alt="Reference"><div class="tag" id="leftTag"></div></div>
+    <div class="pane" id="right">
+      <img id="final" alt="Result"><img id="delta" hidden alt=""><img id="overlay" hidden alt="Coverage">
+      <div id="box" hidden></div><div id="point" hidden></div>
+      <svg id="outline" aria-hidden="true"><polygon id="area"></polygon></svg>
+      <div class="tag" id="rightTag"></div>
+    </div>
+  </div>
+  <footer><span id="position"></span><span id="error" role="alert"></span><div class="spacer"></div>Click to focus · Drag to pan · Double-click to zoom · ← → to step</footer>
+</section>
+<aside>
+  <div id="variants" hidden><h2>Quality strength</h2><div class="row" id="strengths"></div><button id="settings">Save export settings</button><p id="source"></p><hr></div>
+  <div id="patch">
+    <h2>Patch</h2><select id="patchList" aria-label="Patch"></select>
+    <div id="operation"></div><p id="nearby"></p><p id="warning" role="status"></p>
+    <p id="legend"><span style="--dot:#52ed80">Primary</span><span style="--dot:#ff7777">Protected</span><span style="--dot:#779cff">Pinned</span><span style="--dot:#67ebed">Detail</span><span style="--dot:#ffe768">Regional source</span></p>
+    <div id="sources"></div>
+    <div id="handoff">
+      <button id="repair">Save replacement JSON</button>
+      <details id="draft">
+        <summary>Draft a local repair</summary>
+        <p id="local"></p>
+        <label for="alternative">Source inside the outlined area</label><select id="alternative"></select>
+        <div class="row">
+          <label>Width<input id="rw" type="number" min="1" max="32768" value="64"></label>
+          <label>Height<input id="rh" type="number" min="1" max="32768" value="64"></label>
+          <label>Feather<input id="feather" type="number" min="0" max="512" value="6"></label>
+        </div>
+        <button id="saveDraft">Save local repair JSON</button>
+        <p>Patch pixels, clipped to the placement. The patch mask and protections still apply.</p>
+      </details>
+      <p>Check the JSON with <code>external preview</code> before <code>external apply</code>. The revision guard protects newer edits.</p>
+    </div>
+    <hr>
+  </div>
+  <h2>Inspection locations</h2>
+  <select id="locations" aria-label="Inspection location"></select>
+  <div class="row"><button id="prev">← Back</button><button class="primary" id="next">Next →</button><small id="count"></small></div>
+  <p id="current"></p>
+  <hr>
+  <label for="note">New note at the focus point</label>
+  <div class="row"><input id="note" maxlength="512" placeholder="What needs attention?"></div>
+  <div class="row"><button id="pin">Pin location</button><button id="save">Save notes</button></div>
+  <p id="help">Pass the saved JSON to <code>--reuse-regions</code> to check the same coordinates on a new export.</p>
+  <hr><p id="revision"></p>
+</aside>
+</main>
+<script type="application/json" id="data">{{MANIFEST}}</script>
+<script>
+"use strict";
+const data = JSON.parse(document.getElementById("data").textContent);
+const $ = id => document.getElementById(id);
+const {width:w,height:h,x:ox=0,y:oy=0} = data.region || data.grid;
+const patches = data.patches || [], variants = data.variants || [], locations = [...(data.locations || [])];
+let x=w/2, y=h/2, zoom=0, patch=patches[0], active=-1, showMask=false, drag, scale=1, variant;
+const clamp = (n,max) => Math.max(0, Math.min(n,max));
+const focusPixel = () => [Math.floor(clamp(x,w-1)),Math.floor(clamp(y,h-1))];
+const pressed = (el,state) => el.setAttribute("aria-pressed", String(state));
+const filename = data.artifact?.path.split("/").pop();
+$("title").textContent = filename || "Quality comparison";
+$("size").textContent = w+" × "+h+" px";
+$("revision").textContent = "Revision "+data.revision_id;
+$("patch").hidden = patches.length===0;
+$("mask").hidden = patches.length===0;
+const pictures = Array.from(document.images);
+for(const img of pictures) img.onerror=()=>{$("error").textContent="Missing panel. Keep the review folder together."};
+function load(img,path) {
+  if(path && img.getAttribute("src")!==path) img.src=path;
+}
+function mapPoint(matrix,u,v) {
+  const [a,b,c]=matrix.map(([i,j,k])=>i*u+j*v+k);
+  return [a/c,b/c];
+}
+function patchPoint(p) {
+  const r=p?.placement;
+  if(!r) return;
+  const [i,j]=focusPixel(), panel=data.artifact.mappings[0].artifact;
+  if(i<panel.x || i>=panel.x+panel.width || j<panel.y || j>=panel.y+panel.height) return;
+  const [u,v]=mapPoint(p.export_to_input,i+.5,j+.5);
+  if(u>=r.x && u<r.x+r.width && v>=r.y && v<r.y+r.height) return [Math.floor(u)-r.x,Math.floor(v)-r.y];
+}
+function patchesAtFocus() {
+  const grid=data.coverage;
+  if(!grid) return patches.filter(p=>patchPoint(p));
+  const [i,j]=focusPixel();
+  const bits=grid.tiles[Math.floor(j/grid.tile_size)*grid.columns+Math.floor(i/grid.tile_size)];
+  return patches.filter((p,k)=>(bits & (1<<k)) && patchPoint(p));
+}
+function indicateFocus() {
+  const point=$("point");
+  point.classList.remove("pulse");
+  point.hidden=false;
+  if(zoom) {
+    void point.offsetWidth;
+    point.classList.add("pulse");
+  }
+}
+function draft(dx,dy) {
+  $("area").removeAttribute("points");
+  if(!$("draft").open || !patch?.placement) return;
+  const at=patchPoint(patch), bounds=patch.placement;
+  const inputs=[$("rw"),$("rh"),$("feather")];
+  const regions=patch.definition.blend.sources?.regions || [];
+  const error=regions.length>=16?"The patch already uses 16 regions. Edit a saved definition.":
+    !at?"Click inside the patch placement.":inputs.some(el=>!el.value || !el.validity.valid)?"Enter valid pixel sizes.":"";
+  $("saveDraft").disabled=!!error;
+  if(error) {$("local").textContent=error;return}
+  const [width,height,feather_pixels]=inputs.map(el=>el.valueAsNumber);
+  const left=Math.floor(at[0]-width/2+.5), top=Math.floor(at[1]-height/2+.5);
+  const x0=Math.max(0,left), y0=Math.max(0,top);
+  const x1=Math.min(bounds.width,left+width), y1=Math.min(bounds.height,top+height);
+  const rect={x:x0,y:y0,width:x1-x0,height:y1-y0};
+  $("local").textContent="Patch focus "+at.join(", ")+" · "+rect.width+" × "+rect.height+" px";
+  const polygon=[[x0,y0],[x1,y0],[x1,y1],[x0,y1]].map(([u,v])=>{
+    const [a,b]=mapPoint(patch.input_to_export,bounds.x+u,bounds.y+v);
+    return [dx+a*scale,dy+b*scale].join(",");
+  });
+  $("area").setAttribute("points",polygon.join(" "));
+  $("saveDraft").onclick=()=>{
+    const app=structuredClone(patch.definition);
+    app.blend.sources??={regions:[]};
+    const candidate=$("alternative").value;
+    const source=candidate?{type:"candidate",candidate}:{type:"pinned"};
+    let name="Repair "+at.join(", ");
+    while(regions.some(r=>r.name===name)) name+="+";
+    app.blend.sources.regions.push({name,source,area:{type:"rectangle",rect},feather_pixels});
+    download("local-"+patch.operation_id+".json",app);
+  };
+}
+function layout() {
+  const pane=$("right"), pw=pane.clientWidth, ph=pane.clientHeight;
+  const ratio=window.devicePixelRatio||1;
+  scale=zoom ? zoom/ratio : Math.min(pw/w,ph/h);
+  const offset=(pos,extent,view)=>extent*scale<=view ? (view-extent*scale)/2 : -clamp(pos*scale-view/2,extent*scale-view);
+  const dx=Math.round(offset(x,w,pw)*ratio)/ratio, dy=Math.round(offset(y,h,ph)*ratio)/ratio;
+  for(const img of pictures) {
+    img.style.transform="translate("+dx+"px,"+dy+"px) scale("+scale+")";
+    img.style.imageRendering=zoom>=1?"pixelated":"auto";
+  }
+  const [i,j]=focusPixel();
+  $("position").textContent=Math.round(scale*ratio*100)+"% · "+(ox+i)+", "+(oy+j);
+  if(!zoom) $("point").classList.remove("pulse");
+  $("point").hidden=!!zoom ? !$("point").classList.contains("pulse") : !locations.length && !patches.length;
+  Object.assign($("point").style,{left:dx+(i+.5)*scale+"px",top:dy+(j+.5)*scale+"px"});
+  if(data.coverage) {
+    const nearby=patchesAtFocus();
+    $("nearby").textContent=nearby.length?
+      "Nearby masks · "+nearby.map(p=>patches.indexOf(p)+1).join(", ")+(nearby.length>1?" · Check each overlay.":""):
+      "No patch coverage in this tile.";
+  }
+  draft(dx,dy);
+  const loc=locations[active]?.region;
+  $("box").hidden=!!zoom || !loc;
+  if(loc) Object.assign($("box").style,{left:dx+loc.x*scale+"px",top:dy+loc.y*scale+"px",width:loc.width*scale+"px",height:loc.height*scale+"px"});
+  for(const [i,id] of ["fit","native","closer"].entries()) pressed($(id),zoom===i);
+}
+function display() {
+  const view=$("view").value, ref=$("before").selectedOptions[0];
+  $("left").hidden=view!=="pair";
+  $("delta").hidden=view!=="difference";
+  $("before").disabled=view==="single";
+  $("overlay").hidden=!showMask || !patch?.mask;
+  pressed($("mask"),!$("overlay").hidden);
+  $("mask").disabled=!patch?.mask;
+  load($("reference"),ref.value);
+  if(view==="difference") load($("delta"),ref.value);
+  if(showMask) load($("overlay"),patch?.mask);
+  load($("final"),variant?.image || data.final_image);
+  $("leftTag").textContent=ref.text;
+  $("rightTag").textContent=(view==="difference"?"Difference · ":"")+(variant?percent(variant):"Final export")+($("overlay").hidden?"":" + mask");
+  layout();
+}
+function reference() {
+  const before=$("before"), old=before.selectedOptions[0]?.text;
+  before.replaceChildren();
+  const add=(name,path)=>{if(path) before.add(new Option(name,path,false,name===old))};
+  add("Previous export",data.previous_export);
+  add("Operation input",patch?.input);
+  add("Rendered revision",data.rendered_revision);
+  add("Patch mask",patch?.mask);
+  for(const v of variants) add(percent(v),v.image);
+  $("handoff").hidden=!patch;
+  $("operation").textContent=patch?.operation_id||"";
+  $("warning").textContent=patch?.warning||"";
+  $("legend").hidden=!patch?.mask;
+  $("sources").replaceChildren();
+  $("draft").hidden=!patch?.placement;
+  if(patch) {
+    $("repair").onclick=()=>download(patch.replacement,patch.definition);
+    const choices=$("alternative");
+    if(choices.dataset.operation!==patch.operation_id) {
+      choices.dataset.operation=patch.operation_id;
+      choices.replaceChildren(new Option("Pinned input",""));
+      for(const c of patch.alternatives||[]) choices.add(new Option((c.label||"Candidate")+" · "+c.id.slice(0,8),c.id));
+    }
+    const sources=$("sources");
+    const line=(tag,text,bounds,label)=>{
+      const el=document.createElement(tag);
+      if(bounds && patch.input_to_export) {
+        const [u,v]=mapPoint(patch.input_to_export,bounds.x+bounds.width/2,bounds.y+bounds.height/2);
+        const button=document.createElement("button");
+        button.textContent=label;
+        button.title="Inspect "+label+" at 100%";
+        button.disabled=!(u>=0 && u<w && v>=0 && v<h);
+        button.onclick=()=>{
+          x=u;y=v;zoom=1;active=-1;
+          $("locations").value="-1";$("current").textContent=label;
+          layout();indicateFocus();
+        };
+        el.append(button);
+      } else if(label) el.append(label+" · ");
+      el.append(text);
+      sources.append(el);
+    };
+    if(patch.sources) {
+      line("h2","Pixel sources");
+      line("p","Primary · "+(patch.sources.primary.label||patch.candidate.slice(0,8)));
+      for(const r of patch.sources.regions) {
+        const name=r.source.label||r.source.candidate?.slice(0,8)||"Pinned input";
+        line("p",name+" · "+r.full_pixels+" full, "+r.blended_pixels+" blended",r.bounds,r.name);
+      }
+      const features=patch.sources.geometry;
+      if(features.length) {
+        line("h2","Primary geometry");
+        for(const g of features) {
+          const label=g.feature.replaceAll("_"," ");
+          if(!g.sampled) {line("p",label+" · No visible source points");continue}
+          const weights=Object.entries(g.landmark_weights).filter(([,weight])=>weight>0).map(([name,weight])=>name+" "+Math.round(weight*100)+"%");
+          const status=g.status==="corrected"?"correction proposed":g.status.replaceAll("_"," ");
+          line("p",status+" ("+g.matched+"/"+g.attempted+") · at landmarks "+weights.join(", "),g.bounds,label);
+        }
+        line("p","Matches describe shape. Check expression and details visually.");
+      }
+    }
+  }
+  display();
+}
+function list() {
+  const menu=$("locations");
+  menu.replaceChildren(new Option("Choose a location","-1"));
+  locations.forEach(({region:r,focus,note},i)=>menu.add(new Option((i+1)+" · "+(note||(focus||[r.x,r.y]).join(", ")),String(i))));
+  menu.value=String(active);
+  for(const id of ["prev","next","locations"]) $(id).disabled=!locations.length;
+  $("count").textContent=locations.length+" total";
+}
+function jump(index) {
+  if(!locations.length) return;
+  active=(index+locations.length)%locations.length;
+  const loc=locations[active], r=loc.region, target=patches.findIndex(p=>p.operation_id===loc.operation_id);
+  [x,y]=loc.focus || [r.x+r.width/2,r.y+r.height/2];
+  patch=loc.operation_id?patches[target]:patchesAtFocus().at(-1);
+  $("patchList").selectedIndex=patches.indexOf(patch);
+  $("locations").value=String(active);
+  $("current").textContent=[loc.note,r.width+" × "+r.height+" at "+(ox+r.x)+", "+(oy+r.y),loc.operation_id && target<0?"Original operation unavailable in this view.":""].filter(Boolean).join(" · ");
+  zoom=1;
+  reference();
+  indicateFocus();
+}
+patches.forEach((p,i)=>$("patchList").add(new Option((i+1)+" · "+(p.label||p.operation_id.slice(0,8)),p.operation_id)));
+$("patchList").onchange=()=>{
+  patch=patches[$("patchList").selectedIndex];
+  active=-1; $("locations").value="-1"; $("current").textContent="";
+  reference();
+};
+$("locations").onchange=()=>{if(+$("locations").value>=0) jump(+$("locations").value)};
+$("prev").onclick=()=>jump(active<0?-1:active-1);
+$("next").onclick=()=>jump(active+1);
+$("before").onchange=$("view").onchange=display;
+$("mask").onclick=()=>{showMask=!showMask;display()};
+$("draft").ontoggle=$("draft").oninput=layout;
+["fit","native","closer"].forEach((id,i)=>$(id).onclick=()=>{zoom=i;layout()});
+for(const pane of document.querySelectorAll(".pane")) {
+  pane.onpointerdown=e=>{
+    pane.setPointerCapture(e.pointerId);
+    drag={x,y,left:e.clientX,top:e.clientY};
+  };
+  pane.onpointermove=e=>{
+    if(!drag || !zoom) return;
+    x=clamp(drag.x+(drag.left-e.clientX)/scale,w);
+    y=clamp(drag.y+(drag.top-e.clientY)/scale,h);
+    layout();
+  };
+  pane.onpointerup=e=>{
+    if(!drag || Math.hypot(e.clientX-drag.left,e.clientY-drag.top)>3) return;
+    const rect=pane.querySelector("img").getBoundingClientRect();
+    x=clamp((e.clientX-rect.left)/scale,w-1); y=clamp((e.clientY-rect.top)/scale,h-1);
+    active=-1;$("locations").value="-1";$("current").textContent="";
+    const matches=patchesAtFocus();
+    if(matches.length && !matches.includes(patch)) {
+      patch=matches[matches.length-1];
+      $("patchList").selectedIndex=patches.indexOf(patch);
+      reference();
+    } else layout();
+    indicateFocus();
+  };
+  pane.onlostpointercapture=()=>{drag=null};
+  pane.ondblclick=e=>{
+    if(!zoom) {
+      const rect=pane.querySelector("img").getBoundingClientRect();
+      x=clamp((e.clientX-rect.left)/scale,w); y=clamp((e.clientY-rect.top)/scale,h);
+    }
+    zoom=zoom?0:1;layout();
+  };
+}
+document.onkeydown=e=>{
+  if(e.target.matches("input,select") || e.metaKey || e.ctrlKey || e.altKey) return;
+  const id={ArrowLeft:"prev",ArrowRight:"next",f:"fit","1":"native",m:"mask"}[e.key];
+  if(id){e.preventDefault();$(id).click()}
+};
+function download(name,record) {
+  const a=document.createElement("a");
+  a.href=URL.createObjectURL(new Blob([JSON.stringify(record,null,2)],{type:"application/json"}));
+  a.download=name;a.click();
+  setTimeout(()=>URL.revokeObjectURL(a.href),1000);
+}
+$("pin").onclick=()=>{
+  const width=Math.min(w,512),height=Math.min(h,512);
+  const region={x:clamp(Math.round(x-width/2),w-width),y:clamp(Math.round(y-height/2),h-height),width,height};
+  locations.unshift({region,focus:focusPixel(),operation_id:patch?.operation_id||null,note:$("note").value.trim()||"Pinned"});
+  $("note").value=""; list(); jump(0);
+};
+$("save").onclick=()=>download("review-locations.json",{grid:data.grid,locations:locations.map(l=>({...l,focus:l.focus&&[l.focus[0]+ox,l.focus[1]+oy],region:{...l.region,x:l.region.x+ox,y:l.region.y+oy}}))});
+$("manifest").onclick=()=>download("manifest.json",data);
+function percent(v){return +(v.strength*100).toFixed(2)+"% strength"}
+if(variants.length) {
+  $("variants").hidden=false;
+  $("view").options[1].text="Selected only";
+  const choose=v=>{
+    variant=v;
+    Array.from($("strengths").children).forEach((button,i)=>pressed(button,variants[i]===v));
+    $("settings").onclick=e=>{e.preventDefault();download("quality-settings.json",{...data.options,upscale_strength:v.strength})};
+    display();
+  };
+  for(const v of variants) {
+    const button=document.createElement("button");
+    button.textContent=percent(v).split(" ")[0];button.onclick=()=>choose(v);
+    $("strengths").append(button);
+  }
+  $("source").textContent="Aligned preview before sharpening, watermarks and encoding. Regional settings are preserved.";
+  variant=variants[variants.length-1];
+  reference();choose(variant);
+}
+list(); reference();
+if(locations.length && data.start_at_location) jump(0);
+new ResizeObserver(layout).observe($("right"));
+</script>
+</html>

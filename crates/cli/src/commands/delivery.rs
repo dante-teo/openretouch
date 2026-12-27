@@ -225,6 +225,32 @@ pub(super) fn select_profile(
 
 #[derive(Subcommand)]
 pub(super) enum InspectCommand {
+    #[command(
+        about = "Compare Quality strengths from one inference before sharpening, watermarking and encoding"
+    )]
+    Upscale {
+        #[command(flatten)]
+        target: Target,
+        #[arg(long, help = "Export options, including resize and regional strengths")]
+        settings: Option<PathBuf>,
+        #[command(flatten)]
+        upscale: UpscaleArgs,
+        #[arg(
+            long,
+            value_delimiter = ',',
+            default_value = "0.5,0.75,1",
+            help = "Two to eight distinct global strengths, in panel order"
+        )]
+        strengths: Vec<f32>,
+        #[arg(long, value_parser = parse_roi, help = "x,y,width,height on the upscaled grid")]
+        roi: Option<PixelRegion>,
+        #[arg(
+            short,
+            long,
+            help = "New directory for the offline viewer, or new .png for a horizontal comparison"
+        )]
+        output: PathBuf,
+    },
     #[command(about = "Fit a preview inside a square without upscaling")]
     Image {
         #[command(flatten)]
@@ -467,6 +493,37 @@ fn single(target: Target, roi: Option<PixelRegion>, max_edge: Option<u32>) -> Re
 
 pub(super) fn inspect(context: &Context<'_>, command: InspectCommand) -> Result<Response> {
     match command {
+        InspectCommand::Upscale {
+            target,
+            settings,
+            upscale,
+            strengths,
+            roi,
+            output,
+        } => {
+            if upscale.upscale_strength.is_some() {
+                return Err(Error::new(
+                    ErrorCode::InvalidArgument,
+                    "use --strengths for a comparison",
+                ));
+            }
+            let mut options = settings
+                .as_deref()
+                .map(read_json)
+                .transpose()?
+                .unwrap_or_default();
+            upscale.apply_to(&mut options);
+            Ok(Response::UpscaleComparison(
+                Project::open_for_review(context.path()?)?.compare_upscale(
+                    &target.photo,
+                    &target.revision,
+                    options,
+                    &strengths,
+                    roi,
+                    &output,
+                )?,
+            ))
+        }
         InspectCommand::Image {
             target,
             max_edge,
@@ -756,7 +813,9 @@ pub(super) fn export(
     settings: Option<PathBuf>,
     preset: Option<Uuid>,
     args: UpscaleArgs,
+    review: super::review::AfterExport,
 ) -> Result<Response> {
+    let review = review.options()?;
     let request = context.request;
     let mut project = context.open()?;
     let mut render = output.request(single(target, None, None))?;
@@ -775,7 +834,20 @@ pub(super) fn export(
         render.options = preset.options;
     }
     args.apply_to(&mut render.options);
-    Ok(Response::Job(project.render(render, request)?))
+    let job = project.render(render, request)?;
+    if let Some(options) = review {
+        let result = project.review_export(std::path::Path::new(&job.id.to_string()), options);
+        let (review, review_error) = match result {
+            Ok(review) => (Some(review), None),
+            Err(error) => (None, Some(error)),
+        };
+        return Ok(Response::ReviewedExport {
+            job,
+            review,
+            review_error,
+        });
+    }
+    Ok(Response::Job(job))
 }
 
 #[cfg(test)]

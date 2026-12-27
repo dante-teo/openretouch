@@ -288,15 +288,16 @@ mod disk {
         }))
     }
 
-    pub(super) fn write(
+    pub(crate) fn write(
         project: &Project,
         path: &Path,
         header: &[u8],
-        body: &[u8],
+        bytes: u64,
+        write_body: impl FnOnce(&mut File) -> io::Result<()>,
     ) -> io::Result<()> {
         let Some(reservation) = reserve(
             path,
-            (header.len() + body.len()) as u64,
+            header.len() as u64 + bytes,
             CACHE_LIMIT,
             &reference_paths(project)?,
         )?
@@ -310,7 +311,10 @@ mod disk {
         let name = path.file_name().expect("cache filename");
         let mut staged = staging_file(directory)?;
         staged.write_all(header)?;
-        staged.write_all(body)?;
+        write_body(staged.as_file_mut())?;
+        if staged.as_file().metadata()?.len() != header.len() as u64 + bytes {
+            return Err(io::Error::other("incomplete cache entry"));
+        }
         match reservation.prior {
             Some(old) if same_entry(parent, name, &old) => {}
             None if matches!(
@@ -387,8 +391,13 @@ mod disk {
 
 #[cfg(any(target_vendor = "apple", target_os = "linux"))]
 pub(crate) fn write(project: &Project, path: &Path, header: &[u8], body: &[u8]) -> io::Result<()> {
-    disk::write(project, path, header, body)
+    disk::write(project, path, header, body.len() as u64, |file| {
+        file.write_all(body)
+    })
 }
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) use disk::write as write_stream;
 
 #[cfg(not(any(target_vendor = "apple", target_os = "linux")))]
 pub(crate) fn write(

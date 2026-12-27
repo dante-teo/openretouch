@@ -726,8 +726,7 @@ impl Project {
                 max_edge: None,
                 ..
             }
-        ) && (request.options.resize.is_some()
-            || request.options.upscale.is_some()
+        ) && (request.options.needs_resize()
             || request.options.sharpening != 0.0
             || !request.options.watermarks.is_empty())
         {
@@ -1018,7 +1017,7 @@ impl Project {
         mappings: &mut [Mapping],
     ) -> Result<Cow<'a, Raster>> {
         let options = &job.plan.options;
-        if options.resize.is_some() || options.upscale.is_some() {
+        if options.needs_resize() {
             raster = crate::render_profile::measure("delivery_resize", || {
                 crate::delivery::resize(self, raster, options, &mut mappings[0])
             })?;

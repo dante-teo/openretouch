@@ -86,12 +86,18 @@ schemas! {
     ExternalManifest => ExternalManifest,
     ImportExternal => ImportExternal,
     PatchApplication => PatchApplication,
+    PatchReview => PatchReview,
+    PatchSources => PatchSources,
+    SourceReport => SourceReport,
     ExternalAlignmentRequest => ExternalAlignmentRequest,
     ExternalAlignment => ExternalAlignment,
     PortraitRequest => PortraitRequest,
     PortraitReview => PortraitReview,
     ExportPreset => ExportPreset,
     ExportOptions => ExportOptions,
+    ExportReview => ExportReview,
+    UpscaleComparison => UpscaleComparison,
+    ReviewLocations => ReviewLocations,
     Watermark => Watermark,
     CollectionSelection => CollectionSelection,
     CollectionMetadata => CollectionMetadata,
@@ -152,6 +158,13 @@ pub(crate) enum Response {
     Operation(discovery::OperationDefinition),
     History(Page<Revision>),
     Job(Job),
+    ExportReview(ExportReview),
+    UpscaleComparison(UpscaleComparison),
+    ReviewedExport {
+        job: Job,
+        review: Option<ExportReview>,
+        review_error: Option<Error>,
+    },
     Artifact(Artifact),
     Jobs(Page<Job>),
     Point(Point),
@@ -287,6 +300,65 @@ fn human(response: &Response, output: &mut impl Write) -> io::Result<()> {
             }
             Ok(())
         }
+        Response::UpscaleComparison(comparison) => {
+            let path = comparison
+                .viewer
+                .as_ref()
+                .or(comparison.sheet.as_ref())
+                .expect("comparison destination");
+            writeln!(
+                output,
+                "Quality · {} strengths · {} · {}",
+                comparison.variants.len(),
+                if comparison.cache_hit {
+                    "cached inference"
+                } else {
+                    "one inference"
+                },
+                path.display()
+            )
+        }
+        Response::ExportReview(review)
+        | Response::ReviewedExport {
+            review: Some(review),
+            ..
+        } => {
+            writeln!(
+                output,
+                "Export {} · {}",
+                review.job_id,
+                review.artifact.path.display()
+            )?;
+            writeln!(
+                output,
+                "{} patches · {} locations · {}",
+                review.patches.len(),
+                review.inspection.locations.len(),
+                review.viewer.display()
+            )?;
+            for sheet in &review.sheets {
+                writeln!(
+                    output,
+                    "{} · {}",
+                    sheet.path.display(),
+                    sheet.panels.join(" | ")
+                )?;
+            }
+            writeln!(output, "Manifest {}", review.manifest.display())
+        }
+        Response::ReviewedExport {
+            job,
+            review_error: Some(error),
+            ..
+        } => {
+            writeln!(output, "Exported {} · {}", job.id, job.plan.path.display())?;
+            writeln!(output, "Review unavailable ({})", error.message)?;
+            writeln!(
+                output,
+                "Retry with review export {} -o NEW_DIRECTORY",
+                job.id
+            )
+        }
         Response::PatchReview(review)
         | Response::ReviewedPatch {
             review: Some(review),
@@ -294,10 +366,45 @@ fn human(response: &Response, output: &mut impl Write) -> io::Result<()> {
         } => {
             writeln!(
                 output,
-                "Revision {} · operation {}",
-                review.revision_id, review.operation_id
+                "{} {} · operation {}",
+                if review.preview {
+                    "Preview on revision"
+                } else {
+                    "Revision"
+                },
+                review.revision_id,
+                review.operation_id
             )?;
             writeln!(output, "100% · {}", review.panels.join(" | "))?;
+            if let Some(sources) = &review.sources {
+                for r in &sources.regions {
+                    writeln!(
+                        output,
+                        "{} · {} · {} full, {} blended pixels",
+                        r.name,
+                        r.source.label.as_deref().unwrap_or("Candidate"),
+                        r.full_pixels,
+                        r.blended_pixels
+                    )?;
+                }
+                for feature in &sources.geometry {
+                    let status = match feature.status {
+                        PortraitStatus::Aligned => "aligned",
+                        PortraitStatus::Corrected => "correction proposed",
+                        PortraitStatus::InsufficientEvidence => "insufficient evidence",
+                        PortraitStatus::ReviewAlignment => "review alignment",
+                    };
+                    writeln!(
+                        output,
+                        "{} · primary geometry {} · {}/{} matches · landmark weights {:?}",
+                        feature.feature,
+                        status,
+                        feature.matched,
+                        feature.attempted,
+                        feature.landmark_weights
+                    )?;
+                }
+            }
             for page in &review.sheets {
                 let region = page.region;
                 writeln!(
