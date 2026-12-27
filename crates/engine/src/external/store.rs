@@ -180,7 +180,12 @@ pub(super) fn mask_samples(project: &Project, id: Uuid, asset: &ExternalAsset) -
         .collect())
 }
 
-fn raster_file(project: &Project, id: Uuid, name: &str, raster: &Raster) -> Result<ExternalAsset> {
+pub(super) fn raster_file(
+    project: &Project,
+    id: Uuid,
+    name: &str,
+    raster: &Raster,
+) -> Result<ExternalAsset> {
     let mut file = crate::storage::staging_file(&directory(project, id))?;
     if cfg!(target_endian = "little") {
         file.write_all(bytemuck::cast_slice(&raster.pixels))?;
@@ -451,6 +456,110 @@ fn prepare_assets(
     })
 }
 
+fn insert_preparation(tx: &Connection, prepared: &ExternalPreparation) -> Result<()> {
+    tx.execute(
+        "INSERT INTO external_preparations(id, photo_id, record) VALUES (?1, ?2, ?3)",
+        params![
+            prepared.id.to_string(),
+            prepared.manifest.photo_id.to_string(),
+            serde_json::to_string(prepared)?
+        ],
+    )?;
+    Ok(())
+}
+
+pub(super) fn portrait_patch(
+    project: &Project,
+    tx: &Connection,
+    photo: &Photo,
+    revision: &Revision,
+    preparation: Uuid,
+    result: &PortraitRefinement,
+) -> Result<Adjustment> {
+    let correction = result
+        .correction
+        .as_ref()
+        .ok_or_else(|| invalid("no supported correction to accept"))?;
+    let area = result.area;
+    if (area.width, area.height) != (correction.width, correction.height)
+        || !Rect::from(area).fits(Rect::image(photo.source.width, photo.source.height))
+    {
+        return Err(Error::invalid_project(
+            "portrait correction grid does not match the native candidate",
+        ));
+    }
+    let mut raster = pixels(project, preparation, correction)?;
+    let request = ExternalRequest {
+        photo: photo.id.to_string(),
+        revision: Selection::Original,
+        stage: Some(0),
+        crop: Some(area),
+        masks: None,
+        padding: 0,
+        references: vec![],
+        format: ExternalFormat::Png,
+        output: Default::default(),
+    };
+    let id = Uuid::new_v4();
+    fs::create_dir_all(directory(project, id))?;
+    let mut job = prepare_assets(
+        project,
+        id,
+        &request,
+        photo,
+        revision.clone(),
+        &stages(photo, &revision.graph)?[0],
+        0,
+    )?;
+    let candidate = Uuid::new_v4();
+    let original = pixels(project, id, &job.pinned_input)?;
+    for (pixel, base) in raster.pixels.iter_mut().zip(original.pixels) {
+        if *pixel == base {
+            *pixel = [0.; 4];
+        }
+    }
+    let asset = raster_file(project, id, "refined.rgba32f", &raster)?;
+    let source = crate::SourceInfo {
+        format: "rgba32f".into(),
+        width: area.width,
+        height: area.height,
+        encoded_width: area.width,
+        encoded_height: area.height,
+        exif_orientation: 1,
+        container_orientation: false,
+        bits_per_sample: 32,
+        sample_type: "float".into(),
+        alpha: "associated".into(),
+        icc_blake3: None,
+        icc_description: None,
+        color_signal: None,
+        color_domain: Default::default(),
+        interpretation: "linear Rec. 2020 portrait correction".into(),
+        exif: Default::default(),
+    };
+    job.candidates.push(ExternalCandidate {
+        id: candidate,
+        label: Some("Portrait refinement".into()),
+        source_blake3: asset.blake3.clone(),
+        asset,
+        source,
+        original: None,
+        content: PixelRegion { x: 0, y: 0, ..area },
+        placement: area,
+        decision: CandidateDecision::Accepted,
+    });
+    insert_preparation(tx, &job)?;
+    Ok(Adjustment::ExternalPatch {
+        parameters: ExternalPatch {
+            preparation: id,
+            candidate,
+            placement: None,
+            masks: None,
+            blend: Default::default(),
+        },
+    })
+}
+
 impl Project {
     pub fn prepare_external(
         &mut self,
@@ -485,14 +594,7 @@ impl Project {
             project::sync_dir(dir.parent().unwrap())?;
             project::sync_dir(&self.root)?;
             self.mutation(request_id, &key, |tx| {
-                tx.execute(
-                    "INSERT INTO external_preparations(id, photo_id, record) VALUES (?1, ?2, ?3)",
-                    params![
-                        id.to_string(),
-                        photo.id.to_string(),
-                        serde_json::to_string(&prepared)?
-                    ],
-                )?;
+                insert_preparation(tx, &prepared)?;
                 Ok(prepared)
             })
         })();

@@ -21,8 +21,15 @@ use crate::{
 
 const PORTRAIT_SCHEMA_VERSION: u32 = 2;
 const SOURCE_SCHEMA_VERSION: u32 = 3;
+const REFINEMENT_SCHEMA_VERSION: u32 = 4;
 
 pub(crate) fn required_version(db: &Connection) -> Result<u32> {
+    let has_refinements: bool = db.query_row(
+        "SELECT EXISTS (SELECT 1 FROM external_preparations, json_each(record,'$.portraits') AS review
+         WHERE json_extract(review.value,'$.refinement') IS NOT NULL)", [], |row| row.get(0))?;
+    if has_refinements {
+        return Ok(REFINEMENT_SCHEMA_VERSION);
+    }
     let has_sources: bool = db.query_row(
         "SELECT EXISTS (
             SELECT 1 FROM revisions AS r, json_each(r.graph, '$.operations') AS op
@@ -194,7 +201,10 @@ fn load(file: File, db: &Connection, root: &Path) -> Result<()> {
         .map_err(|e| Error::invalid_project(format!("invalid OpenRetouch JSON: {e}")))?;
     if !matches!(
         document.version,
-        BASE_SCHEMA_VERSION | PORTRAIT_SCHEMA_VERSION | SOURCE_SCHEMA_VERSION
+        BASE_SCHEMA_VERSION
+            | PORTRAIT_SCHEMA_VERSION
+            | SOURCE_SCHEMA_VERSION
+            | REFINEMENT_SCHEMA_VERSION
     ) {
         return Err(Error::new(
             ErrorCode::Unsupported,

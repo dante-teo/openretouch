@@ -352,9 +352,13 @@ pub(super) enum ExternalCommand {
     },
     #[command(about = "Propose or inspect registration against the pinned input")]
     Align { definition: PathBuf },
-    #[command(about = "Preview source-guided facial geometry on a native portrait candidate")]
+    #[command(
+        about = "Preview automatic facial alignment and expression refinement at candidate resolution"
+    )]
     Portrait { definition: PathBuf },
-    #[command(about = "Create a separate native photo with the reviewed, undoable portrait warp")]
+    #[command(
+        about = "Create a separate native photo with the reviewed, undoable portrait correction"
+    )]
     AcceptPortrait { preparation: Uuid, review: Uuid },
     #[command(
         about = "Review a proposed patch and its regional pixel sources without saving an edit"

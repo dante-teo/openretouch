@@ -12,6 +12,18 @@ mod skill;
 use protocol::Response;
 
 fn main() -> ExitCode {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().as_deref() == Some(std::ffi::OsStr::new("--portrait-landmarks")) {
+        let paths = args.map(std::path::PathBuf::from).collect::<Vec<_>>();
+        let [runtime, models, frames] = paths.as_slice() else {
+            return ExitCode::FAILURE;
+        };
+        if let Err(e) = openretouch_engine::run_portrait_detector(runtime, models, frames) {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+        return ExitCode::SUCCESS;
+    }
     let json = std::env::args_os()
         .skip(1)
         .take_while(|arg| arg != "--")

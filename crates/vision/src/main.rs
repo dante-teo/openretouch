@@ -209,7 +209,8 @@ fn main() -> Result<()> {
         return Err("worker input exceeds 1280 pixels".into());
     }
     let start = Instant::now();
-    let (faces, poses) = landmarks::run(&request.mediapipe, &request.models, photo_path)?;
+    let (faces, poses) =
+        landmarks::Detector::open(&request.mediapipe)?.run(&request.models, photo_path, true)?;
     let landmark_ms = start.elapsed().as_millis() as u64;
     let start = Instant::now();
     let semantic_model = request.models.join("selfie-multiclass.tflite");

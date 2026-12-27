@@ -114,11 +114,13 @@ Imports reference your originals by default. Use `import --copy` to embed a copy
 
 ### Correct a generated portrait
 
-If a generated portrait changes the eyelids, smile or jawline, [compare it with the original and preview local corrections](docs/portrait-restoration.md). Acceptance creates a separate photo at the generated image’s native size. You can undo the correction and keep working on either photo.
+If a generated portrait changes the eyes, nose or smile, [automatically align facial features and preview expression corrections](docs/portrait-restoration.md). Acceptance creates a separate photo at the generated image’s native size. You can undo the correction and keep working on either photo.
 
 To keep the original expression, [choose a source for each region](docs/portrait-restoration.md#use-different-sources-for-the-eyes-mouth-and-skin). You can [try several Quality strengths with one inference](examples/upscale.md#compare-strengths) and use the chosen export for the eyes and mouth while keeping skin and hair from the generated candidate.
 
-**Compatibility.** A `"portrait": true` import requires project format 2. Saving a patch with regional sources requires format 3, including after undo. Keep a copy first if you need an older editor. Previewing a patch or reviewing an export leaves the format unchanged.
+Automatic detection needs Apple Silicon and the [MediaPipe files](docs/portrait-restoration.md#2-locate-the-face-automatically). You can also [supply points manually](docs/portrait-restoration.md#supply-measurements-when-needed) without a model.
+
+**Project compatibility.** Keep a copy if you use an older editor. A portrait import requires format 2. Saving regional sources requires at least format 3, even after undo. **Saving a refined portrait review requires format 4**, even before you accept it. Ordinary patch previews and export reviews leave the format unchanged.
 
 ### Review a final export
 
@@ -157,7 +159,7 @@ Keep the original folder and open it with the OpenRetouch release that created i
 | Preflight batch edits and reduce glare | [Rotated soft ellipses, preflight, and native comparison (Chinese)](examples/compound-portrait.zh-CN.md) |
 | Reuse a look across a shoot | [Three style strengths](examples/visual-showcase.md#compare-three-strengths-of-one-style) · [Save and apply editing presets](examples/base-correction.sh) |
 | Bring in work from another editor | [Crop out, edit, compare, and patch back in](examples/visual-showcase.md#round-trip-an-external-edit-as-a-patch) |
-| Correct a generated portrait | [Review and restore facial geometry at candidate resolution](docs/portrait-restoration.md) |
+| Correct a generated portrait | [Refine facial structure and expression at candidate resolution](docs/portrait-restoration.md) |
 | Prepare final files | [Batch crops, dual watermarks, and 16-bit masters](examples/visual-showcase.md#deliver-five-versions-of-each-photo-in-one-batch) · [Regular versus NMKD upscaling](examples/visual-showcase.md#compare-regular-resizing-with-local-nmkd-upscaling) · [Compare Fast and Quality at the same size](examples/upscale.md#compare-two-exports) |
 | Run local subject analysis | [Apple Silicon vision setup and qualification](docs/development.md#apple-silicon-vision) |
 

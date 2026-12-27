@@ -166,6 +166,131 @@ fn sha(path: &Path) -> Result<String> {
     Ok(format!("{:x}", hash.finalize()))
 }
 
+type FaceFrames = Vec<Vec<Vec<[f64; 2]>>>;
+
+pub(crate) struct PortraitDetector {
+    models: PathBuf,
+    runtime: PathBuf,
+}
+
+impl PortraitDetector {
+    pub fn locate(project: &Project) -> Result<Self> {
+        let default = std::env::home_dir().map(|d| d.join(".local/share/openretouch/portrait"));
+        let root = std::env::var_os("OPENRETOUCH_PORTRAIT_DIR")
+            .map(PathBuf::from)
+            .or_else(|| default.filter(|d| d.is_dir()));
+        let (models, runtime) = if let Some(root) = root {
+            let runtime = root.join("libmediapipe.dylib");
+            (root, runtime)
+        } else if let Some(installed) = project.vision_installations()?.pop() {
+            (installed.config.models, installed.config.mediapipe)
+        } else {
+            return Err(failure(
+                "install face.task and libmediapipe.dylib in ~/.local/share/openretouch/portrait or install a vision bundle",
+            ));
+        };
+        Ok(Self { models, runtime })
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub fn faces(&self, directory: &Path) -> Result<FaceFrames> {
+        let mut worker = std::env::current_exe()?;
+        if worker.file_stem().and_then(|s| s.to_str()) != Some("openretouch") {
+            worker = std::env::var_os("OPENRETOUCH_PORTRAIT_WORKER")
+                .map(PathBuf::from)
+                .ok_or_else(|| {
+                    failure("set OPENRETOUCH_PORTRAIT_WORKER to the openretouch executable")
+                })?;
+        }
+        let output = crate::native_process::capture(
+            Command::new(worker)
+                .arg("--portrait-landmarks")
+                .arg(&self.runtime)
+                .arg(&self.models)
+                .arg(directory),
+            "portrait landmarks",
+            Duration::from_secs(60),
+            1_048_576,
+            |_| Ok(()),
+        )?;
+        if !output.status.success() {
+            let log = String::from_utf8_lossy(&output.stderr);
+            let detail = log
+                .lines()
+                .find(|line| line.contains("Check failed"))
+                .or_else(|| log.lines().last())
+                .unwrap_or("check graphics access and the MediaPipe installation");
+            return Err(failure(format!(
+                "portrait detector exited with {}: {}",
+                output.status,
+                detail.chars().take(300).collect::<String>()
+            )));
+        }
+        let frames: FaceFrames = serde_json::from_slice(&output.stdout)?;
+        if frames.len() != 3
+            || frames.iter().any(|f| {
+                f.len() > 6
+                    || f.iter().any(|face| {
+                        face.len() != 478
+                            || face.iter().flatten().any(|v| !(-1.0..=2.0).contains(v))
+                    })
+            })
+        {
+            return Err(failure("invalid portrait landmark response"));
+        }
+        Ok(frames)
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    pub fn faces(&self, _: &Path) -> Result<FaceFrames> {
+        Err(failure("portrait detection requires Apple Silicon"))
+    }
+}
+
+pub fn run_portrait_detector(runtime: &Path, models: &Path, directory: &Path) -> Result<()> {
+    let caps = VisionCapabilities::discover();
+    let model = caps
+        .models
+        .iter()
+        .flat_map(|m| &m.files)
+        .find(|m| m.filename == "face.task")
+        .unwrap();
+    let lib = caps
+        .runtimes
+        .iter()
+        .find(|r| r.id == "mediapipe-tasks")
+        .unwrap();
+    let runtime = canonical(runtime.to_owned(), false)?;
+    if !caps.compatible_platform
+        || sha(&runtime)? != lib.sha256
+        || sha(&models.join("face.task"))? != model.sha256
+    {
+        return Err(failure(
+            "portrait detection needs the pinned Apple Silicon MediaPipe runtime and face.task",
+        ));
+    }
+    let detector = landmarks::Detector::open(&runtime).map_err(|e| failure(e.to_string()))?;
+    let mut frames = Vec::new();
+    for i in 0..3 {
+        let file = directory.join(format!("{i}.png"));
+        let (w, h) = image::image_dimensions(&file)?;
+        if w.max(h) > 1280 {
+            return Err(failure("portrait detector frame exceeds 1280 pixels"));
+        }
+        let (faces, _) = detector
+            .run(models, &file, false)
+            .map_err(|e| failure(e.to_string()))?;
+        frames.push(
+            faces
+                .into_iter()
+                .map(|face| face.into_iter().map(|p| [p.x, p.y]).collect::<Vec<_>>())
+                .collect::<Vec<_>>(),
+        );
+    }
+    serde_json::to_writer(io::stdout().lock(), &frames)?;
+    Ok(())
+}
+
 fn verify_installation(installation: &VisionInstallation) -> Result<()> {
     let config = &installation.config;
     let check = |path: &Path, expected: &str| -> Result<()> {

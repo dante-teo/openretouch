@@ -200,6 +200,11 @@ impl ExternalPreparation {
         .chain(self.candidates.iter().map(|candidate| &candidate.asset))
         .chain(self.candidates.iter().filter_map(|c| c.original.as_ref()))
         .chain(self.portraits.iter().map(|p| &p.sheet))
+        .chain(
+            self.portraits
+                .iter()
+                .filter_map(|p| p.refinement.as_ref()?.correction.as_ref()),
+        )
     }
 }
 

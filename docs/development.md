@@ -208,20 +208,39 @@ Keep the following invariants when changing matching or persistence.
 
 - Resample the source and candidate to the same panel dimensions before
   comparing edges. Different filtering paths can create a false displacement
-  on identical inputs. The original face crop limits the search grid, while
-  the resulting strokes use native candidate coordinates.
-- A retained candidate original or a saved portrait review requires project
-  format 2. Version 1 writers can silently discard those assets on save.
+  on identical inputs. For identity refinement, map both inputs to a common
+  grid with 160 samples between the outer eye corners. The deformation and
+  residual use this grid. Take the final bicubic sample from the native
+  candidate. Limiting adjacent displacement differences to 0.48 along each
+  axis bounds the norm of the bilinear field derivative by 0.48 × √2, below
+  one. Sparse stroke proposals continue to use the original crop and native
+  candidate coordinates.
+- Count distinct reference and candidate grid locations per region before
+  accumulating motion. Duplicates remain in the attempted count. Require
+  two matches covering at least one third of the attempts.
+- Map native pixel centers through the reviewed transform into placement
+  coordinates before applying the crop. Fade inward over 3% of the eye span.
+  The stored patch rectangle can extend beyond the crop. Verify zero changes
+  outside the crop on a tight selection with non-unit scaling.
+- Mark a supported region `corrected` only if the accepted proposal changes
+  a pixel in its support. Keep the other eye `aligned` when only one eye
+  changes. If the proposal is discarded, no region should report a correction.
+- A retained candidate original or a saved portrait review requires at least
+  project format 2. Version 1 writers can silently discard those assets on save.
   Keep [the version check](../crates/engine/src/project_file.rs) in sync with
   [the external asset list](../crates/engine/src/external/mod.rs). Check
   `.result.data.schema_version` from `project info`. The top-level
   `.schema_version` describes the CLI response protocol.
+- A refined review requires format 4. Include the reviewed float raster in
+  the preparation's asset list. Accept it as a native external patch with
+  transparent pixels outside the correction. Older stroke reviews keep their
+  original representation and require no model for replay.
 - Acceptance creates a separate photo. Its initial revision must still render
   after the external file is removed. Compare lossless exports of the initial
   and accepted revisions to check pixels outside the warp.
 - [Regional sources](portrait-restoration.md#regional-source-rules) are part
   of the external patch definition. A saved revision containing sources
-  requires project format 3, even when it is only in undo history. Keep the
+  requires at least project format 3, even when it is only in undo history. Keep the
   field absent on previous single-source patches so their persisted stage
   keys and receipts keep working. Preview and apply share validation.
   Landmark match counts describe the reviewed primary candidate. Compute
@@ -230,9 +249,11 @@ Keep the following invariants when changing matching or persistence.
 For a focused check, run these synthetic cases without models or personal photos.
 
 ```bash
+cargo test --locked -p openretouch-engine --lib external::portrait
 cargo test --locked -p openretouch --features e2e --test retouch_workflows -- --exact \
   identical_large_portraits_keep_their_contours \
   portrait_review_preserves_native_candidate_and_undo \
+  portrait_refinement_reopens_the_reviewed_asset_and_rejects_tampering \
   regional_sources_preserve_protections_and_report_actual_landmark_mix
 ```
 

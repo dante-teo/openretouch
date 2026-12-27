@@ -2578,6 +2578,67 @@ fn portrait_review_preserves_native_candidate_and_undo() {
 }
 
 #[test]
+fn portrait_refinement_reopens_the_reviewed_asset_and_rejects_tampering() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("refinement.json");
+    let cli = |args: &[&str]| ok(&project, args);
+    let request = dir.path().join("request.json");
+    let external = |name: &str, data: Value| {
+        json_file(&request, data);
+        cli(&["external", name, as_path(&request)])
+    };
+    let input = dir.path().join("input.png");
+    let master = dir.path().join("master.png");
+    for (path, offset) in [(&input, 0.), (&master, 3.)] {
+        image::RgbImage::from_fn(192, 128, |x, y| {
+            let spot = |cx: f32| {
+                (-((x as f32 - cx).powi(2) / 75. + (y as f32 - 55. - offset).powi(2) / 9.)).exp()
+            };
+            image::Rgb([(210. - 160. * (spot(50.) + spot(142.))) as u8; 3])
+        })
+        .save(path)
+        .unwrap();
+    }
+    cli(&["project", "create"]);
+    let photo = &cli(&["import", as_path(&input)])[0];
+    let prep = external("prepare", json!({"photo":photo["short_id"]}));
+    let id = as_str(&prep["id"]);
+    let candidate = external(
+        "import",
+        json!({"preparation":id,"path":master,"portrait":true}),
+    );
+    let preview = external(
+        "portrait",
+        json!({"preparation":id,"candidate":candidate["id"],
+        "mode":{"type":"original"},"face":{"x":0,"y":0,"width":192,"height":128},
+        "landmarks":{"type":"manual","left_eye":[[45,55],[55,55]],"right_eye":[[137,55],[147,55]]}}),
+    );
+    assert_eq!(cli(&["project", "info"])["schema_version"], 4);
+    let asset = as_str(&preview["refinement"]["correction"]["path"]);
+    let accept = ["external", "accept-portrait", id, as_str(&preview["id"])];
+    let original = set_asset(&project, asset, Some(json!("AAAA"))).unwrap();
+    assert_eq!(
+        invoke(&project, &accept, 6)["error"]["code"],
+        "source_modified"
+    );
+    set_asset(&project, asset, Some(original));
+    let accepted = cli(&accept);
+    let result = as_str(&accepted["short_id"]);
+    let history = cli(&["history", "show", result]);
+    assert_eq!(
+        history["graph"]["operations"][0]["adjustment"]["type"],
+        "external_patch"
+    );
+    let path = dir.path().join("rendered.png");
+    cli(&["export", result, "-o", as_path(&path)]);
+    let corrected = image::open(path).unwrap().to_rgb8();
+    assert!(corrected[(50, 55)][0] < corrected[(50, 58)][0]);
+    assert_eq!(corrected[(95, 55)][0], 210);
+    cli(&["project", "validate"]);
+}
+
+#[test]
 fn identical_large_portraits_keep_their_contours() {
     use serde_json::json;
     let folder = tempfile::tempdir().unwrap();

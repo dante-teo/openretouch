@@ -7,7 +7,7 @@ use std::{
 use libloading::Library;
 use serde::Serialize;
 
-use crate::Result;
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 type Handle = *mut c_void;
 type ErrorPtr = *mut c_char;
@@ -229,27 +229,40 @@ fn detect<const FLAGS: usize>(
 
 type LandmarkGroups = Vec<Vec<Landmark>>;
 
-pub fn run(
-    runtime: &Path,
-    models: &Path,
-    photo: &Path,
-) -> Result<(LandmarkGroups, LandmarkGroups)> {
-    let library = unsafe { Library::new(runtime)? };
-    let path = path_c(photo)?;
-    let (mut handle, mut error) = (ptr::null_mut(), ptr::null_mut());
-    let (create, free) = unsafe {
-        (
-            *library.get::<CreateImage>(b"MpImageCreateFromFile")?,
-            *library.get::<FreeImage>(b"MpImageFree")?,
-        )
-    };
-    let code = unsafe { create(path.as_ptr(), &mut handle, &mut error) };
-    check(&library, code, error)?;
-    if handle.is_null() {
-        return Err("MediaPipe returned a null image".into());
+pub struct Detector(Library);
+
+impl Detector {
+    pub fn open(runtime: &Path) -> Result<Self> {
+        Ok(Self(unsafe { Library::new(runtime)? }))
     }
-    let image = Image(handle, free);
-    let faces = detect::<2>(&library, &image, &models.join("face.task"), "Face", 0, 478)?;
-    let poses = detect::<1>(&library, &image, &models.join("pose.task"), "Pose", 1, 33)?;
-    Ok((faces, poses))
+
+    pub fn run(
+        &self,
+        models: &Path,
+        photo: &Path,
+        include_pose: bool,
+    ) -> Result<(LandmarkGroups, LandmarkGroups)> {
+        let library = &self.0;
+        let path = path_c(photo)?;
+        let (mut handle, mut error) = (ptr::null_mut(), ptr::null_mut());
+        let (create, free) = unsafe {
+            (
+                *library.get::<CreateImage>(b"MpImageCreateFromFile")?,
+                *library.get::<FreeImage>(b"MpImageFree")?,
+            )
+        };
+        let code = unsafe { create(path.as_ptr(), &mut handle, &mut error) };
+        check(library, code, error)?;
+        if handle.is_null() {
+            return Err("MediaPipe returned a null image".into());
+        }
+        let image = Image(handle, free);
+        let faces = detect::<2>(library, &image, &models.join("face.task"), "Face", 0, 478)?;
+        let poses = if include_pose {
+            detect::<1>(library, &image, &models.join("pose.task"), "Pose", 1, 33)?
+        } else {
+            vec![]
+        };
+        Ok((faces, poses))
+    }
 }

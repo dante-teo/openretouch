@@ -1,3 +1,7 @@
+#[path = "../../../vision/src/landmarks.rs"]
+mod landmarks;
+pub(crate) use runtime::PortraitDetector;
+pub use runtime::run_portrait_detector;
 mod regions;
 mod runtime;
 
