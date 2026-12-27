@@ -2577,17 +2577,93 @@ fn portrait_review_preserves_native_candidate_and_undo() {
     cli(&["project", "validate"]);
 }
 
+fn preview_refinement(
+    project: &Path,
+    input: &Path,
+    master: &Path,
+    mut options: Value,
+) -> (Value, Value) {
+    use serde_json::json;
+    let cli = |args: &[&str]| ok(project, args);
+    let request = project.with_file_name("request.json");
+    let external = |name: &str, data: Value| {
+        json_file(&request, data);
+        cli(&["external", name, as_path(&request)])
+    };
+    cli(&["project", "create"]);
+    let photo = &cli(&["import", as_path(input)])[0];
+    let prep = external("prepare", json!({"photo":photo["short_id"]}));
+    let id = as_str(&prep["id"]);
+    let candidate = external(
+        "import",
+        json!({"preparation":id,"path":master,"portrait":true}),
+    );
+    options["preparation"] = prep["id"].clone();
+    options["candidate"] = candidate["id"].clone();
+    (prep, external("portrait", options))
+}
+
+#[test]
+fn refine_aligns_opposite_corners_without_a_face() {
+    use serde_json::json;
+    let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let project = dir.path().join("frame.json");
+    let cli = |args: &[&str]| ok(&project, args);
+    let input = dir.path().join("input.png");
+    let master = dir.path().join("master.png");
+    let corners = [(30, 25, 1), (224, 130, -1)];
+    for (path, offset) in [(&input, 0), (&master, 3)] {
+        image::RgbImage::from_fn(256, 160, |x, y| {
+            let mut value = 210.;
+            for (cx, cy, sign) in corners {
+                let dx = (x as i32 - cx) as f32;
+                let dy = (y as i32 - cy - sign * offset) as f32;
+                value -= 160. * (-dx.powi(2) / 75. - dy.powi(2) / 9.).exp();
+            }
+            image::Rgb([value as u8; 3])
+        })
+        .save(path)
+        .unwrap();
+    }
+    let (prep, frame) = preview_refinement(
+        &project,
+        &input,
+        &master,
+        json!({"landmarks":{"type":"refine"}, "face":{"x":0,"y":0,"width":96,"height":80}}),
+    );
+    let id = as_str(&prep["id"]);
+    assert_eq!(frame["sheet"]["width"], 3 * 96);
+    let request = dir.path().join("request.json");
+    let mut outside = frame["request"].clone();
+    outside["face"]["x"] = json!(161);
+    json_file(&request, outside);
+    let error = invoke(&project, &["external", "portrait", as_path(&request)], 2);
+    assert_eq!(error["error"]["code"], "invalid_argument");
+    assert_eq!(frame["refinement"]["detections"], json!([0, 0]));
+    assert_eq!(frame["regions"][0]["region"], "frame");
+    assert!(frame["refinement"]["changed_pixels"].as_u64().unwrap() > 0);
+    let accepted = cli(&["external", "accept-portrait", id, as_str(&frame["id"])]);
+    let path = dir.path().join("result.png");
+    cli(&[
+        "export",
+        as_str(&accepted["short_id"]),
+        "-o",
+        as_path(&path),
+    ]);
+    let result = image::open(path).unwrap().to_rgb8();
+    for (x, y, sign) in corners {
+        assert!(result[(x as u32, y as u32)][0] < result[(x as u32, (y + 3 * sign) as u32)][0]);
+    }
+    assert_eq!(result[(128, 80)][0], 210);
+    cli(&["project", "validate"]);
+}
+
 #[test]
 fn portrait_refinement_reopens_the_reviewed_asset_and_rejects_tampering() {
     use serde_json::json;
     let dir = tempfile::tempdir().unwrap();
     let project = dir.path().join("refinement.json");
     let cli = |args: &[&str]| ok(&project, args);
-    let request = dir.path().join("request.json");
-    let external = |name: &str, data: Value| {
-        json_file(&request, data);
-        cli(&["external", name, as_path(&request)])
-    };
     let input = dir.path().join("input.png");
     let master = dir.path().join("master.png");
     for (path, offset) in [(&input, 0.), (&master, 3.)] {
@@ -2600,20 +2676,21 @@ fn portrait_refinement_reopens_the_reviewed_asset_and_rejects_tampering() {
         .save(path)
         .unwrap();
     }
-    cli(&["project", "create"]);
-    let photo = &cli(&["import", as_path(&input)])[0];
-    let prep = external("prepare", json!({"photo":photo["short_id"]}));
+    let (prep, preview) = preview_refinement(
+        &project,
+        &input,
+        &master,
+        json!({
+            "mode": {"type":"original"},
+            "face": {"x":0,"y":0,"width":192,"height":128},
+            "landmarks": {
+                "type":"manual",
+                "left_eye":[[45,55],[55,55]],
+                "right_eye":[[137,55],[147,55]]
+            }
+        }),
+    );
     let id = as_str(&prep["id"]);
-    let candidate = external(
-        "import",
-        json!({"preparation":id,"path":master,"portrait":true}),
-    );
-    let preview = external(
-        "portrait",
-        json!({"preparation":id,"candidate":candidate["id"],
-        "mode":{"type":"original"},"face":{"x":0,"y":0,"width":192,"height":128},
-        "landmarks":{"type":"manual","left_eye":[[45,55],[55,55]],"right_eye":[[137,55],[147,55]]}}),
-    );
     assert_eq!(cli(&["project", "info"])["schema_version"], 4);
     let asset = as_str(&preview["refinement"]["correction"]["path"]);
     let accept = ["external", "accept-portrait", id, as_str(&preview["id"])];

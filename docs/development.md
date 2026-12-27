@@ -251,11 +251,16 @@ acceptance requirements.
   Landmark match counts describe the reviewed primary candidate. Compute
   actual selection weights after protection, opacity, alpha and later overrides.
 
+**Frame refinement (`refine`).** Keep [frame sampling](../crates/engine/src/external/portrait/refine.rs) independent of facial landmarks. Use the [correlation patch radius](../crates/engine/src/external/portrait/flow.rs) as the margin at both ends of each axis. The 640×360 and 32×32 cases check that all four corner patches fit. Require two distinct matches across the frame. Sparse texture elsewhere should not disqualify a local match.
+
+The optional `face` crop controls the review sheet only. The CLI regression checks a cropped preview, rejection of an out-of-bounds rectangle and the accepted export. Both opposite corners must be corrected even when only one is visible in the preview. The flat center must stay unchanged.
+
 For a focused check, run these synthetic cases without models or personal photos.
 
 ```bash
 cargo test --locked -p openretouch-engine --lib external::portrait
 cargo test --locked -p openretouch --features e2e --test retouch_workflows -- --exact \
+  refine_aligns_opposite_corners_without_a_face \
   identical_large_portraits_keep_their_contours \
   portrait_review_preserves_native_candidate_and_undo \
   portrait_refinement_reopens_the_reviewed_asset_and_rejects_tampering \
@@ -264,7 +269,7 @@ cargo test --locked -p openretouch --features e2e --test retouch_workflows -- --
 
 ### Verify two-pass portrait refinement
 
-The macOS `refine` path uses the full candidate grid. Preserve these boundaries
+The macOS `face_mesh` path uses the full candidate grid. Preserve these boundaries
 when changing [the engine](../crates/engine/src/external/portrait/custom.rs).
 
 1. Reject any nonopaque guide or candidate pixel before the RGB worker runs.

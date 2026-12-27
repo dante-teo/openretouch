@@ -42,7 +42,7 @@ fn refine_export_parity() {
         let candidate = ok(project, &["external", "import", as_path(&request)]);
         json_file(
             &request,
-            json!({"preparation":prep["id"],"candidate":candidate["id"],"landmarks":{"type":"refine"}}),
+            json!({"preparation":prep["id"],"candidate":candidate["id"],"landmarks":{"type":"face_mesh"}}),
         );
         let response = decode(
             command(project)

@@ -72,7 +72,7 @@ fn require_opaque(guide: &Raster, candidate: &Raster) -> Result<()> {
     for (name, raster) in [("guide", guide), ("candidate", candidate)] {
         if raster.pixels.iter().any(|pixel| pixel[3] != 1.) {
             return Err(invalid(format!(
-                "refine requires a fully opaque {name} PNG"
+                "face_mesh requires a fully opaque {name} PNG"
             )));
         }
     }
@@ -104,7 +104,7 @@ fn measure(
         || (sw as f64 * h as f64 / (sh as f64 * w as f64) - 1.).abs() > 0.02
     {
         return Err(invalid(
-            "refine needs full stage 0 PNGs with matching framing and orientation",
+            "face_mesh needs full stage 0 PNGs with matching framing and orientation",
         ));
     }
     let retained = 16 * (sw as u64 * sh as u64 + w as u64 * h as u64);

@@ -65,19 +65,49 @@ struct Support {
 }
 
 impl Grid {
-    fn support(self, anchors: &[Anchor], reference: &[f32], master: &[f32]) -> Support {
+    fn frame_anchors(self) -> Vec<Anchor> {
+        let mut points = Vec::new();
+        let step = (self.span * 0.2).round() as usize;
+        let margin = self.patch_radius() as usize;
+        let positions = |length: usize| {
+            let extent = length - 1 - 2 * margin;
+            let intervals = extent.div_ceil(step).max(1);
+            (0..=intervals).map(move |i| margin + (i * extent + intervals / 2) / intervals)
+        };
+        for y in positions(self.height) {
+            for x in positions(self.width) {
+                let point = [x as f64, y as f64];
+                points.push(Anchor {
+                    point,
+                    target: point,
+                    group: 0,
+                    confidence: 1.,
+                });
+            }
+        }
+        points
+    }
+
+    fn support(self, facial: Option<&[Anchor]>, reference: &[f32], master: &[f32]) -> Support {
+        const FRAME: [mesh::Region; 1] = [mesh::Region {
+            name: "frame",
+            indices: &[],
+            radius: 0.25,
+            weight: 0.96,
+            focus: 0.16,
+        }];
+        let frame;
+        let (anchors, specs): (&[Anchor], &[mesh::Region]) = if let Some(points) = facial {
+            let count = points.iter().map(|p| p.group + 1).max().unwrap_or(0).max(4);
+            (points, &REGIONS[..count.min(REGIONS.len())])
+        } else {
+            frame = self.frame_anchors();
+            (&frame, &FRAME)
+        };
         let a = self.band(reference, 0.012, 0.065);
         let b = self.band(master, 0.012, 0.065);
-        let mut regions: Vec<_> = REGIONS
+        let mut regions: Vec<_> = specs
             .iter()
-            .take(
-                anchors
-                    .iter()
-                    .map(|p| p.group + 1)
-                    .max()
-                    .unwrap_or(0)
-                    .max(4),
-            )
             .map(|region| PortraitRegion {
                 region: region.name.to_string(),
                 attempted: 0,
@@ -113,12 +143,12 @@ impl Grid {
         let mut membership = vec![0u8; self.count()];
         for (p, [u, v], confidence) in matches {
             let region = &mut regions[p.group];
-            if region.matched < 2 || region.matched * 3 < region.attempted {
+            if region.matched < 2 || (facial.is_some() && region.matched * 3 < region.attempted) {
                 continue;
             }
             region.status = PortraitStatus::Aligned;
             let [cx, cy] = p.point.map(|v| v as f32);
-            let spec = &REGIONS[p.group];
+            let spec = &specs[p.group];
             let radius = self.span * spec.radius;
             let focus = self.span * spec.focus;
             for y in (cy - radius) as usize..((cy + radius).ceil() as usize).min(self.height) {
@@ -239,20 +269,37 @@ pub(super) fn run(
     master: &Raster,
     matrix: PatchTransform,
     face: PixelRegion,
-    mesh: &Mesh,
+    mesh: Option<&Mesh>,
 ) -> Result<Refinement> {
-    let area = mesh::bounds(
-        mesh.anchors.iter().map(|p| p.point),
-        0.34 * mesh.span,
-        master.width,
-        master.height,
-    );
     const EYE_SPAN: f32 = 160.;
-    let zoom = f64::from(EYE_SPAN) / mesh.span;
+    let (area, zoom) = if let Some(mesh) = mesh {
+        (
+            mesh::bounds(
+                mesh.anchors.iter().map(|p| p.point),
+                0.34 * mesh.span,
+                master.width,
+                master.height,
+            ),
+            f64::from(EYE_SPAN) / mesh.span,
+        )
+    } else {
+        let area = PixelRegion {
+            x: 0,
+            y: 0,
+            width: master.width,
+            height: master.height,
+        };
+        (
+            area,
+            (640. / master.width.max(master.height) as f64).min(1.),
+        )
+    };
     let w = (area.width as f64 * zoom).ceil() as u32;
     let h = (area.height as f64 * zoom).ceil() as u32;
     if !(32..=1024).contains(&w) || !(32..=1024).contains(&h) {
-        return Err(invalid("check the face extent and outer eye corners"));
+        return Err(invalid(
+            "refinement grid dimensions must be between 32 and 1024 pixels",
+        ));
     }
     resource::check_bytes(
         192 * u64::from(w) * u64::from(h)
@@ -261,25 +308,30 @@ pub(super) fn run(
     let grid = Grid {
         width: w as usize,
         height: h as usize,
-        span: EYE_SPAN,
+        span: if mesh.is_some() {
+            EYE_SPAN
+        } else {
+            (w.min(h) as f32 / 3.).clamp(64., 160.)
+        },
     };
     let view =
         translate(-(area.x as f64), -(area.y as f64)).then(PatchTransform::scale(zoom, zoom));
     let guide = transform::resample(reference.clone(), matrix.inverse().then(view), w, h)?;
     let base = transform::resample(master.clone(), view, w, h)?;
     let map = |p| view.map(p).map(|v| v - 0.5);
-    let points: Vec<_> = mesh
-        .anchors
-        .iter()
-        .map(|p| Anchor {
-            point: map(p.point),
-            target: map(p.target),
-            ..*p
-        })
-        .collect();
+    let points = mesh.map(|mesh| {
+        mesh.anchors
+            .iter()
+            .map(|p| Anchor {
+                point: map(p.point),
+                target: map(p.target),
+                ..*p
+            })
+            .collect::<Vec<_>>()
+    });
     let a = luminance(&guide);
     let b = luminance(&base);
-    let mut support = grid.support(&points, &a, &b);
+    let mut support = grid.support(points.as_deref(), &a, &b);
     let target = grid.structure_band(&a);
     let score = |values: &[f32]| grid.error(&target, values, &support.structure);
     let before = score(&b);
@@ -323,7 +375,9 @@ pub(super) fn run(
     let mut changed = 0;
     let mut changed_regions = 0u8;
     let crop = matrix.then(translate(-(face.x as f64), -(face.y as f64)));
-    let fade = crop.matrix.map(|[a, b, _]| a.hypot(b) * mesh.span * 0.03);
+    let fade = crop
+        .matrix
+        .map(|[a, b, _]| a.hypot(b) * (grid.span as f64 / zoom) * 0.03);
     for (i, p) in pixels.pixels.iter_mut().enumerate() {
         let (x, y) = (
             (i % area.width as usize) as f32,
@@ -428,7 +482,7 @@ mod tests {
             width: 240,
             height: 160,
         };
-        let result = run(&guide, &base, PatchTransform::IDENTITY, face, &mesh).unwrap();
+        let result = run(&guide, &base, PatchTransform::IDENTITY, face, Some(&mesh)).unwrap();
         let [before, aligned, after] = result.error;
         assert!(
             result.changed > 0 && after < aligned && aligned < before,
@@ -445,7 +499,7 @@ mod tests {
             }
         }
         assert_eq!(
-            run(&guide, &guide, PatchTransform::IDENTITY, face, &mesh)
+            run(&guide, &guide, PatchTransform::IDENTITY, face, Some(&mesh))
                 .unwrap()
                 .changed,
             0
@@ -465,7 +519,14 @@ mod tests {
             height: 90,
             ..face
         };
-        let result = run(&guide, &one_eye, PatchTransform::IDENTITY, tight, &mesh).unwrap();
+        let result = run(
+            &guide,
+            &one_eye,
+            PatchTransform::IDENTITY,
+            tight,
+            Some(&mesh),
+        )
+        .unwrap();
         assert!(matches!(
             result.regions[0].status,
             PortraitStatus::Corrected
@@ -475,6 +536,30 @@ mod tests {
         let above = ((tight.y - result.area.y) * result.area.width) as usize;
         assert!(above > 0);
         assert_eq!(original.pixels[..above], result.pixels.pixels[..above]);
+    }
+
+    #[test]
+    fn frame_anchors_cover_both_edges_with_complete_patches() {
+        for (width, height, span, margin) in [(640, 360, 120., 14.), (32, 32, 64., 7.)] {
+            let grid = Grid {
+                width,
+                height,
+                span,
+            };
+            let anchors = grid.frame_anchors();
+            let last = [width as f64 - 1. - margin, height as f64 - 1. - margin];
+            for x in [margin, last[0]] {
+                for y in [margin, last[1]] {
+                    assert!(anchors.iter().any(|p| p.point == [x, y]));
+                }
+            }
+            assert!(
+                anchors
+                    .iter()
+                    .all(|p| (margin..=last[0]).contains(&p.point[0])
+                        && (margin..=last[1]).contains(&p.point[1]))
+            );
+        }
     }
 
     #[test]
@@ -491,7 +576,7 @@ mod tests {
             group: 0,
             confidence: 1.,
         });
-        let support = grid.support(&anchors, &image, &image);
+        let support = grid.support(Some(&anchors), &image, &image);
         assert_eq!(support.regions[0].matched, 1);
         assert!(matches!(
             support.regions[0].status,

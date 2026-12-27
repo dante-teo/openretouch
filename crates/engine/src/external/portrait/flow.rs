@@ -1,6 +1,7 @@
 use super::mesh::Anchor;
 
 pub(super) const MAX_FINE_FRACTION: f32 = 0.018;
+const PATCH_HALF: i32 = 7;
 const MIN_CONFIDENCE: f32 = 0.12;
 
 pub(super) type Vector = [f32; 2];
@@ -64,11 +65,18 @@ impl Grid {
         })
     }
 
+    fn patch_step(self) -> i32 {
+        (self.span * 0.014).round() as i32
+    }
+
+    pub(super) fn patch_radius(self) -> i32 {
+        self.patch_step() * PATCH_HALF
+    }
+
     fn correlation(self, a: &[f32], b: &[f32], x: i32, y: i32, dx: i32, dy: i32) -> Option<f32> {
-        const HALF: i32 = 7;
-        const SAMPLES: f32 = ((2 * HALF + 1) * (2 * HALF + 1)) as f32;
-        let step = (self.span * 0.014).round() as i32;
-        let radius = step * HALF;
+        const SAMPLES: f32 = ((2 * PATCH_HALF + 1) * (2 * PATCH_HALF + 1)) as f32;
+        let radius = self.patch_radius();
+        let step = self.patch_step();
         if x.min(x + dx) < radius
             || y.min(y + dy) < radius
             || x.max(x + dx) + radius >= self.width as i32
@@ -77,9 +85,9 @@ impl Grid {
             return None;
         }
         let (mut u, mut v, mut uu, mut vv, mut uv) = (0., 0., 0., 0., 0.);
-        for j in -HALF..=HALF {
+        for j in -PATCH_HALF..=PATCH_HALF {
             let row = (y + j * step) * self.width as i32 + x;
-            for k in -HALF..=HALF {
+            for k in -PATCH_HALF..=PATCH_HALF {
                 let i = row + k * step;
                 let (p, q) = (a[i as usize], b[(i + dy * self.width as i32 + dx) as usize]);
                 u += p;

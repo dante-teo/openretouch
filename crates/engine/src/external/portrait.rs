@@ -25,7 +25,7 @@ pub struct PortraitRequest {
     pub preparation: Uuid,
     pub candidate: Uuid,
     #[schemars(
-        description = "Face review crop in placement-local source pixels, including margin."
+        description = "Review crop in placement-local source pixels. For refine this affects only the preview."
     )]
     pub face: Option<PixelRegion>,
     #[serde(default)]
@@ -40,6 +40,8 @@ pub enum PortraitLandmarks {
     #[default]
     Automatic,
     #[schemars(description = "Full-frame PNG refine with FaceMesh and ImageMagick on macOS.")]
+    FaceMesh,
+    #[schemars(description = "Align local image details across the frame without face detection.")]
     Refine,
     Vision {
         analysis: Uuid,
@@ -93,9 +95,10 @@ pub struct PortraitReview {
 pub struct PortraitRefinement {
     pub area: PixelRegion,
     #[schemars(
-        description = "Accepted MediaPipe scales on reference and candidate. Both zero for supplied points."
+        description = "Accepted MediaPipe scales on reference and candidate. Both zero for supplied points or frame refinement."
     )]
     pub detections: [usize; 2],
+    #[schemars(description = "Zero for frame refinement.")]
     pub outer_eye_distance: f64,
     pub max_fine_fraction: f32,
     #[schemars(
@@ -120,7 +123,10 @@ impl PortraitRequest {
         placement: PixelRegion,
     ) -> Result<[Vec<XY>; 4]> {
         let groups = match &self.landmarks {
-            PortraitLandmarks::Automatic | PortraitLandmarks::Refine => {
+            PortraitLandmarks::Refine => {
+                return Err(invalid("frame refinement has no facial regions"));
+            }
+            PortraitLandmarks::Automatic | PortraitLandmarks::FaceMesh => {
                 return Err(invalid("unresolved portrait landmarks"));
             }
             PortraitLandmarks::Manual {
@@ -281,7 +287,13 @@ impl Project {
             ));
         }
         let place = candidate.placement;
-        if matches!(request.landmarks, PortraitLandmarks::Refine) {
+        let full_frame = PixelRegion {
+            x: 0,
+            y: 0,
+            ..place
+        };
+        let frame = matches!(request.landmarks, PortraitLandmarks::Refine);
+        if frame || matches!(request.landmarks, PortraitLandmarks::FaceMesh) {
             if !matches!(
                 request.mode,
                 AlignmentMode::Automatic | AlignmentMode::Original
@@ -331,15 +343,19 @@ impl Project {
                 (Some(mesh), None)
             }
             #[cfg(target_os = "macos")]
-            PortraitLandmarks::Refine => {
+            PortraitLandmarks::FaceMesh => {
                 let (mesh, result) = custom::run(self, &prep, original, &reference, &image)?;
                 (Some(mesh), Some(result))
             }
             #[cfg(not(target_os = "macos"))]
-            PortraitLandmarks::Refine => {
+            PortraitLandmarks::FaceMesh => {
                 return Err(invalid(
-                    "refine requires macOS with the ColorSync sRGB profile",
+                    "face_mesh requires macOS with the ColorSync sRGB profile",
                 ));
+            }
+            PortraitLandmarks::Refine => {
+                request.face.get_or_insert(full_frame);
+                (None, None)
             }
             PortraitLandmarks::Manual { .. } | PortraitLandmarks::Vision { .. } => (None, None),
         };
@@ -358,22 +374,31 @@ impl Project {
         let face = request
             .face
             .ok_or_else(|| invalid("provide a face crop with explicit landmarks"))?;
-        if !Rect::from(face).fits(Rect::image(place.width, place.height))
-            || (detected.is_none() && (face.width < 112 || face.height < 48))
-            || face.width.max(face.height) > face.width.min(face.height) * 3
+        let short = face.width.min(face.height);
+        let manual_crop = !frame && detected.is_none();
+        if !Rect::from(face).fits(Rect::image(place.width, place.height)) {
+            return Err(invalid("use a nonempty review crop within the placement"));
+        }
+        if (manual_crop && (face.width < 112 || face.height < 48))
+            || (!frame && face.width.max(face.height) > short * 3)
         {
             return Err(invalid(
                 "use a face crop of at least 112 by 48 pixels within the placement",
             ));
         }
-        let groups = request.points(self, &prep, place)?;
-        let mesh = detected.or_else(|| mesh::Mesh::from_points(&groups, matrix));
+        let (groups, mesh) = if frame {
+            (Default::default(), None)
+        } else {
+            let groups = request.points(self, &prep, place)?;
+            let mesh = detected.or_else(|| mesh::Mesh::from_points(&groups, matrix));
+            (groups, mesh)
+        };
         let source = pipeline::region(&reference, face);
         let scale = (candidate.content.width as f64 / place.width as f64)
             .max(1.)
             .min(720. / face.width.max(face.height) as f64);
-        let w = (face.width as f64 * scale).round() as u32;
-        let h = (face.height as f64 * scale).round() as u32;
+        let w = (face.width as f64 * scale).round().max(1.) as u32;
+        let h = (face.height as f64 * scale).round().max(1.) as u32;
         let zoom =
             PatchTransform::scale(w as f64 / face.width as f64, h as f64 / face.height as f64);
         let panel = translate(-(face.x as f64), -(face.y as f64)).then(zoom);
@@ -381,10 +406,13 @@ impl Project {
         let before = transform::resample(image.clone(), view, w, h)?;
         let source = transform::resample(source, zoom, w, h)?;
         let id = Uuid::new_v4();
-        let (regions, refinement) = if let Some(mesh) = mesh.filter(|_| qualified) {
+        let (regions, refinement) = if qualified && (frame || mesh.is_some()) {
             let result = match rendered {
                 Some(result) => result,
-                None => refine::run(&reference, &image, matrix, face, &mesh)?,
+                None => {
+                    let correction_area = if frame { full_frame } else { face };
+                    refine::run(&reference, &image, matrix, correction_area, mesh.as_ref())?
+                }
             };
             let correction = if result.changed > 0 {
                 pipeline::blit(&mut image, &result.pixels, result.area.x, result.area.y);
@@ -401,8 +429,8 @@ impl Project {
                 result.regions,
                 Some(PortraitRefinement {
                     area: result.area,
-                    detections: mesh.detections,
-                    outer_eye_distance: mesh.span,
+                    detections: mesh.as_ref().map_or([0, 0], |m| m.detections),
+                    outer_eye_distance: mesh.as_ref().map_or(0., |m| m.span),
                     max_fine_fraction: result.fine_max,
                     structure_error: result.error,
                     changed_pixels: result.changed,
@@ -456,10 +484,15 @@ impl Project {
             regions,
             refinement,
             sheet,
-            review_notes: vec![
-                "Check pose, expression, occlusions and the face outline before accepting.".into(),
-                "Geometry cannot verify invented details such as teeth or jewelry.".into(),
-            ],
+            review_notes: if frame {
+                vec!["Inspect local alignment across the frame before accepting.".into()]
+            } else {
+                vec![
+                    "Check pose, expression, occlusions and the face outline before accepting."
+                        .into(),
+                    "Geometry cannot verify invented details such as teeth or jewelry.".into(),
+                ]
+            },
             accepted_photo: None,
         };
         self.mutation(receipt, &key, |tx| {
