@@ -142,6 +142,16 @@ pub struct BatchPhoto {
     pub elapsed_ms: Option<u64>,
 }
 
+impl BatchPhoto {
+    pub fn completed_outputs(&self) -> usize {
+        self.export_jobs
+            .iter()
+            .zip(&self.output_errors)
+            .filter(|(job, error)| job.is_some() && error.is_none())
+            .count()
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
 pub struct Batch {
     pub id: Uuid,
@@ -757,6 +767,9 @@ impl Project {
             let tx = self.write_transaction()?;
             store_photo(&tx, id, index, &item)?;
             self.commit(tx)?;
+            if let Some(report) = self.progress.photo_observer {
+                report(index + 1, batch.photos.len(), &item);
+            }
             batch.photos[index] = item;
         }
         let tx = self.write_transaction()?;
@@ -956,7 +969,7 @@ impl Project {
         item.status = if !output_failed && item.issues.is_empty() {
             BatchStatus::Completed
         } else if batch.recipe.is_some() && revision.id != item.input_revision
-            || item.export_jobs.iter().any(Option::is_some)
+            || item.completed_outputs() > 0
         {
             BatchStatus::PartiallyCompleted
         } else if !item.issues.is_empty() {

@@ -10,7 +10,7 @@ license = "MIT"
 
 [features]
 default = ["analysis"]
-analysis = ["dep:image", "dep:litert", "dep:litert-sys", "dep:libloading", "dep:serde", "dep:serde_json"]
+analysis = ["dep:image", "dep:litert", "dep:litert-sys", "dep:serde", "dep:serde_json"]
 
 [[bin]]
 name = "openretouch-vision"
@@ -29,4 +29,4 @@ litert-sys = { version = "=0.2.1", optional = true }
 ort = { version = "=2.0.0-rc.12", default-features = false, features = ["std", "load-dynamic", "api-24"] }
 serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", optional = true }
-libloading = { version = "0.8", optional = true }
+libloading = "0.8"

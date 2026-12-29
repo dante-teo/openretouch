@@ -1,3 +1,5 @@
+mod fast;
+pub use fast::{FastDiagnostics, check_fast};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod cache;
 mod comparison;
@@ -21,19 +23,6 @@ pub(crate) fn run(
 
     use crate::ErrorCode;
     use crate::color::{Pixel, srgb_linear_to_rec2020, srgb_to_linear};
-
-    fn configured_file(name: &str) -> Result<PathBuf> {
-        std::env::var_os(name)
-            .map(PathBuf::from)
-            .and_then(|path| path.canonicalize().ok())
-            .filter(|path| path.is_file())
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::Inference,
-                    format!("Set {name} to an existing file to use NMKD Superscale 8×"),
-                )
-            })
-    }
 
     let blend = mix.needs_base();
     let (command, label, entry) = match mode {
@@ -60,25 +49,7 @@ pub(crate) fn run(
             (cmd, "Kandinsky ImageSR 2.0 Full 4B", entry)
         }
         ExportUpscale::NmkdSuperscale8x => {
-            let worker = if std::env::var_os("OPENRETOUCH_UPSCALE_WORKER").is_some() {
-                configured_file("OPENRETOUCH_UPSCALE_WORKER")?
-            } else {
-                let sibling = std::env::current_exe()?
-                    .canonicalize()?
-                    .with_file_name("openretouch-upscale");
-                if !sibling.is_file() {
-                    return Err(Error::new(
-                        ErrorCode::Inference,
-                        "Install openretouch-upscale beside openretouch or set OPENRETOUCH_UPSCALE_WORKER",
-                    ));
-                }
-                sibling
-            };
-            let model = configured_file("OPENRETOUCH_UPSCALE_MODEL")?;
-            let runtime = configured_file("OPENRETOUCH_UPSCALE_RUNTIME")?;
-
-            let mut cmd = Command::new(worker);
-            cmd.arg(runtime).arg(model);
+            let cmd = fast::setup()?.command();
             (cmd, "NMKD", None)
         }
     };

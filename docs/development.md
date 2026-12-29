@@ -34,6 +34,13 @@ python3 spikes/check-doc-links.py
 bash spikes/test-ci-guards.sh
 ```
 
+The Fast worker checks the configured library and ONNX API version with
+`libloading` before calling `ort::init_from`. In ort 2.0.0-rc.12, building an
+error for an invalid library can reenter the loader while its initialization
+lock is held. Keep the invalid-library regression test when upgrading ort.
+Use [doctor --fast](../examples/nmkd-upscale.md#check-fast-before-a-batch)
+for optional local inference.
+
 The comment checker scans tracked files by default. Pass new source paths
 explicitly to check them before staging. It also rejects Rust doc comments.
 Use Clap attributes such as `#[arg(help = "...")]` for CLI help.

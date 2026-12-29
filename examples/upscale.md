@@ -82,12 +82,36 @@ openretouch --project session.json --json jobs show JOB_ID --live
 
 | Observation | Interpretation |
 | --- | --- |
-| Tile counts are null | This is expected during `loading_model` and after inference. During `inference`, [older Fast workers](nmkd-upscale.md#export) and unrecognized Quality builds may show only the stage and elapsed time. |
+| Tile counts are null | This is expected during `loading_model` and after inference. During `inference`, [older Fast workers](nmkd-upscale.md#troubleshoot-the-probe) and unrecognized Quality builds may show only the stage and elapsed time. |
 | Time advances but the tile count stays the same | The export process is reporting while it waits. This alone cannot tell you whether inference is advancing. |
 | `progress` is null | No live snapshot is available. This can happen between outputs, after completion, when the cache is unavailable, or after an interruption. |
 | Saved status is `running` but snapshots have stopped | Check the exporting terminal and the cache location. If the process exited, inspect `batch show BATCH_ID --details` before using `batch resume BATCH_ID`. |
 
-The saved status confirms the outcome. Look for `completed` on a successful batch or `succeeded` on a successful job. Use `jobs verify JOB_ID` to check the published file against its recorded checksum.
+### Check the receipt and resume a photo
+
+A batch command can exit successfully even when some exports failed. Check for `status: completed` in the batch receipt. For scripts, use `jq -e '.result.data.status == "completed"'` on the saved JSON response.
+
+Human progress prints the output count, failed paths and reasons after each photo. To inspect the saved results later, omit `--live`.
+
+```sh
+openretouch --project session.json --json batch show BATCH_ID \
+  | jq '.result.data | {status, completed_outputs, planned_outputs, incomplete_count, incomplete}'
+```
+
+The compact receipt lists up to 20 incomplete photos. Each entry includes a `short_id`. Look for `first_output_failure.path` and `first_output_failure.error.message` on an export failure, or `error.message` if the photo itself failed. For every output, page through `batch photos BATCH_ID` and match `outputs`, `export_jobs` and `output_errors` by index.
+
+**A saved job ID alone does not count as a completed output.** The terminal and `completed_outputs` count a job only when its output has no recorded error. `batch show` reads the saved state. To check a file on disk now, use `jobs verify JOB_ID`.
+
+When you resume, OpenRetouch checks previously successful files against their recorded checksums. For example, if you delete the only export in a one-photo, export-only batch, resuming reports `0/1 outputs` and `blocked`. The original job can still show `succeeded`. Resume preserves the job record and leaves a missing or changed file untouched.
+
+- **Missing or changed file.** Restore the exact file at the recorded path if you have it. Otherwise, create a new export at a fresh path. A new export has its own job and does not repair the old receipt.
+- **Fast setup failure.** Fix the reported dependency and [check the worker](nmkd-upscale.md#check-fast-before-a-batch) in the same environment.
+
+After correcting the cause, replace `SHORT_ID` with the photo’s ID to resume just that photo using the saved plan. Omit `--photo SHORT_ID` to resume the whole batch.
+
+```sh
+openretouch --project session.json batch resume BATCH_ID --photo SHORT_ID
+```
 
 ### Consume progress from a script
 

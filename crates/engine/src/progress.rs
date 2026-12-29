@@ -38,6 +38,7 @@ pub struct ExportProgress {
 
 #[derive(Default)]
 pub(crate) struct Progress {
+    pub(crate) photo_observer: Option<fn(usize, usize, &crate::BatchPhoto)>,
     observer: Option<fn(&ExportProgress)>,
     pub(crate) json_profiles: bool,
     snapshot: Cell<Option<File>>,
@@ -52,6 +53,10 @@ fn snapshot_path(job: Uuid, attempt: u32) -> PathBuf {
 impl Project {
     pub fn set_progress_observer(&mut self, observer: fn(&ExportProgress)) {
         self.progress.observer = Some(observer);
+    }
+
+    pub fn set_batch_photo_observer(&mut self, observer: fn(usize, usize, &crate::BatchPhoto)) {
+        self.progress.photo_observer = Some(observer);
     }
 
     pub fn set_json_render_profiles(&mut self, enabled: bool) {

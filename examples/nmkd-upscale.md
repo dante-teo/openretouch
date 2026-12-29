@@ -25,6 +25,27 @@ export OPENRETOUCH_UPSCALE_MODEL="$PWD/target/nmkd/nmkd-superscale-8x.onnx"
 export OPENRETOUCH_UPSCALE_RUNTIME="/path/to/libonnxruntime.so.1.24.4"
 ```
 
+## Check Fast before a batch
+
+Run this in the same environment and sandbox as the export. No project is required.
+
+```sh
+openretouch doctor --fast
+```
+
+The check lists missing local files together. Once configured, it sends a 16 × 16 opaque image through the export worker, checks the 32 × 32 result and removes the temporary files. It downloads nothing. A failed probe exits nonzero. Plain `doctor` skips inference.
+
+With `--json`, read `.result.data` for the resolved worker, model and runtime paths, preferred provider and `tile_progress`. Older workers may pass with an unknown provider or no tile counts. A provider such as Core ML can still delegate operations to CPU. The probe tests one tile and cannot predict full-photo memory usage or delivery time.
+
+### Troubleshoot the probe
+
+| Observation | What to check |
+| --- | --- |
+| Missing files or `unset` | Check every listed path in the exporting shell. The worker defaults to the executable beside the CLI. The model must be the converted `.onnx` file. |
+| ONNX Runtime initialization failed | Point `OPENRETOUCH_UPSCALE_RUNTIME` at the shared library for your OS and processor. The worker requires ONNX Runtime API 24 or newer. |
+| Core ML reports `Failed to create a working directory` | Check that the exporting process can create directories at the reported path, including inside its sandbox. |
+| Probe passes with `tile_progress: false` | Check whether `OPENRETOUCH_UPSCALE_WORKER` points to an older build. Update the worker with the CLI or unset the override to use the sibling executable. |
+
 ## Export
 
 ```sh
@@ -38,9 +59,7 @@ openretouch --project session.json jobs list
 openretouch --project session.json --json jobs show JOB_ID --live
 ```
 
-If inference shows only elapsed time, check whether `OPENRETOUCH_UPSCALE_WORKER` points to an older build. Update that worker along with the CLI, or unset the override to use the worker installed beside the CLI.
-
-On macOS, a Core ML error containing `Failed to create a working directory` during model loading means compilation could not create its temporary workspace. Check that the exporting process can create directories at the path in the error. If the export runs in a sandbox, check its temporary-directory permissions before retrying.
+If a batch already failed, [inspect its receipt and resume the affected photo](upscale.md#check-the-receipt-and-resume-a-photo) after fixing the cause.
 
 ## Adjust AI strength
 

@@ -86,7 +86,7 @@ pub use sampling::{
 
 pub use selection::*;
 pub use style::*;
-pub use upscale::{UpscaleComparison, UpscaleVariant};
+pub use upscale::{FastDiagnostics, UpscaleComparison, UpscaleVariant, check_fast};
 pub use vision::*;
 
 pub use watermark::{Watermark, WatermarkAnchor, WatermarkPosition, WatermarkWidth};

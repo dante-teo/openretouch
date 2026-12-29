@@ -165,7 +165,11 @@ openretouch --project edit.json batch show BATCH_ID --live
 
 如果只想看恢复范围，把第一条命令改为 `--view masks`。这时绿色表示补丁的总覆盖范围，蓝色表示分区覆盖后实际保留的恢复量。两者可以重叠。
 
+使用 Fast 批量导出前，先运行 [`openretouch doctor --fast`](examples/nmkd-upscale.md#check-fast-before-a-batch)，用小图实测本地 worker、模型、运行库和分块进度。
+
 [批量导出](examples/upscale.md#follow-an-export)时，在另一个终端运行第二条命令。Fast 和 Quality 显示的分块数只代表当前照片的推理进度。全部分块完成后还要合成、编码和写入文件，批次状态为 `completed` 才表示整批交付完成。
+
+如果导出失败，可以[查看回执并单独重试一张照片](examples/upscale.md#check-the-receipt-and-resume-a-photo)。恢复批次时会重新校验之前导出成功的文件。丢失或内容已变的文件会标明原因，并从已完成数量中扣除。
 
 ### 打开旧版 `.orp` 项目
 

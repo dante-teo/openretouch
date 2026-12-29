@@ -198,6 +198,35 @@ fn publish_progress(path: &std::path::Path, done: usize, total: usize) -> std::i
     std::fs::rename(temporary, path)
 }
 
+fn initialize_runtime(path: &std::path::Path) -> Result<()> {
+    let library = unsafe { libloading::Library::new(path) }
+        .map_err(|e| format!("Cannot load ONNX Runtime {}: {e}", path.display()))?;
+    type GetBase = unsafe extern "system" fn() -> *const ort::sys::OrtApiBase;
+    let get_base = unsafe { library.get::<GetBase>(b"OrtGetApiBase") }
+        .map_err(|_| format!("Missing OrtGetApiBase in {}", path.display()))?;
+    let base = unsafe { get_base().as_ref() }.ok_or("Missing ONNX Runtime API base")?;
+    let version = unsafe { (base.GetVersionString)() };
+    if version.is_null() {
+        return Err("Missing ONNX Runtime version".into());
+    }
+    let version = unsafe { std::ffi::CStr::from_ptr(version) }.to_string_lossy();
+    let minor = version
+        .split('.')
+        .nth(1)
+        .and_then(|v| v.parse::<u32>().ok());
+    if minor.is_none_or(|v| v < ort::MINOR_VERSION)
+        || unsafe { (base.GetApi)(ort::MINOR_VERSION) }.is_null()
+    {
+        return Err(format!(
+            "ONNX Runtime {version} is incompatible. Expected API {} or newer",
+            ort::MINOR_VERSION
+        )
+        .into());
+    }
+    ort::init_from(path)?.commit();
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let [
@@ -243,29 +272,44 @@ fn main() -> Result<()> {
     }
     let mut source = vec![[0.0; 4]; count];
     BufReader::new(input).read_exact(bytemuck::cast_slice_mut(&mut source))?;
-    ort::init_from(PathBuf::from(runtime))?.commit();
+    let probe = std::env::var("OPENRETOUCH_FAST_PROBE").as_deref() == Ok("1");
+    if probe {
+        println!("fast: ONNX Runtime initialization");
+    }
+    initialize_runtime(std::path::Path::new(runtime))?;
     let gpu = if cfg!(target_os = "macos") {
         let coreml = ep::CoreML::default()
             .with_model_format(ep::coreml::ModelFormat::MLProgram)
             .with_compute_units(ep::coreml::ComputeUnits::CPUAndGPU);
-        coreml.is_available()?.then(|| coreml.build())
+        coreml.is_available()?.then(|| ("Core ML", coreml.build()))
     } else {
         let cuda = ep::CUDA::default();
-        cuda.is_available()?.then(|| cuda.build())
+        cuda.is_available()?.then(|| ("CUDA", cuda.build()))
     };
+    let provider_name = gpu.as_ref().map_or("CPU", |(name, _)| *name);
+    if probe {
+        println!("provider: {provider_name}");
+        println!("fast: {provider_name} provider setup");
+    }
     let mut providers = Vec::new();
-    if let Some(provider) = gpu {
+    if let Some((_, provider)) = gpu {
         providers.push(provider.error_on_failure());
     } else if std::env::var("OPENRETOUCH_REQUIRE_GPU").as_deref() == Ok("1") {
         return Err("Fast needs an ONNX Runtime with CoreML on macOS or CUDA on Linux".into());
     }
     providers.push(ep::CPU::default().with_arena_allocator(false).build());
-    let mut session = Session::builder()?
+    let mut builder = Session::builder()?
         .with_intra_threads(4)?
         .with_inter_threads(1)?
         .with_memory_pattern(false)?
-        .with_execution_providers(providers)?
-        .commit_from_file(model)?;
+        .with_execution_providers(providers)?;
+    if probe {
+        println!("fast: ONNX model loading ({provider_name})");
+    }
+    let mut session = builder.commit_from_file(model)?;
+    if probe {
+        println!("fast: inference ({provider_name})");
+    }
     let mut output = BufWriter::new(
         OpenOptions::new()
             .write(true)
@@ -290,6 +334,16 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_runtime_is_rejected_before_ort_initialization() {
+        let error = initialize_runtime(std::path::Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/Cargo.toml"
+        )))
+        .unwrap_err();
+        assert!(error.to_string().contains("Cannot load ONNX Runtime"));
+    }
 
     #[test]
     fn progress_counts_partial_edge_tiles_and_stops_before_a_failed_tile() {

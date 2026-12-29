@@ -29,7 +29,15 @@ struct IncompletePhoto {
     issues: usize,
     output_failures: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
+    first_output_failure: Option<OutputFailure>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<Error>,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct OutputFailure {
+    path: std::path::PathBuf,
+    error: Error,
 }
 
 pub fn batch(batch: Batch, details: bool) -> Response {
@@ -51,7 +59,7 @@ pub fn batch(batch: Batch, details: bool) -> Response {
         *result.counts.entry(photo.status).or_default() += 1;
         result.applied_operations += photo.applied_operations.len();
         result.planned_outputs += photo.outputs.len();
-        result.completed_outputs += photo.export_jobs.iter().flatten().count();
+        result.completed_outputs += photo.completed_outputs();
         if matches!(
             photo.status,
             BatchStatus::Completed | BatchStatus::Pending | BatchStatus::Running
@@ -66,6 +74,14 @@ pub fn batch(batch: Batch, details: bool) -> Response {
                 revision: photo.result_revision.unwrap_or(photo.input_revision),
                 issues: photo.issues.len(),
                 output_failures: photo.output_errors.iter().flatten().count(),
+                first_output_failure: photo.outputs.into_iter().zip(photo.output_errors).find_map(
+                    |(output, error)| {
+                        error.map(|error| OutputFailure {
+                            path: output.path,
+                            error,
+                        })
+                    },
+                ),
                 error: photo.error,
             });
         }

@@ -142,7 +142,11 @@ openretouch --project edit.json batch show BATCH_ID --live
 
 Replace the IDs with those from your project. In the [three-panel review](examples/visual-showcase.md#check-the-applied-patch-at-native-resolution), green shows the primary candidate and yellow shows a regional candidate. Use `--view masks` to check how much restoration remains after regional overrides.
 
+Before a Fast batch, run [`openretouch doctor --fast`](examples/nmkd-upscale.md#check-fast-before-a-batch) to test the local worker, model, runtime and tile reporting with a small image.
+
 Run the second command in another terminal during a [batch export](examples/upscale.md#follow-an-export). Fast and Quality can show completed tiles within the current photo. The final tile finishes inference. Check the batch status for delivery completion.
+
+If a delivery fails, [check the receipt and resume one photo](examples/upscale.md#check-the-receipt-and-resume-a-photo). Resume verifies previously successful files and flags missing or changed outputs.
 
 ### Opening an older `.orp` project
 

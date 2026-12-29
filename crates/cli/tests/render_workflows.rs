@@ -1250,6 +1250,18 @@ fn check_batch_progress(mode: &str) {
     );
     let plan = ok(&project, &["batch", "plan", as_path(&config)]);
     let batch = as_str(&plan["id"]);
+    if mode == "fast" {
+        let mut failed = command(&project)
+            .args(["batch", "run", batch, "--progress", "human"])
+            .bounded_output()
+            .unwrap();
+        let progress = String::from_utf8(std::mem::take(&mut failed.stderr)).unwrap();
+        let receipt = decode(failed, 0);
+        let failure = &receipt["result"]["data"]["incomplete"][0]["first_output_failure"];
+        assert!(as_str(&failure["error"]["message"]).contains("OPENRETOUCH_UPSCALE_MODEL"));
+        assert!(progress.contains("Photo 1/1") && progress.contains(as_str(&failure["path"])));
+        assert!(progress.contains("OPENRETOUCH_UPSCALE_MODEL"));
+    }
     let fifo = root.join("continue");
     let path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
     assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
@@ -1278,7 +1290,7 @@ dd if=/dev/zero of="$4" bs=$(($7 * $8 * 16)) count=1 2>/dev/null
     fs::set_permissions(&worker, fs::Permissions::from_mode(0o700)).unwrap();
     let mut runner = common::Running::start(run.env("OPENRETOUCH_RENDER_PROFILE", "1").args([
         "batch",
-        "run",
+        if mode == "fast" { "resume" } else { "run" },
         batch,
         "--progress",
         "json",
@@ -1302,7 +1314,9 @@ dd if=/dev/zero of="$4" bs=$(($7 * $8 * 16)) count=1 2>/dev/null
     writeln!(gate, "resume").unwrap();
     let mut result = runner.finish(Duration::from_secs(60)).unwrap();
     let stream = std::mem::take(&mut result.stderr);
-    assert_eq!(decode(result, 0)["result"]["data"]["status"], "completed");
+    let receipt = decode(result, 0);
+    assert_eq!(receipt["result"]["data"]["status"], "completed");
+    assert_eq!(receipt["result"]["data"]["completed_outputs"], 1);
     let events: Vec<Value> = std::str::from_utf8(&stream)
         .unwrap()
         .lines()
@@ -1338,6 +1352,23 @@ dd if=/dev/zero of="$4" bs=$(($7 * $8 * 16)) count=1 2>/dev/null
     assert_eq!(profile["profile"]["job"], job);
     assert_eq!(profile["profile"]["stages"]["publish"]["calls"], 1);
     assert!(live()["progress"].is_null());
+    if mode == "fast" {
+        let saved = ok(&project, &["jobs", "show", job]);
+        let output = Path::new(as_str(&saved["artifact"]["path"]));
+        assert!(output.starts_with(root.canonicalize().unwrap()));
+        fs::remove_file(output).unwrap();
+        let mut resumed = command(&project)
+            .args(["batch", "resume", batch, "--progress", "human"])
+            .bounded_output()
+            .unwrap();
+        let progress = String::from_utf8(std::mem::take(&mut resumed.stderr)).unwrap();
+        let receipt = decode(resumed, 0);
+        let data = &receipt["result"]["data"];
+        assert_eq!(data["completed_outputs"], 0);
+        assert_eq!(data["status"], "blocked");
+        assert_eq!(data["incomplete"][0]["output_failures"], 1);
+        assert!(progress.contains("0/1 outputs"), "{progress}");
+    }
 }
 
 #[cfg(all(

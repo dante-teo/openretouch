@@ -357,6 +357,10 @@ impl Category {
                     json!({
                         "heic": {"dependency": "libheif", "available": runtime.libheif.is_some()},
                         "raw": {"dependency": "RawTherapee 5.13", "path": runtime.rawtherapee_path},
+                        "fast": {
+                            "dependency": "openretouch-upscale, NMKD ONNX model and ONNX Runtime",
+                            "check_installation": "doctor --fast",
+                        },
                         "semantic_vision": {
                             "compatible_platform": vision.compatible_platform,
                             "dependency": "local vision worker, runtimes and model bundle",

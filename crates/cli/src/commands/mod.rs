@@ -58,7 +58,13 @@ pub(crate) struct Cli {
 #[derive(Subcommand)]
 enum Command {
     #[command(about = "Show the platform and linked runtime versions")]
-    Doctor,
+    Doctor {
+        #[arg(
+            long,
+            help = "Run a small Fast inference with the configured local worker, runtime and model"
+        )]
+        fast: bool,
+    },
     #[command(about = "Discover supported features, or check a single named capability")]
     Capabilities {
         feature: Option<String>,
@@ -316,6 +322,27 @@ fn human_progress(event: &ExportProgress) {
     );
 }
 
+fn human_batch_photo(index: usize, count: usize, photo: &openretouch_engine::BatchPhoto) {
+    let mut out = std::io::stderr().lock();
+    let _ = writeln!(
+        out,
+        "Photo {index}/{count} · {} · {:?} · {}/{} outputs · {} ms",
+        photo.short_id,
+        photo.status,
+        photo.completed_outputs(),
+        photo.outputs.len(),
+        photo.elapsed_ms.unwrap_or_default()
+    );
+    if let Some(error) = &photo.error {
+        let _ = writeln!(out, "  {}", error.message);
+    }
+    for (output, error) in photo.outputs.iter().zip(&photo.output_errors) {
+        if let Some(error) = error {
+            let _ = writeln!(out, "  {} · {}", output.path.display(), error.message);
+        }
+    }
+}
+
 struct Context<'a> {
     progress: ProgressMode,
     project: Option<&'a Path>,
@@ -335,7 +362,10 @@ impl Context<'_> {
                 project.set_progress_observer(json_progress);
                 project.set_json_render_profiles(true);
             }
-            ProgressMode::Human => project.set_progress_observer(human_progress),
+            ProgressMode::Human => {
+                project.set_progress_observer(human_progress);
+                project.set_batch_photo_observer(human_batch_photo);
+            }
             ProgressMode::Off | ProgressMode::Auto => {}
         }
         Ok(project)
@@ -360,7 +390,10 @@ pub(crate) fn run(cli: Cli) -> Result<Response> {
         request: cli.request_id.as_deref(),
     };
     match cli.command {
-        Command::Doctor => Ok(Response::Diagnostics(doctor())),
+        Command::Doctor { fast: true } => {
+            Ok(Response::FastDiagnostics(openretouch_engine::check_fast()?))
+        }
+        Command::Doctor { fast: false } => Ok(Response::Diagnostics(doctor())),
         Command::Capabilities {
             feature,
             category,

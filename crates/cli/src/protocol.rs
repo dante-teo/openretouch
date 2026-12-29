@@ -121,6 +121,7 @@ pub(crate) enum Response {
     Version(String),
     Skill(String),
     Diagnostics(Diagnostics),
+    FastDiagnostics(FastDiagnostics),
     Capabilities(Capabilities),
     CapabilityIndex(discovery::CapabilityIndex),
     CapabilityCategory(discovery::CapabilityCategory),
@@ -262,6 +263,19 @@ fn human(response: &Response, output: &mut impl Write) -> io::Result<()> {
         Response::Help(text) | Response::Version(text) | Response::Skill(text) => {
             write!(output, "{text}")
         }
+        Response::FastDiagnostics(data) => writeln!(
+            output,
+            "Fast inference passed · provider {}\nWorker {}\nModel {}\nRuntime {}\nTile progress {}",
+            data.provider.as_deref().unwrap_or("unknown (older worker)"),
+            data.worker.display(),
+            data.model.display(),
+            data.runtime.display(),
+            if data.tile_progress {
+                "available"
+            } else {
+                "unavailable · update openretouch-upscale"
+            }
+        ),
         Response::Diagnostics(data) => writeln!(
             output,
             "{} · SQLite {} · Little CMS {} · {} render threads",

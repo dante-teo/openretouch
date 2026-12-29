@@ -142,3 +142,65 @@ fn hdr_png_signaling_cannot_enter_the_sdr_pipeline() {
     assert_eq!(rejected["error"]["code"], "unsupported");
     assert_eq!(ok(&project, &["project", "info"])["photos"], 0);
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn fast_doctor_checks_worker_pixels_and_reports_compilation_failure() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let missing = decode(
+        cli(root)
+            .args(["doctor", "--fast", "--json"])
+            .bounded_output()
+            .unwrap(),
+        5,
+    );
+    let message = missing["error"]["message"].as_str().unwrap();
+    for key in ["WORKER", "MODEL", "RUNTIME"] {
+        assert!(message.contains(&format!("OPENRETOUCH_UPSCALE_{key}")));
+    }
+    let worker = root.join("probe worker");
+    fs::write(
+        &worker,
+        r#"#!/bin/sh
+set -eu
+test "$OPENRETOUCH_FAST_PROBE" = 1
+echo 'provider: CPU'
+echo 'fast: ONNX model loading (Core ML)'
+if test -f fail; then
+  echo 'Failed to create a working directory' >&2
+  exit 1
+fi
+if test -f truncated; then
+  cp "$3" "$4"
+  exit 0
+fi
+cat "$3" "$3" "$3" "$3" > "$4"
+echo '[1,1]' > "$OPENRETOUCH_UPSCALE_PROGRESS"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&worker, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut cmd = cli(root);
+    cmd.args(["--json", "doctor", "--fast"])
+        .env("OPENRETOUCH_UPSCALE_WORKER", &worker)
+        .env("OPENRETOUCH_UPSCALE_MODEL", &worker)
+        .env("OPENRETOUCH_UPSCALE_RUNTIME", &worker);
+    let result = decode(cmd.bounded_output().unwrap(), 0);
+    let data = &result["result"]["data"];
+    assert_eq!(data["provider"], "CPU");
+    assert_eq!(data["tile_progress"], true);
+    fs::write(root.join("truncated"), "").unwrap();
+    let result = decode(cmd.bounded_output().unwrap(), 5);
+    assert!(
+        result["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("pixels")
+    );
+    fs::write(root.join("fail"), "").unwrap();
+    let result = decode(cmd.bounded_output().unwrap(), 5);
+    let message = result["error"]["message"].as_str().unwrap();
+    assert!(message.contains("model loading") && message.contains("sandbox"));
+}
