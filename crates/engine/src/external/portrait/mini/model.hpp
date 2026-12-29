@@ -1,5 +1,8 @@
 #pragma once
+#include <Availability.h>
+#if __MAC_OS_X_VERSION_MIN_REQUIRED >= 130300
 #define ACCELERATE_NEW_LAPACK
+#endif
 #include "planes.hpp"
 #include <Accelerate/Accelerate.h>
 #include <cstring>
