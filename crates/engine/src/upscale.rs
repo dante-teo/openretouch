@@ -194,7 +194,9 @@ fn run_worker<'a>(
     let output_bytes = u64::from(target.0) * u64::from(target.1) * 16;
     let directory = tempfile::tempdir()?;
     let input = directory.path().join("input.rgba");
-    let output = directory.path().join("output.rgba");
+    let output_name = std::path::Path::new("output.rgba");
+    let progress_name = output_name.with_extension("progress");
+    let output = directory.path().join(output_name);
     {
         let mut input = BufWriter::new(File::create(&input)?);
         let mut row = vec![[0.0; 4]; source.0 as usize];
@@ -221,19 +223,17 @@ fn run_worker<'a>(
 
     use crate::ExportStage;
 
-    let mut stage = if quality {
-        ExportStage::LoadingModel
-    } else {
-        ExportStage::Inference
-    };
+    if !quality {
+        command.env(
+            "OPENRETOUCH_UPSCALE_PROGRESS",
+            directory.path().join(&progress_name),
+        );
+    }
+    let mut stage = ExportStage::LoadingModel;
     let mut tiles = None;
     let mut last_poll = None;
     let mut observe = || {
-        if quality
-            && let Ok(file) = crate::assets::open_regular(
-                directory.path(),
-                std::path::Path::new("output.progress"),
-            )
+        if let Ok(file) = crate::assets::open_regular(directory.path(), &progress_name)
             && let Ok((done, total)) =
                 serde_json::from_reader::<_, (Option<u32>, Option<u32>)>(file.take(128))
         {
@@ -245,6 +245,8 @@ fn run_worker<'a>(
             {
                 tiles = Some((n, t));
             }
+        } else if !quality && stage == ExportStage::LoadingModel && output.is_file() {
+            stage = ExportStage::Inference;
         }
         project.report_progress(stage, tiles);
     };

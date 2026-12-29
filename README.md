@@ -142,7 +142,7 @@ openretouch --project edit.json batch show BATCH_ID --live
 
 Replace the IDs with those from your project. In the [three-panel review](examples/visual-showcase.md#check-the-applied-patch-at-native-resolution), green shows the primary candidate and yellow shows a regional candidate. Use `--view masks` to check how much restoration remains after regional overrides.
 
-Run the second command in another terminal during a [batch export](examples/upscale.md#follow-an-export). Quality can show completed tiles within the current photo. The final tile finishes inference. Check the batch status for delivery completion.
+Run the second command in another terminal during a [batch export](examples/upscale.md#follow-an-export). Fast and Quality can show completed tiles within the current photo. The final tile finishes inference. Check the batch status for delivery completion.
 
 ### Opening an older `.orp` project
 

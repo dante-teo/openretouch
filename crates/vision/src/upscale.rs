@@ -164,19 +164,38 @@ impl Image {
         Ok(())
     }
 
-    fn write(&self, session: &mut Session, output: &mut impl Write) -> Result<()> {
+    fn write(
+        &self,
+        output: &mut impl Write,
+        mut infer: impl FnMut(TileAxis, TileAxis, &mut [Pixel]) -> Result<()>,
+        mut report: impl FnMut(usize, usize),
+    ) -> Result<()> {
+        let rows = (0..self.y.source).step_by(TILE);
+        let columns = (0..self.x.source).step_by(TILE);
+        let total = rows.len() * columns.len();
+        let mut done = 0;
+        report(done, total);
         let mut band = Vec::new();
-        for row in (0..self.y.source).step_by(TILE) {
+        for row in rows {
             let y = self.y.tile(row);
             band.clear();
             band.resize((y.end_output - y.first_output) * self.x.target, [0.0; 4]);
-            for column in (0..self.x.source).step_by(TILE) {
-                self.infer(session, self.x.tile(column), y, &mut band)?;
+            for column in columns.clone() {
+                infer(self.x.tile(column), y, &mut band)?;
+                done += 1;
+                report(done, total);
             }
             output.write_all(bytemuck::cast_slice(&band))?;
         }
         Ok(())
     }
+}
+
+fn publish_progress(path: &std::path::Path, done: usize, total: usize) -> std::io::Result<()> {
+    let temporary = path.with_extension("tmp");
+    let mut file = File::create_new(&temporary)?;
+    write!(file, "[{done},{total}]")?;
+    std::fs::rename(temporary, path)
 }
 
 fn main() -> Result<()> {
@@ -253,7 +272,17 @@ fn main() -> Result<()> {
             .create_new(true)
             .open(output)?,
     );
-    Image { x, y, source }.write(&mut session, &mut output)?;
+    let image = Image { x, y, source };
+    let progress = std::env::var_os("OPENRETOUCH_UPSCALE_PROGRESS").map(PathBuf::from);
+    image.write(
+        &mut output,
+        |x, y, band| image.infer(&mut session, x, y, band),
+        |done, total| {
+            if let Some(path) = &progress {
+                let _ = publish_progress(path, done, total);
+            }
+        },
+    )?;
     output.flush()?;
     Ok(())
 }
@@ -261,6 +290,32 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn progress_counts_partial_edge_tiles_and_stops_before_a_failed_tile() {
+        let axis = Axis {
+            source: 65,
+            target: 130,
+        };
+        let image = Image {
+            x: axis,
+            y: axis,
+            source: vec![],
+        };
+        let mut updates = Vec::new();
+        let result = image.write(
+            &mut std::io::sink(),
+            |x, y, _| {
+                if x.first_output > 0 && y.first_output > 0 {
+                    return Err("last tile failed".into());
+                }
+                Ok(())
+            },
+            |done, total| updates.push((done, total)),
+        );
+        assert!(result.is_err());
+        assert_eq!(updates, [(0, 4), (1, 4), (2, 4), (3, 4)]);
+    }
 
     #[test]
     fn tiled_resampling_covers_the_capped_grid_without_gaps() {

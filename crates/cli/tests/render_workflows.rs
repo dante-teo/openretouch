@@ -1197,6 +1197,17 @@ fn separate_fixture_roots_keep_their_cache_and_outputs() {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn quality_progress_is_visible_during_a_batch_and_keeps_stdout_clean() {
+    check_batch_progress("quality");
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn fast_progress_is_visible_during_a_batch_and_keeps_stdout_clean() {
+    check_batch_progress("fast");
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn check_batch_progress(mode: &str) {
     use serde_json::json;
     use std::{
         io::Write,
@@ -1212,20 +1223,33 @@ fn quality_progress_is_visible_during_a_batch_and_keeps_stdout_clean() {
     ok(&project, &["import", as_path(&source)]);
     let config = root.join("config.json");
     let id = uuid::Uuid::new_v4();
+    let mut run = command(&project);
+    let mut options = json!({"upscale":mode});
+    let worker = if mode == "quality" {
+        options["upscale_level"] = 2.into();
+        fs::create_dir_all(root.join(".venv/bin")).unwrap();
+        fs::create_dir(root.join("model")).unwrap();
+        fs::write(root.join("model/model_index.json"), "{}").unwrap();
+        run.env("OPENRETOUCH_KANDINSKY_DIR", root);
+        root.join(".venv/bin/python")
+    } else {
+        let worker = root.join("worker");
+        run.env("OPENRETOUCH_UPSCALE_WORKER", &worker)
+            .env("OPENRETOUCH_UPSCALE_MODEL", &worker)
+            .env("OPENRETOUCH_UPSCALE_RUNTIME", &worker);
+        worker
+    };
     json_file(
         &config,
-        json!({"version":1,"id":id,"name":"Quality","format":"png","options":{"upscale":"quality","upscale_level":2}}),
+        json!({"version":1,"id":id,"name":mode,"format":"png","options":options}),
     );
     ok(&project, &["export-presets", "import", as_path(&config)]);
     json_file(
         &config,
-        json!({"deliveries":[{"preset":id,"name":"quality","directory":root}]}),
+        json!({"deliveries":[{"preset":id,"name":mode,"directory":root}]}),
     );
     let plan = ok(&project, &["batch", "plan", as_path(&config)]);
     let batch = as_str(&plan["id"]);
-    fs::create_dir_all(root.join(".venv/bin")).unwrap();
-    fs::create_dir(root.join("model")).unwrap();
-    fs::write(root.join("model/model_index.json"), "{}").unwrap();
     let fifo = root.join("continue");
     let path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
     assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
@@ -1234,25 +1258,31 @@ fn quality_progress_is_visible_during_a_batch_and_keeps_stdout_clean() {
         .write(true)
         .open(fifo)
         .unwrap();
-    let worker = root.join(".venv/bin/python");
     fs::write(
         &worker,
         r#"#!/bin/sh
 set -eu
-printf '[8,15]' > "${8%.rgba}.progress"
+if [ "$1" = "-I" ]; then
+  shift 4
+  progress="${4%.rgba}.progress"
+else
+  progress="$OPENRETOUCH_UPSCALE_PROGRESS"
+fi
+printf '[8,15]' > "$progress"
 read -r resume < continue
-printf '[15,15]' > "${8%.rgba}.progress"
-dd if=/dev/zero of="$8" bs=4096 count=1 2>/dev/null
+printf '[15,15]' > "$progress"
+dd if=/dev/zero of="$4" bs=$(($7 * $8 * 16)) count=1 2>/dev/null
 "#,
     )
     .unwrap();
     fs::set_permissions(&worker, fs::Permissions::from_mode(0o700)).unwrap();
-    let mut runner = common::Running::start(
-        command(&project)
-            .env("OPENRETOUCH_KANDINSKY_DIR", root)
-            .env("OPENRETOUCH_RENDER_PROFILE", "1")
-            .args(["batch", "run", batch, "--progress", "json"]),
-    )
+    let mut runner = common::Running::start(run.env("OPENRETOUCH_RENDER_PROFILE", "1").args([
+        "batch",
+        "run",
+        batch,
+        "--progress",
+        "json",
+    ]))
     .unwrap();
     let live = || ok(&project, &["batch", "show", batch, "--live"]);
     runner
@@ -1284,7 +1314,26 @@ dd if=/dev/zero of="$8" bs=4096 count=1 2>/dev/null
             .any(|e| e["completed_tiles"] == 8 && e["stage"] == "inference")
     );
     let (profile, progress) = events.split_last().unwrap();
-    assert_eq!(progress.last().unwrap()["stage"], "publishing");
+    let mut stages: Vec<_> = progress.iter().map(|e| as_str(&e["stage"])).collect();
+    stages.dedup();
+    assert_eq!(
+        stages,
+        [
+            "preparing",
+            "loading_model",
+            "inference",
+            "compositing",
+            "encoding",
+            "publishing"
+        ]
+    );
+    let last_tile = progress
+        .iter()
+        .rev()
+        .find(|e| e["stage"] == "inference")
+        .unwrap();
+    assert_eq!(last_tile["completed_tiles"], 15);
+    assert!(progress.last().unwrap()["completed_tiles"].is_null());
     assert_eq!(profile["type"], "render_profile");
     assert_eq!(profile["profile"]["job"], job);
     assert_eq!(profile["profile"]["stages"]["publish"]["calls"], 1);

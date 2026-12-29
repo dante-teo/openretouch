@@ -28,8 +28,19 @@ export OPENRETOUCH_UPSCALE_RUNTIME="/path/to/libonnxruntime.so.1.24.4"
 ## Export
 
 ```sh
-openretouch --project session.json export PHOTO_ID --upscale nmkd-superscale-8x -o enlarged.png
+openretouch --project session.json export PHOTO_ID --upscale fast -o enlarged.png
 ```
+
+The existing `nmkd-superscale-8x` spelling also works. In a terminal, Fast shows model loading, then completed tiles during inference. To [follow the export](upscale.md#follow-an-export) from a second terminal, find the job with `jobs list` and replace `JOB_ID` below.
+
+```sh
+openretouch --project session.json jobs list
+openretouch --project session.json --json jobs show JOB_ID --live
+```
+
+If inference shows only elapsed time, check whether `OPENRETOUCH_UPSCALE_WORKER` points to an older build. Update that worker along with the CLI, or unset the override to use the worker installed beside the CLI.
+
+On macOS, a Core ML error containing `Failed to create a working directory` during model loading means compilation could not create its temporary workspace. Check that the exporting process can create directories at the path in the error. If the export runs in a sandbox, check its temporary-directory permissions before retrying.
 
 ## Adjust AI strength
 

@@ -306,13 +306,25 @@ The test log’s `changed` counts pixels differing from the **frozen reference**
   Readers check the job, attempt, photo and writer lock. The OS releases the
   lock if the exporter exits. A missing snapshot alone cannot establish that
   a job failed. Test interruption by releasing the writer without normal cleanup.
+- The [Fast worker](../crates/vision/src/upscale.rs) and Quality atomically
+  replace `output.progress` in the worker's temporary directory. The
+  [engine](../crates/engine/src/upscale.rs) passes Fast the path through
+  `OPENRETOUCH_UPSCALE_PROGRESS`. Fast writes `[0, total]` after session
+  initialization and advances the count after each successful tile.
+  Quality can signal inference with `[null, null]` before counts are available.
+  The engine polls during execution and reads once more after exit. Keep
+  counts monotonic within an attempt and allow skipped updates. Older Fast
+  workers signal inference by opening the output raster after model loading.
 - When updating the runtime in [setup-kandinsky.sh](../examples/setup-kandinsky.sh),
   review the private tile iterator and commit check in
   [kandinsky.py](../crates/engine/src/kandinsky.py) together. Unknown builds
   fall back to stage reporting. GPU tile counts must reflect completed work.
-  The model-free batch test checks polling and JSON output. For an optional
-  hardware check, use a multi-tile Quality export with `OPENRETOUCH_REQUIRE_GPU=1`
-  on that command and confirm that counts advance before publication.
+- The model-free Fast and Quality tests in
+  [render_workflows](../crates/cli/tests/render_workflows.rs) pause a worker
+  mid-export to check both live views and the JSON event stream. For an
+  optional hardware check, run a multi-tile export with
+  `OPENRETOUCH_REQUIRE_GPU=1` on that command and confirm that counts advance
+  before publication. Use a cache miss for Quality.
 
 ### Engine and vision unit fixtures
 

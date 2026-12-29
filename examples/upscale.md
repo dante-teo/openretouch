@@ -61,7 +61,9 @@ When stderr is a terminal, an interactive export or batch run shows updates like
 Photo 3/5 · 279f4247 · Inference · 8/15 tiles · 01:42
 ```
 
-This is the third photo in the saved plan. The current output has been running for 1 minute 42 seconds. The pinned Quality worker has finished 8 of its 15 inference tiles. **A full tile count only completes inference.** Compositing, encoding and publication can still take time.
+This is the third photo in the saved plan. The current output has been running for 1 minute 42 seconds. The worker has finished 8 of its 15 inference tiles. Both Fast and the pinned Quality worker report these counts. **A full tile count only completes inference.** Compositing, encoding and publication can still take time.
+
+Fast counts the 64 × 64 tiles in the image sent to the model, including partial tiles along the edges. For example, a 65 × 65 input spans two columns and two rows, so Fast reports four tiles regardless of the enlargement factor. Each tile counts only after inference and resampling succeed.
 
 ### Check a running batch from another terminal
 
@@ -80,7 +82,7 @@ openretouch --project session.json --json jobs show JOB_ID --live
 
 | Observation | Interpretation |
 | --- | --- |
-| Tile counts are null | Check `stage`. Inference can start before the tile total is known. Some backends never report tiles. |
+| Tile counts are null | This is expected during `loading_model` and after inference. During `inference`, [older Fast workers](nmkd-upscale.md#export) and unrecognized Quality builds may show only the stage and elapsed time. |
 | Time advances but the tile count stays the same | The export process is reporting while it waits. This alone cannot tell you whether inference is advancing. |
 | `progress` is null | No live snapshot is available. This can happen between outputs, after completion, when the cache is unavailable, or after an interruption. |
 | Saved status is `running` but snapshots have stopped | Check the exporting terminal and the cache location. If the process exited, inspect `batch show BATCH_ID --details` before using `batch resume BATCH_ID`. |
@@ -98,7 +100,7 @@ jq -c 'select(.stage == "inference" and .completed_tiles != null) | {photo_index
 jq '.result.data.status' result.json
 ```
 
-The `jq` filter prints only updates with tile counts, including zero. To monitor all stages as they arrive, run `tail -f progress.jsonl` in another terminal.
+The `jq` filter includes zero when the first tile is still running. A short export may finish several tiles before the first poll, so scripts should accept any starting count. To monitor all stages as they arrive, run `tail -f progress.jsonl` in another terminal.
 
 Stream records contain the same fields as `.result.data.progress` in a live snapshot.
 

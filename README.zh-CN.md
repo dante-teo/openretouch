@@ -165,7 +165,7 @@ openretouch --project edit.json batch show BATCH_ID --live
 
 如果只想看恢复范围，把第一条命令改为 `--view masks`。这时绿色表示补丁的总覆盖范围，蓝色表示分区覆盖后实际保留的恢复量。两者可以重叠。
 
-[批量导出](examples/upscale.md#follow-an-export)时，在另一个终端运行第二条命令。Quality 显示的分块数只代表当前照片的推理进度。全部分块完成后还要合成、编码和写入文件，批次状态为 `completed` 才表示整批交付完成。
+[批量导出](examples/upscale.md#follow-an-export)时，在另一个终端运行第二条命令。Fast 和 Quality 显示的分块数只代表当前照片的推理进度。全部分块完成后还要合成、编码和写入文件，批次状态为 `completed` 才表示整批交付完成。
 
 ### 打开旧版 `.orp` 项目
 
