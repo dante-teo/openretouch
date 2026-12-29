@@ -2577,6 +2577,7 @@ fn portrait_review_preserves_native_candidate_and_undo() {
     cli(&["project", "validate"]);
 }
 
+#[cfg(target_os = "macos")]
 fn preview_refinement(
     project: &Path,
     input: &Path,
@@ -2600,11 +2601,16 @@ fn preview_refinement(
     );
     options["preparation"] = prep["id"].clone();
     options["candidate"] = candidate["id"].clone();
-    (prep, external("portrait", options))
+    json_file(&request, options);
+    (
+        prep,
+        common::mini_review(project, &request, 0)["result"]["data"].clone(),
+    )
 }
 
 #[test]
-fn refine_aligns_opposite_corners_without_a_face() {
+#[cfg(target_os = "macos")]
+fn refine_preserves_candidate_without_a_face() {
     use serde_json::json;
     let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
     let project = dir.path().join("frame.json");
@@ -2640,60 +2646,12 @@ fn refine_aligns_opposite_corners_without_a_face() {
     let error = invoke(&project, &["external", "portrait", as_path(&request)], 2);
     assert_eq!(error["error"]["code"], "invalid_argument");
     assert_eq!(frame["refinement"]["detections"], json!([0, 0]));
-    assert_eq!(frame["regions"][0]["region"], "frame");
-    assert!(frame["refinement"]["changed_pixels"].as_u64().unwrap() > 0);
-    let accepted = cli(&["external", "accept-portrait", id, as_str(&frame["id"])]);
-    let path = dir.path().join("result.png");
-    cli(&[
-        "export",
-        as_str(&accepted["short_id"]),
-        "-o",
-        as_path(&path),
-    ]);
-    let result = image::open(path).unwrap().to_rgb8();
-    for (x, y, sign) in corners {
-        assert!(result[(x as u32, y as u32)][0] < result[(x as u32, (y + 3 * sign) as u32)][0]);
-    }
-    assert_eq!(result[(128, 80)][0], 210);
-    cli(&["project", "validate"]);
-}
-
-#[test]
-fn portrait_refinement_reopens_the_reviewed_asset_and_rejects_tampering() {
-    use serde_json::json;
-    let dir = tempfile::tempdir().unwrap();
-    let project = dir.path().join("refinement.json");
-    let cli = |args: &[&str]| ok(&project, args);
-    let input = dir.path().join("input.png");
-    let master = dir.path().join("master.png");
-    for (path, offset) in [(&input, 0.), (&master, 3.)] {
-        image::RgbImage::from_fn(192, 128, |x, y| {
-            let spot = |cx: f32| {
-                (-((x as f32 - cx).powi(2) / 75. + (y as f32 - 55. - offset).powi(2) / 9.)).exp()
-            };
-            image::Rgb([(210. - 160. * (spot(50.) + spot(142.))) as u8; 3])
-        })
-        .save(path)
-        .unwrap();
-    }
-    let (prep, preview) = preview_refinement(
-        &project,
-        &input,
-        &master,
-        json!({
-            "mode": {"type":"original"},
-            "face": {"x":0,"y":0,"width":192,"height":128},
-            "landmarks": {
-                "type":"manual",
-                "left_eye":[[45,55],[55,55]],
-                "right_eye":[[137,55],[147,55]]
-            }
-        }),
-    );
-    let id = as_str(&prep["id"]);
-    assert_eq!(cli(&["project", "info"])["schema_version"], 4);
-    let asset = as_str(&preview["refinement"]["correction"]["path"]);
-    let accept = ["external", "accept-portrait", id, as_str(&preview["id"])];
+    assert_eq!(frame["refinement"]["status"], "unchanged");
+    assert_eq!(frame["refinement"]["reason"], "No face landmarks");
+    assert_eq!(frame["refinement"]["changed_pixels"], 0);
+    assert_eq!(cli(&["project", "info"])["schema_version"], 5);
+    let accept = ["external", "accept-portrait", id, as_str(&frame["id"])];
+    let asset = as_str(&frame["sheet"]["path"]);
     let original = set_asset(&project, asset, Some(json!("AAAA"))).unwrap();
     assert_eq!(
         invoke(&project, &accept, 6)["error"]["code"],
@@ -2701,18 +2659,47 @@ fn portrait_refinement_reopens_the_reviewed_asset_and_rejects_tampering() {
     );
     set_asset(&project, asset, Some(original));
     let accepted = cli(&accept);
+    assert_eq!(accepted["current_revision"], accepted["initial_revision"]);
+    assert_eq!(cli(&accept)["id"], accepted["id"]);
     let result = as_str(&accepted["short_id"]);
-    let history = cli(&["history", "show", result]);
-    assert_eq!(
-        history["graph"]["operations"][0]["adjustment"]["type"],
-        "external_patch"
-    );
-    let path = dir.path().join("rendered.png");
+    let path = dir.path().join("result.png");
     cli(&["export", result, "-o", as_path(&path)]);
-    let corrected = image::open(path).unwrap().to_rgb8();
-    assert!(corrected[(50, 55)][0] < corrected[(50, 58)][0]);
-    assert_eq!(corrected[(95, 55)][0], 210);
+    let native = image::open(path).unwrap();
+    assert_eq!(native.color(), image::ColorType::Rgb8);
+    assert_eq!(native.into_rgb8(), image::open(master).unwrap().into_rgb8());
+    let explicit = dir.path().join("explicit.png");
+    cli(&["export", result, "--bits", "16", "-o", as_path(&explicit)]);
+    assert_eq!(
+        image::open(explicit).unwrap().color(),
+        image::ColorType::Rgba16
+    );
     cli(&["project", "validate"]);
+    fs::remove_file(input).unwrap();
+    json_file(&request, frame["request"].clone());
+    assert!(common::mini_review(&project, &request, 6)["error"]["message"].is_string());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn refine_rejects_different_framing_without_resizing() {
+    let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let input = dir.path().join("gray.png");
+    let candidate = dir.path().join("master.png");
+    image::GrayImage::new(200, 200).save(&input).unwrap();
+    image::RgbaImage::from_pixel(400, 403, Rgba([89, 123, 88, 255]))
+        .save(&candidate)
+        .unwrap();
+    let (_, review) = preview_refinement(
+        &dir.path().join("edit.json"),
+        &input,
+        &candidate,
+        serde_json::json!({"landmarks":{"type":"refine"}}),
+    );
+    assert_eq!(
+        review["refinement"]["reason"],
+        "Different framing / aspect ratios"
+    );
+    assert_eq!(review["refinement"]["area"]["height"], 403);
 }
 
 #[test]

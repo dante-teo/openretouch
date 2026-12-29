@@ -4,6 +4,7 @@ OpenRetouch's own code is MIT licensed. The dependency versions used by the Rust
 
 | Component | License notice |
 | --- | --- |
+| OpenCV 4.11.0 (macOS) | [Apache 2.0](https://github.com/opencv/opencv/blob/4.11.0/LICENSE). The archive includes OpenCV, SoftFloat, libjpeg-turbo, libpng and zlib notices in `licenses/opencv4`. |
 | SQLite | [Public domain dedication](https://sqlite.org/copyright.html) |
 | Little CMS | [MIT](https://github.com/mm2/Little-CMS/blob/master/LICENSE) |
 | image, tiff and png | [image and its codec crates](https://github.com/image-rs) are published under MIT or Apache-2.0 |
@@ -16,4 +17,6 @@ OpenRetouch's own code is MIT licensed. The dependency versions used by the Rust
 
 This software is based in part on the work of the Independent JPEG Group.
 
-RawTherapee, Lensfun, libheif, vision executables, external tools and model weights have separate distribution terms. The CLI builds without bundling those installations. OpenRetouch records the model source and license in the vision manifest.
+RawTherapee, Lensfun, libheif, vision executables, external tools and separately installed model weights have separate distribution terms. The CLI builds without bundling those installations. OpenRetouch records the model source and license in the vision manifest.
+
+The macOS engine embeds the project’s asdRefine Mini V4 checkpoint (ASRF layout 5, 2,759 bytes).

@@ -1,587 +1,595 @@
-use super::{
-    PortraitRegion, PortraitStatus,
-    flow::{Grid, MAX_FINE_FRACTION, Vector, ramp},
-    invalid,
-    mesh::{self, Anchor, Mesh, REGIONS},
-    translate,
-};
+use super::{PortraitRefinement, invalid};
+#[cfg(target_os = "macos")]
+use crate::{Error, PixelRegion, SourceInfo, color, external::store, pipeline, resource};
 use crate::{
-    PatchTransform, PixelRegion, Result,
-    color::{self, Pixel, Raster},
-    external::transform,
-    pipeline, resource,
+    Project, Result,
+    color::Raster,
+    external::{ExternalCandidate, ExternalPreparation},
 };
+#[cfg(target_os = "macos")]
+use image::RgbImage;
+#[cfg(target_os = "macos")]
+use std::io::{Cursor, Read};
+use uuid::Uuid;
 
-pub(super) fn rgb([r, g, b, _]: Pixel) -> [f32; 3] {
-    color::rec2020_to_srgb_linear([r, g, b]).map(|v| 255. * color::linear_to_srgb(v))
-}
-
-fn light([r, g, b]: [f32; 3]) -> f32 {
-    0.2126 * r + 0.7152 * g + 0.0722 * b
-}
-
-fn luminance(image: &Raster) -> Vec<f32> {
-    image.pixels.iter().map(|&v| light(rgb(v))).collect()
-}
-
-fn cubic(t: f32) -> [f32; 4] {
-    let t2 = t * t;
-    let t3 = t2 * t;
-    [
-        -0.5 * t + t2 - 0.5 * t3,
-        1. - 2.5 * t2 + 1.5 * t3,
-        0.5 * t + 2. * t2 - 1.5 * t3,
-        0.5 * (t3 - t2),
-    ]
-}
-
-fn sample(image: &Raster, x: f32, y: f32) -> Option<Pixel> {
-    if x < 1. || y < 1. || x + 2. >= image.width as f32 || y + 2. >= image.height as f32 {
-        return None;
-    }
-    let mut value = [0.; 4];
-    for (row, v) in cubic(y.fract()).into_iter().enumerate() {
-        let start = (y as usize + row - 1) * image.width as usize + x as usize - 1;
-        for (col, u) in cubic(x.fract()).into_iter().enumerate() {
-            let p = image.pixels[start + col];
-            if p[3] < 0.99999 {
-                return None;
-            }
-            for c in 0..3 {
-                value[c] += u * v * p[c]
-            }
-        }
-    }
-    value[3] = 1.;
-    Some(value)
-}
-
-struct Support {
-    flow: Vec<Vector>,
-    structure: Vec<f32>,
-    feature: Vec<f32>,
-    regions: Vec<PortraitRegion>,
-    membership: Vec<u8>,
-}
-
-impl Grid {
-    fn frame_anchors(self) -> Vec<Anchor> {
-        let mut points = Vec::new();
-        let step = (self.span * 0.2).round() as usize;
-        let margin = self.patch_radius() as usize;
-        let positions = |length: usize| {
-            let extent = length - 1 - 2 * margin;
-            let intervals = extent.div_ceil(step).max(1);
-            (0..=intervals).map(move |i| margin + (i * extent + intervals / 2) / intervals)
-        };
-        for y in positions(self.height) {
-            for x in positions(self.width) {
-                let point = [x as f64, y as f64];
-                points.push(Anchor {
-                    point,
-                    target: point,
-                    group: 0,
-                    confidence: 1.,
-                });
-            }
-        }
-        points
-    }
-
-    fn support(self, facial: Option<&[Anchor]>, reference: &[f32], master: &[f32]) -> Support {
-        const FRAME: [mesh::Region; 1] = [mesh::Region {
-            name: "frame",
-            indices: &[],
-            radius: 0.25,
-            weight: 0.96,
-            focus: 0.16,
-        }];
-        let frame;
-        let (anchors, specs): (&[Anchor], &[mesh::Region]) = if let Some(points) = facial {
-            let count = points.iter().map(|p| p.group + 1).max().unwrap_or(0).max(4);
-            (points, &REGIONS[..count.min(REGIONS.len())])
-        } else {
-            frame = self.frame_anchors();
-            (&frame, &FRAME)
-        };
-        let a = self.band(reference, 0.012, 0.065);
-        let b = self.band(master, 0.012, 0.065);
-        let mut regions: Vec<_> = specs
-            .iter()
-            .map(|region| PortraitRegion {
-                region: region.name.to_string(),
-                attempted: 0,
-                matched: 0,
-                status: PortraitStatus::InsufficientEvidence,
-                strokes: vec![],
-            })
-            .collect();
-        let mut matches = vec![];
-        let mut sources = std::collections::BTreeSet::new();
-        let mut targets = std::collections::BTreeSet::new();
-        for p in anchors {
-            let region = &mut regions[p.group];
-            region.attempted += 1;
-            let point = p.point.map(|v| v.round() as i32);
-            if sources.contains(&(p.group, point)) {
-                continue;
-            }
-            if let Some((motion, confidence)) = self.correspondence(&a, &b, p, point) {
-                let target = [point[0] + motion[0] as i32, point[1] + motion[1] as i32];
-                if !targets.insert((p.group, target)) {
-                    continue;
-                }
-                sources.insert((p.group, point));
-                matches.push((p, motion, confidence));
-                region.matched += 1;
-            }
-        }
-        let mut flow = vec![[0.; 2]; self.count()];
-        let mut mass = vec![0.; self.count()];
-        let mut structure = vec![0f32; self.count()];
-        let mut feature = structure.clone();
-        let mut membership = vec![0u8; self.count()];
-        for (p, [u, v], confidence) in matches {
-            let region = &mut regions[p.group];
-            if region.matched < 2 || (facial.is_some() && region.matched * 3 < region.attempted) {
-                continue;
-            }
-            region.status = PortraitStatus::Aligned;
-            let [cx, cy] = p.point.map(|v| v as f32);
-            let spec = &specs[p.group];
-            let radius = self.span * spec.radius;
-            let focus = self.span * spec.focus;
-            for y in (cy - radius) as usize..((cy + radius).ceil() as usize).min(self.height) {
-                for x in (cx - radius) as usize..((cx + radius).ceil() as usize).min(self.width) {
-                    let d2 = (x as f32 - cx).powi(2) + (y as f32 - cy).powi(2);
-                    let i = y * self.width + x;
-                    let w = confidence * ramp(1. - d2 / radius.powi(2));
-                    if w > 0. {
-                        membership[i] |= 1 << p.group;
-                    }
-                    structure[i] = structure[i].max(w * spec.weight);
-                    if focus > 0. {
-                        feature[i] = feature[i].max(confidence * ramp(1. - d2 / focus.powi(2)));
-                    }
-                    mass[i] += w * w;
-                    flow[i][0] += w * w * u;
-                    flow[i][1] += w * w * v;
-                }
-            }
-        }
-        for (i, f) in flow.iter_mut().enumerate() {
-            let t = (mass[i] + 0.35).recip() * ramp(structure[i] * 2.5);
-            *f = f.map(|v| v * t);
-        }
-        self.regularize(&mut flow);
-        Support {
-            flow,
-            structure,
-            feature,
-            membership,
-            regions,
-        }
-    }
-
-    fn warp(self, master: &Raster, flow: &[Vector]) -> Vec<[f32; 3]> {
-        flow.iter()
-            .enumerate()
-            .map(|(i, &[u, v])| {
-                let (x, y) = ((i % self.width) as f32, (i / self.width) as f32);
-                rgb(sample(master, x + u, y + v).unwrap_or(master.pixels[i]))
-            })
-            .collect()
-    }
-
-    fn structure_band(self, values: &[f32]) -> Vec<f32> {
-        self.band(values, 0.011, 0.15)
-    }
-
-    fn error(self, a: &[f32], b: &[f32], mask: &[f32]) -> f32 {
-        let band = self.structure_band(b);
-        let mut error = 0.;
-        let mut mass = 0.;
-        for i in 0..a.len() {
-            error += mask[i] * (a[i] - band[i]).abs();
-            mass += mask[i];
-        }
-        error / mass.max(1.)
-    }
-
-    fn residual(
-        self,
-        reference: &Raster,
-        warped: &[[f32; 3]],
-        a: &[f32],
-        b: &[f32],
-        support: &Support,
-    ) -> Vec<[f32; 3]> {
-        let guide = self.band(a, 0.009, 0.165);
-        let generated = self.band(b, 0.009, 0.165);
-        let contrast = self.blur(guide.iter().map(|v| v.abs()).collect(), 0.025);
-        let chroma: Vec<[f32; 3]> = reference
-            .pixels
-            .iter()
-            .enumerate()
-            .map(|(i, &p)| {
-                let reference = rgb(p);
-                std::array::from_fn(|c| reference[c] - a[i] - warped[i][c] + b[i])
-            })
-            .collect();
-        let color = [0, 1, 2].map(|c| {
-            self.band(
-                &chroma.iter().map(|v| v[c]).collect::<Vec<_>>(),
-                0.012,
-                0.13,
-            )
-        });
-        (0..self.count())
-            .map(|i| {
-                if support.structure[i] == 0. || reference.pixels[i][3] < 0.999 {
-                    return [0.; 3];
-                }
-                let focus = support.feature[i];
-                let edge = ramp((contrast[i] - 1.5) / 10.);
-                let sheen = 1. - 0.98 * ramp((b[i] - 194.) / 53.);
-                let agree = 1. - ramp(((guide[i] - generated[i]).abs() - 50.) / 68.);
-                let protection = sheen * agree * (0.12 + 0.88 * edge);
-                let strength = support.structure[i] * (0.63 + 0.36 * focus);
-                let luma = 45. * ((guide[i] - generated[i]) / 45.).tanh();
-                std::array::from_fn(|c| {
-                    protection * (strength * luma + focus * 0.28 * color[c][i].clamp(-14., 14.))
-                })
-            })
-            .collect()
-    }
-}
-
-pub(super) struct Refinement {
-    pub area: PixelRegion,
-    pub pixels: Raster,
-    pub regions: Vec<PortraitRegion>,
-    pub error: [f32; 3],
-    pub fine_max: f32,
-    pub changed: u64,
-}
-
+#[cfg(not(target_os = "macos"))]
 pub(super) fn run(
-    reference: &Raster,
-    master: &Raster,
-    matrix: PatchTransform,
-    face: PixelRegion,
-    mesh: Option<&Mesh>,
-) -> Result<Refinement> {
-    const EYE_SPAN: f32 = 160.;
-    let (area, zoom) = if let Some(mesh) = mesh {
-        (
-            mesh::bounds(
-                mesh.anchors.iter().map(|p| p.point),
-                0.34 * mesh.span,
-                master.width,
-                master.height,
-            ),
-            f64::from(EYE_SPAN) / mesh.span,
-        )
-    } else {
-        let area = PixelRegion {
-            x: 0,
-            y: 0,
-            width: master.width,
-            height: master.height,
-        };
-        (
-            area,
-            (640. / master.width.max(master.height) as f64).min(1.),
-        )
+    _: &Project,
+    _: &ExternalPreparation,
+    _: &ExternalCandidate,
+    _: &mut Raster,
+    _: Uuid,
+) -> Result<PortraitRefinement> {
+    Err(invalid("asdRefine Mini V4 requires Apple Vision on macOS"))
+}
+
+#[cfg(any(target_os = "macos", test))]
+const WEIGHTS: &[u8] = include_bytes!("mini/asdrefine-mini-v4.asrf");
+
+#[cfg(any(target_os = "macos", test))]
+fn valid_model(bytes: &[u8]) -> bool {
+    use sha2::{Digest, Sha256};
+    let Some((payload, digest)) = bytes.split_last_chunk::<32>() else {
+        return false;
     };
-    let w = (area.width as f64 * zoom).ceil() as u32;
-    let h = (area.height as f64 * zoom).ceil() as u32;
-    if !(32..=1024).contains(&w) || !(32..=1024).contains(&h) {
+    bytes.len() == 2759
+        && payload.starts_with(b"ASRF\x05\x03\x08")
+        && Sha256::digest(payload).as_slice() == digest
+        && format!("{:x}", Sha256::digest(bytes))
+            == "c62dc49042c3f10ad7893d96af2cdc3affa459795990bb3470e9cf9ffee04cb0"
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn mini_jpeg(data: *const u8, len: i32, out: *mut u8, width: i32, height: i32) -> bool;
+    fn mini_run(
+        weights: *const u8,
+        length: usize,
+        encoded: *const u8,
+        bytes: usize,
+        orientation: i32,
+        rgb: *const u8,
+        w: i32,
+        h: i32,
+        out: *mut u8,
+        width: i32,
+        height: i32,
+        workspace: u64,
+        span: *mut f64,
+        message: *mut u8,
+    ) -> i32;
+}
+
+#[cfg(target_os = "macos")]
+fn read_rgb(data: &[u8], source: &SourceInfo, candidate: bool) -> Result<RgbImage> {
+    use image::{ColorType, DynamicImage, ImageDecoder, ImageFormat, ImageReader};
+    let reader = ImageReader::new(Cursor::new(data)).with_guessed_format()?;
+    let png = reader.format() == Some(ImageFormat::Png);
+    if !png && (candidate || reader.format() != Some(ImageFormat::Jpeg)) {
         return Err(invalid(
-            "refinement grid dimensions must be between 32 and 1024 pixels",
+            "Use a JPEG or PNG original and an 8-bit RGB PNG candidate",
         ));
     }
-    resource::check_bytes(
-        192 * u64::from(w) * u64::from(h)
-            + 32 * (master.pixels.len() + reference.pixels.len()) as u64,
-    )?;
-    let grid = Grid {
-        width: w as usize,
-        height: h as usize,
-        span: if mesh.is_some() {
-            EYE_SPAN
+    let mut decoder = reader.into_decoder()?;
+    let (w, h) = decoder.dimensions();
+    if (w, h) != (source.encoded_width, source.encoded_height)
+        || !matches!(
+            decoder.color_type(),
+            ColorType::Rgb8
+                | ColorType::Rgba8
+                | ColorType::L8
+                | ColorType::L16
+                | ColorType::Rgb16
+                | ColorType::Rgba16
+        )
+    {
+        return Err(invalid("Unsupported portrait dimensions or color format"));
+    }
+    if png {
+        let info = png::Decoder::new(Cursor::new(data))
+            .read_info()
+            .map_err(|_| invalid("Invalid portrait PNG"))?;
+        let info = info.info();
+        if info.animation_control.is_some()
+            || !matches!(
+                info.color_type,
+                png::ColorType::Rgb | png::ColorType::Rgba | png::ColorType::Grayscale
+            )
+            || (candidate
+                && (info.bit_depth != png::BitDepth::Eight
+                    || info.color_type == png::ColorType::Grayscale))
+        {
+            return Err(invalid(
+                "Expected one opaque photo and an 8-bit RGB or RGBA PNG candidate",
+            ));
+        }
+    }
+    let orientation = decoder.orientation()?;
+    if candidate && orientation.to_exif() != 1 {
+        return Err(invalid("Normalize candidate orientation before refinement"));
+    }
+    let profile = decoder.icc_profile()?;
+    let gray = !decoder.color_type().has_color();
+    let mut image = if png {
+        let decoded = DynamicImage::from_decoder(decoder)?;
+        if decoded.color().has_alpha() && decoded.to_rgba16().pixels().any(|p| p[3] != u16::MAX) {
+            return Err(invalid("Transparent input requires compositing first"));
+        }
+        if matches!(
+            decoded.color(),
+            ColorType::L16 | ColorType::Rgb16 | ColorType::Rgba16
+        ) {
+            let raw = decoded
+                .into_rgb16()
+                .into_raw()
+                .into_iter()
+                .map(|x| (x >> 8) as u8)
+                .collect();
+            DynamicImage::ImageRgb8(
+                RgbImage::from_raw(w, h, raw).ok_or_else(|| invalid("Invalid PNG dimensions"))?,
+            )
         } else {
-            (w.min(h) as f32 / 3.).clamp(64., 160.)
-        },
-    };
-    let view =
-        translate(-(area.x as f64), -(area.y as f64)).then(PatchTransform::scale(zoom, zoom));
-    let guide = transform::resample(reference.clone(), matrix.inverse().then(view), w, h)?;
-    let base = transform::resample(master.clone(), view, w, h)?;
-    let map = |p| view.map(p).map(|v| v - 0.5);
-    let points = mesh.map(|mesh| {
-        mesh.anchors
-            .iter()
-            .map(|p| Anchor {
-                point: map(p.point),
-                target: map(p.target),
-                ..*p
-            })
-            .collect::<Vec<_>>()
-    });
-    let a = luminance(&guide);
-    let b = luminance(&base);
-    let mut support = grid.support(points.as_deref(), &a, &b);
-    let target = grid.structure_band(&a);
-    let score = |values: &[f32]| grid.error(&target, values, &support.structure);
-    let before = score(&b);
-    let mut warped = grid.warp(&base, &support.flow);
-    let luma = |pixels: &[[f32; 3]]| pixels.iter().copied().map(light).collect::<Vec<_>>();
-    let mut warped_light = luma(&warped);
-    let mut aligned = score(&warped_light);
-    if aligned >= before {
-        support.flow.fill([0.; 2]);
-        warped = base.pixels.iter().copied().map(rgb).collect();
-        warped_light = b;
-        aligned = before;
-    }
-    let fine = grid.refine(&a, &warped_light, &support.feature);
-    let mut combined: Vec<_> = support
-        .flow
-        .iter()
-        .zip(&fine)
-        .map(|([x, y], [u, v])| [x + u, y + v])
-        .collect();
-    grid.regularize(&mut combined);
-    let refined = grid.warp(&base, &combined);
-    let refined_light = luma(&refined);
-    let error = score(&refined_light);
-    let mut fine_max = 0f32;
-    if error < aligned {
-        for (p, q) in combined.iter().zip(&support.flow) {
-            fine_max = fine_max.max((p[0] - q[0]).hypot(p[1] - q[1]) / grid.span);
+            decoded
         }
-        if fine_max <= MAX_FINE_FRACTION {
-            warped = refined;
-            warped_light = refined_light;
-            support.flow = combined;
-            aligned = error;
-        } else {
-            fine_max = 0.;
-        }
-    }
-    let delta = grid.residual(&guide, &warped, &a, &warped_light, &support);
-    let mut pixels = pipeline::region(master, area);
-    let mut changed = 0;
-    let mut changed_regions = 0u8;
-    let crop = matrix.then(translate(-(face.x as f64), -(face.y as f64)));
-    let fade = crop
-        .matrix
-        .map(|[a, b, _]| a.hypot(b) * (grid.span as f64 / zoom) * 0.03);
-    for (i, p) in pixels.pixels.iter_mut().enumerate() {
-        let (x, y) = (
-            (i % area.width as usize) as f32,
-            (i / area.width as usize) as f32,
-        );
-        let (gx, gy) = ((x + 0.5) * zoom as f32 - 0.5, (y + 0.5) * zoom as f32 - 0.5);
-        let [u, v] = grid.sample(&support.flow, gx, gy);
-        let shift = grid.sample(&delta, gx, gy);
-        if p[3] != 1. || (u.hypot(v) < 0.001 && shift.iter().all(|c| c.abs() < 0.01)) {
-            continue;
-        }
-        let (nx, ny) = (x + area.x as f32, y + area.y as f32);
-        let [cx, cy] = crop.map([nx as f64 + 0.5, ny as f64 + 0.5]);
-        let edge = (cx.min(face.width as f64 - cx) / fade[0])
-            .min(cy.min(face.height as f64 - cy) / fade[1]);
-        if edge <= 0. {
-            continue;
-        }
-        let Some(moved) = sample(master, nx + u / zoom as f32, ny + v / zoom as f32) else {
-            continue;
-        };
-        let old = rgb(moved);
-        let next = std::array::from_fn(|c| {
-            color::srgb_to_linear((old[c] + shift[c]).clamp(0., 255.) / 255.)
-        });
-        let mut corrected = color::srgb_linear_to_rec2020(next);
-        if edge < 1. {
-            let weight = ramp(edge as f32);
-            for c in 0..3 {
-                corrected[c] = p[c] + weight * (corrected[c] - p[c]);
-            }
-        }
-        if p[..3] == corrected {
-            continue;
-        }
-        p[..3].copy_from_slice(&corrected);
-        changed += 1;
-        let col = gx.round().clamp(0., (w - 1) as f32) as usize;
-        let row = gy.round().clamp(0., (h - 1) as f32) as usize;
-        changed_regions |= support.membership[row * grid.width + col];
-    }
-    let check = transform::resample(pixels.clone(), PatchTransform::scale(zoom, zoom), w, h)?;
-    let mut after = score(&luminance(&check));
-    if after >= before || changed == 0 {
-        changed = 0;
-        after = before;
-        pixels = pipeline::region(master, area);
     } else {
-        for (index, region) in support.regions.iter_mut().enumerate() {
-            if changed_regions & (1 << index) != 0 {
-                region.status = PortraitStatus::Corrected;
-            }
+        let mut buffer = RgbImage::new(w, h);
+        let length = i32::try_from(data.len()).map_err(|_| invalid("Oversize JPEG"))?;
+        if !unsafe {
+            mini_jpeg(
+                data.as_ptr(),
+                length,
+                buffer.as_mut_ptr(),
+                w as i32,
+                h as i32,
+            )
+        } {
+            return Err(invalid("Cannot decode original JPEG"));
+        }
+        DynamicImage::ImageRgb8(buffer)
+    };
+    image.apply_orientation(orientation);
+    let mut rgb = image.into_rgb8();
+    if rgb.dimensions() != (source.width, source.height) {
+        return Err(invalid("Unexpected display orientation"));
+    }
+    let signal = source.color_signal.as_ref();
+    if candidate {
+        if let Some(signal) = signal
+            && (!matches!(signal.primaries, 1 | 2)
+                || !matches!(signal.transfer, 2 | 13)
+                || signal.matrix != 0
+                || !signal.full_range)
+        {
+            return Err(invalid("Convert the candidate to sRGB before refinement"));
+        }
+        if let Some(bytes) = profile
+            && !is_srgb(&color::parse_icc(&bytes)?)?
+        {
+            return Err(invalid("Convert the candidate to sRGB before refinement"));
+        }
+    } else if !gray {
+        let profile = match (profile, signal) {
+            (Some(bytes), _) => Some(color::parse_icc(&bytes)?),
+            (None, Some(signal)) => color::nclx_profile(signal.primaries, signal.transfer)?,
+            _ => None,
+        };
+        if let Some(profile) = profile {
+            let transform = lcms2::Transform::<[u8; 3], [u8; 3]>::new(
+                &profile,
+                lcms2::PixelFormat::RGB_8,
+                &lcms2::Profile::new_srgb(),
+                lcms2::PixelFormat::RGB_8,
+                lcms2::Intent::Perceptual,
+            )
+            .map_err(color::cms_error)?;
+            transform.transform_in_place(bytemuck::cast_slice_mut(rgb.as_mut()));
         }
     }
-    Ok(Refinement {
-        area,
-        pixels,
-        regions: support.regions,
-        error: [before, aligned, after],
-        fine_max,
-        changed,
+    Ok(rgb)
+}
+
+#[cfg(target_os = "macos")]
+fn is_srgb(profile: &lcms2::Profile) -> Result<bool> {
+    let samples: Vec<_> = (0..=255u8)
+        .flat_map(|v| [[v, v, v], [v, 128, 128], [128, v, 128], [128, 128, v]])
+        .collect();
+    let mut working: Vec<_> = samples
+        .iter()
+        .map(|&[r, g, b]| [r as f32 / 255., g as f32 / 255., b as f32 / 255., 1.])
+        .collect();
+    color::interpret_pixels(&mut working, false, Some(profile), false)?;
+    Ok(working
+        .into_iter()
+        .zip(samples)
+        .all(|([r, g, b, _], expected)| {
+            color::rec2020_to_srgb_linear([r, g, b])
+                .map(|c| (255. * color::linear_to_srgb(c)).round() as u8)
+                == expected
+        }))
+}
+
+#[cfg(target_os = "macos")]
+fn infer(
+    encoded: &[u8],
+    orientation: i32,
+    reference: &RgbImage,
+    out: &mut RgbImage,
+    workspace: u64,
+) -> Result<(f64, Option<String>)> {
+    let (w, h) = reference.dimensions();
+    let (width, height) = out.dimensions();
+    if (h as f64 * width as f64 / (w as f64 * height as f64) - 1.).abs() > 0.005 {
+        return Ok((0., Some("Different framing / aspect ratios".into())));
+    }
+    if reference == out {
+        return Ok((0., Some("Identical pair".into())));
+    }
+    let mut span = 0.;
+    let mut message = [0u8; 256];
+    let status = unsafe {
+        mini_run(
+            WEIGHTS.as_ptr(),
+            WEIGHTS.len(),
+            encoded.as_ptr(),
+            encoded.len(),
+            orientation,
+            reference.as_ptr(),
+            w as i32,
+            h as i32,
+            out.as_mut_ptr(),
+            width as i32,
+            height as i32,
+            workspace,
+            &mut span,
+            message.as_mut_ptr(),
+        )
+    };
+
+    if status == 0 {
+        return Ok((span, None));
+    }
+    let message = String::from_utf8_lossy(&message);
+    let reason = message.trim_end_matches('\0');
+    if status == 1 {
+        Ok((span, Some(reason.into())))
+    } else {
+        Err(invalid(format!("asdRefine failed: {reason}")))
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn apply_changes(
+    image: &mut Raster,
+    before: &RgbImage,
+    out: &RgbImage,
+) -> (Option<PixelRegion>, u64) {
+    let mut area = None::<PixelRegion>;
+    let mut changed = 0;
+    for ((x, y, p), pixel) in out.enumerate_pixels().zip(&mut image.pixels) {
+        if p != before.get_pixel(x, y) {
+            let linear =
+                color::srgb_linear_to_rec2020(p.0.map(|v| color::srgb_to_linear(v as f32 / 255.)));
+            pixel[..3].copy_from_slice(&linear);
+            changed += 1;
+            let point = PixelRegion {
+                x,
+                y,
+                width: 1,
+                height: 1,
+            };
+            area = Some(area.map_or(point, |r| r.union(point)));
+        }
+    }
+    (area, changed)
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn run(
+    project: &Project,
+    prep: &ExternalPreparation,
+    candidate: &ExternalCandidate,
+    image: &mut Raster,
+    id: Uuid,
+) -> Result<PortraitRefinement> {
+    static VALID: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !VALID.get_or_init(|| valid_model(WEIGHTS)) {
+        return Err(invalid("Invalid embedded asdRefine Mini V4 checkpoint"));
+    }
+    let photo = project.photo(&prep.manifest.photo_id.to_string())?;
+    let (w, h) = (photo.source.width, photo.source.height);
+    let (width, height) = (image.width, image.height);
+    if prep.manifest.stage != 0
+        || prep.manifest.source_blake3 != photo.asset_hash
+        || candidate.placement
+            != (PixelRegion {
+                x: 0,
+                y: 0,
+                width: w,
+                height: h,
+            })
+    {
+        return Err(invalid(
+            "Refine requires the full original photograph at stage 0 and uncropped ImageGen candidate",
+        ));
+    }
+    let asset = candidate
+        .original
+        .as_ref()
+        .ok_or_else(|| invalid("Missing native candidate"))?;
+    let camera = project.open_verified_source(&photo)?;
+    let file = store::open_asset(project, prep.id, asset)?;
+    let len = camera
+        .metadata()?
+        .len()
+        .saturating_add(file.metadata()?.len());
+    let retained = len.saturating_add(
+        40 * u64::from(w) * u64::from(h) + 96 * u64::from(width) * u64::from(height),
+    );
+    resource::check_bytes(retained)?;
+    let workspace = resource::budget()?.saturating_sub(retained);
+    let read_verified = |f: std::fs::File, hash: &str| -> Result<Vec<u8>> {
+        let mut data = Vec::new();
+        f.take(len.saturating_add(1)).read_to_end(&mut data)?;
+        if blake3::hash(&data).to_hex().as_str() != hash {
+            return Err(Error::source_modified(
+                "Portrait input changed during refinement",
+            ));
+        }
+        Ok(data)
+    };
+    let encoded = read_verified(camera, &photo.asset_hash)?;
+    let reference = read_rgb(&encoded, &photo.source, false)?;
+    let mut out = read_rgb(
+        &read_verified(file, &candidate.source_blake3)?,
+        &candidate.source,
+        true,
+    )?;
+    if out.dimensions() != (width, height) {
+        return Err(invalid("Candidate dimensions differ from project"));
+    }
+    let before = out.clone();
+    let (span, reason) = infer(
+        &encoded,
+        photo.source.exif_orientation.into(),
+        &reference,
+        &mut out,
+        workspace,
+    )?;
+    let (area, changed) = apply_changes(image, &before, &out);
+    let correction = area
+        .map(|rect| {
+            store::raster_file(
+                project,
+                prep.id,
+                &format!("portrait-{id}.rgba32f"),
+                &pipeline::region(image, rect),
+            )
+        })
+        .transpose()?;
+    Ok(PortraitRefinement {
+        accepted_revision: None,
+        status: Some(
+            if reason.is_some() {
+                "unchanged"
+            } else {
+                "processed"
+            }
+            .into(),
+        ),
+        reason,
+        area: area.unwrap_or(PixelRegion {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        }),
+        detections: [usize::from(span > 0.), 0],
+        outer_eye_distance: span,
+        max_fine_fraction: None,
+        structure_error: None,
+        changed_pixels: changed,
+        correction,
     })
 }
 
-#[cfg(test)]
+#[test]
+fn embedded_model_rejects_corruption_and_truncation() {
+    assert!(valid_model(WEIGHTS));
+    let mut data = WEIGHTS.to_vec();
+    data[91] ^= 1;
+    assert!(!valid_model(&data));
+    assert!(!valid_model(&WEIGHTS[..WEIGHTS.len() - 1]));
+    assert!(!valid_model(&[]));
+}
+
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
+    use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
+
+    fn png(
+        samples: &[u8],
+        format: ExtendedColorType,
+        orientation: u8,
+        profile: Option<Vec<u8>>,
+    ) -> Vec<u8> {
+        let mut data = Vec::new();
+        let mut encoder = PngEncoder::new(&mut data);
+        encoder
+            .set_exif_metadata(vec![
+                73,
+                73,
+                42,
+                0,
+                8,
+                0,
+                0,
+                0,
+                1,
+                0,
+                18,
+                1,
+                3,
+                0,
+                1,
+                0,
+                0,
+                0,
+                orientation,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ])
+            .unwrap();
+        if let Some(profile) = profile {
+            encoder.set_icc_profile(profile).unwrap();
+        }
+        encoder.write_image(samples, 3, 2, format).unwrap();
+        data
+    }
+
+    fn source(data: &[u8]) -> SourceInfo {
+        use std::io::Write;
+        let mut file = tempfile::tempfile_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        file.write_all(data).unwrap();
+        color::decode(&mut file).unwrap().0
+    }
 
     #[test]
-    fn displacement_converges_without_touching_flat_or_unsupported_regions() {
-        let image = |offset: f32| Raster {
-            width: 240,
-            height: 160,
-            pixels: (0..240 * 160)
-                .map(|i| {
-                    let (x, y) = ((i % 240) as f32, (i / 240) as f32);
-                    let eye = |cx: f32| {
-                        (-((x - cx).powi(2) / 120. + (y - 70. - offset).powi(2) / 15.)).exp()
-                    };
-                    let value = 0.54 - 0.39 * (eye(66.) + eye(174.));
-                    [value, value, value, 1.]
-                })
-                .collect(),
-        };
-        let (guide, base) = (image(0.), image(4.));
-        let mut mesh = Mesh::from_points(
-            &[
-                vec![[58., 70.], [66., 70.], [74., 70.]],
-                vec![[166., 70.], [174., 70.], [182., 70.]],
-                vec![],
-                vec![],
-            ],
-            PatchTransform::IDENTITY,
-        )
-        .unwrap();
-        for p in &mut mesh.anchors[3..] {
-            p.confidence = 0.;
-        }
-        let face = PixelRegion {
-            x: 0,
-            y: 0,
-            width: 240,
-            height: 160,
-        };
-        let result = run(&guide, &base, PatchTransform::IDENTITY, face, Some(&mesh)).unwrap();
-        let [before, aligned, after] = result.error;
-        assert!(
-            result.changed > 0 && after < aligned && aligned < before,
-            "{:?}",
-            result.error
+    fn grayscale_16_uses_the_high_byte_before_orientation() {
+        let values = [0x00ffu16, 0x0100, 0x7fff, 0x8000, 0xff00, 0xffff];
+        let data = png(
+            bytemuck::cast_slice(&values),
+            ExtendedColorType::L16,
+            6,
+            None,
         );
-        assert!(result.fine_max <= 0.018);
-        let original = pipeline::region(&base, result.area);
-        for (i, p) in result.pixels.pixels.iter().enumerate() {
-            let x = i % result.area.width as usize + result.area.x as usize;
-            let y = i / result.area.width as usize + result.area.y as usize;
-            if x > 108 || y.abs_diff(70) > 32 {
-                assert_eq!(p, &original.pixels[i]);
-            }
+        let info = source(&data);
+        let image = read_rgb(&data, &info, false).unwrap();
+        assert_eq!(image.dimensions(), (2, 3));
+        for (pixel, value) in image.pixels().zip([128, 0, 255, 1, 255, 127]) {
+            assert_eq!(pixel.0, [value; 3]);
         }
+        assert!(read_rgb(&data, &info, true).is_err());
+    }
+
+    #[test]
+    fn jpeg_container_checks_use_markers_only() {
+        let mut data = vec![];
+        image::codecs::jpeg::JpegEncoder::new(&mut data)
+            .write_image(&[128; 18], 3, 2, ExtendedColorType::Rgb8)
+            .unwrap();
+        data.splice(2..2, [0xff, 0xfe, 0, 6, b'M', b'P', b'F', 0]);
+        let info = source(&data);
+        assert_eq!(read_rgb(&data, &info, false).unwrap().dimensions(), (3, 2));
+        data[3] = 0xe2;
+        let mut file = tempfile::tempfile_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        std::io::Write::write_all(&mut file, &data).unwrap();
+        assert!(color::decode(&mut file).is_err());
+    }
+
+    #[test]
+    fn cicp_primaries_and_transfer_control_refinement() {
+        for (primaries, transfer, srgb) in [(1, 13, true), (12, 13, false), (1, 8, false)] {
+            let mut data = vec![];
+            {
+                let mut encoder = png::Encoder::new(&mut data, 1, 1);
+                encoder.set_color(png::ColorType::Rgb);
+                let mut writer = encoder.write_header().unwrap();
+                writer
+                    .write_chunk(
+                        png::chunk::ChunkType(*b"cICP"),
+                        &[primaries, transfer, 0, 1],
+                    )
+                    .unwrap();
+                writer.write_image_data(&[160, 64, 32]).unwrap();
+            }
+            let info = source(&data);
+            assert_eq!(read_rgb(&data, &info, true).is_ok(), srgb);
+            let original = read_rgb(&data, &info, false).unwrap();
+            assert_eq!(original[(0, 0)].0 == [160, 64, 32], srgb);
+        }
+    }
+
+    #[test]
+    fn linear_icc_named_srgb_is_not_encoded_srgb() {
+        use lcms2::{Locale, MLU, Tag, TagSignature};
+        let mut profile = color::nclx_profile(1, 8).unwrap().unwrap();
+        let mut description = MLU::new(1);
+        assert!(description.set_text_ascii("Linear sRGB", Locale::new("en_US")));
+        assert!(profile.write_tag(TagSignature::ProfileDescriptionTag, Tag::MLU(&description)));
+        let data = png(
+            &[128; 18],
+            ExtendedColorType::Rgb8,
+            1,
+            Some(profile.icc().unwrap()),
+        );
+        let info = source(&data);
+        assert!(read_rgb(&data, &info, true).is_err());
+        assert_eq!(read_rgb(&data, &info, false).unwrap()[(0, 0)].0, [188; 3]);
+    }
+
+    #[test]
+    fn sparse_changes_preserve_working_pixels_inside_the_patch() {
+        let original = [0.123, 0.234, 0.345, 1.];
+        let mut image = Raster {
+            width: 4,
+            height: 2,
+            pixels: vec![original; 8],
+        };
+        let before = RgbImage::new(4, 2);
+        assert_eq!(apply_changes(&mut image, &before, &before), (None, 0));
+        let mut out = before.clone();
+        out[(1, 0)] = image::Rgb([255, 0, 0]);
+        out[(3, 1)] = image::Rgb([0, 255, 0]);
+        let (area, count) = apply_changes(&mut image, &before, &out);
+        assert_eq!(count, 2);
         assert_eq!(
-            run(&guide, &guide, PatchTransform::IDENTITY, face, Some(&mesh))
-                .unwrap()
-                .changed,
-            0
+            area,
+            Some(PixelRegion {
+                x: 1,
+                y: 0,
+                width: 3,
+                height: 2
+            })
         );
-
-        for p in &mut mesh.anchors[3..] {
-            p.confidence = 1.;
-        }
-        let mut one_eye = base.clone();
-        for (i, p) in one_eye.pixels.iter_mut().enumerate() {
-            if i % 240 >= 120 {
-                *p = guide.pixels[i];
-            }
-        }
-        let tight = PixelRegion {
-            y: 69,
-            height: 90,
-            ..face
-        };
-        let result = run(
-            &guide,
-            &one_eye,
-            PatchTransform::IDENTITY,
-            tight,
-            Some(&mesh),
-        )
-        .unwrap();
-        assert!(matches!(
-            result.regions[0].status,
-            PortraitStatus::Corrected
-        ));
-        assert!(matches!(result.regions[1].status, PortraitStatus::Aligned));
-        let original = pipeline::region(&one_eye, result.area);
-        let above = ((tight.y - result.area.y) * result.area.width) as usize;
-        assert!(above > 0);
-        assert_eq!(original.pixels[..above], result.pixels.pixels[..above]);
-    }
-
-    #[test]
-    fn frame_anchors_cover_both_edges_with_complete_patches() {
-        for (width, height, span, margin) in [(640, 360, 120., 14.), (32, 32, 64., 7.)] {
-            let grid = Grid {
-                width,
-                height,
-                span,
-            };
-            let anchors = grid.frame_anchors();
-            let last = [width as f64 - 1. - margin, height as f64 - 1. - margin];
-            for x in [margin, last[0]] {
-                for y in [margin, last[1]] {
-                    assert!(anchors.iter().any(|p| p.point == [x, y]));
-                }
-            }
-            assert!(
-                anchors
-                    .iter()
-                    .all(|p| (margin..=last[0]).contains(&p.point[0])
-                        && (margin..=last[1]).contains(&p.point[1]))
-            );
+        for (i, pixel) in image.pixels.iter().enumerate() {
+            assert_eq!(*pixel != original, matches!(i, 1 | 7));
         }
     }
 
     #[test]
-    fn repeated_landmarks_are_one_match_per_grid_location() {
-        let grid = Grid {
-            width: 100,
-            height: 100,
-            span: 160.,
-        };
-        let image: Vec<_> = (0..grid.count()).map(|i| ((i * 37) % 97) as f32).collect();
-        let anchors = [50., 50., 50.1].map(|x| Anchor {
-            point: [x, 50.],
-            target: [x, 50.],
-            group: 0,
-            confidence: 1.,
-        });
-        let support = grid.support(Some(&anchors), &image, &image);
-        assert_eq!(support.regions[0].matched, 1);
-        assert!(matches!(
-            support.regions[0].status,
-            PortraitStatus::InsufficientEvidence
-        ));
-        assert!(support.structure.iter().all(|&w| w == 0.));
+    fn normalized_grayscale_original_and_opaque_srgb_candidate() {
+        let original = png(&[1, 2, 3, 4, 5, 6], ExtendedColorType::L8, 6, None);
+        let gray = read_rgb(&original, &source(&original), false).unwrap();
+        assert_eq!(gray.dimensions(), (2, 3));
+        assert_eq!(gray[(0, 0)].0, [4; 3]);
+        assert_eq!(gray[(1, 2)].0, [3; 3]);
+        let rgb = png(
+            &[255; 24],
+            ExtendedColorType::Rgba8,
+            1,
+            Some(color::srgb_profile().unwrap()),
+        );
+        let info = source(&rgb);
+        assert_eq!(read_rgb(&rgb, &info, true).unwrap().as_raw(), &[255; 18]);
+        for data in [
+            png(&[88; 24], ExtendedColorType::Rgba8, 1, None),
+            png(&[255; 18], ExtendedColorType::Rgb8, 6, None),
+            png(&[255; 36], ExtendedColorType::Rgb16, 1, None),
+            png(
+                &[0; 18],
+                ExtendedColorType::Rgb8,
+                1,
+                Some(crate::ExportProfile::DisplayP3.icc().unwrap()),
+            ),
+            vec![0; 8],
+        ] {
+            assert!(read_rgb(&data, &info, true).is_err());
+        }
     }
 }

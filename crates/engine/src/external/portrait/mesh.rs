@@ -1,6 +1,10 @@
 use super::{PortraitLandmarks, XY, invalid};
 use crate::external::alignment::distance;
-use crate::{PatchTransform, PixelRegion, Result, color::Raster, vision::PortraitDetector};
+use crate::{
+    PatchTransform, PixelRegion, Result,
+    color::{self, Raster},
+    vision::PortraitDetector,
+};
 
 const LEFT: &[usize] = &[
     33, 160, 159, 158, 133, 153, 145, 144, 468, 469, 470, 471, 472,
@@ -26,52 +30,7 @@ const FOLDS: &[usize] = &[
     122, 351, 193, 417, 205, 425, 206, 426, 92, 322, 207, 427, 187, 411, 50, 280, 117, 346, 36, 266,
 ];
 
-pub(super) struct Region {
-    pub name: &'static str,
-    pub(super) indices: &'static [usize],
-    pub radius: f32,
-    pub weight: f32,
-    pub focus: f32,
-}
-
-const fn region(
-    name: &'static str,
-    indices: &'static [usize],
-    radius: f32,
-    weight: f32,
-    focus: f32,
-) -> Region {
-    Region {
-        name,
-        indices,
-        radius,
-        weight,
-        focus,
-    }
-}
-
-pub(super) const REGIONS: [Region; 7] = [
-    region("left_eye", LEFT, 0.20, 0.96, 0.14),
-    region("right_eye", RIGHT, 0.20, 0.96, 0.14),
-    region("lips", LIPS, 0.20, 0.96, 0.14),
-    region("jaw", JAW, 0.16, 0.38, 0.),
-    region("brows", BROWS, 0.18, 0.66, 0.),
-    region("nose", NOSE, 0.215, 0.93, 0.15),
-    region("folds", FOLDS, 0.245, 0.70, 0.),
-];
-
-pub(super) struct Anchor {
-    pub point: XY,
-    pub target: XY,
-    pub confidence: f32,
-    pub group: usize,
-}
-
-pub(super) struct Mesh {
-    pub anchors: Vec<Anchor>,
-    pub span: f64,
-    pub detections: [usize; 2],
-}
+const GROUPS: [&[usize]; 7] = [LEFT, RIGHT, LIPS, JAW, BROWS, NOSE, FOLDS];
 
 struct Sample {
     point: XY,
@@ -104,13 +63,14 @@ fn detect(
     detector: &PortraitDetector,
     raster: &Raster,
     transform: PatchTransform,
-) -> Result<(Vec<Sample>, usize)> {
+) -> Result<Vec<Sample>> {
     let dir = tempfile::tempdir()?;
 
     let rgb = image::RgbImage::from_fn(raster.width, raster.height, |x, y| {
+        let [r, g, b, _] = raster.pixels[(y * raster.width + x) as usize];
         image::Rgb(
-            super::refine::rgb(raster.pixels[(y * raster.width + x) as usize])
-                .map(|v| v.round() as u8),
+            color::rec2020_to_srgb_linear([r, g, b])
+                .map(|v| (255. * color::linear_to_srgb(v)).round() as u8),
         )
     });
     let mut samples = vec![];
@@ -140,10 +100,10 @@ fn detect(
                 .collect(),
         );
     }
-    Ok((consensus(&samples)?, samples.len()))
+    consensus(&samples)
 }
 
-pub(super) fn bounds(points: impl Iterator<Item = XY>, pad: f64, w: u32, h: u32) -> PixelRegion {
+fn bounds(points: impl Iterator<Item = XY>, pad: f64, w: u32, h: u32) -> PixelRegion {
     let (mut x, mut y, mut right, mut bottom) = (w, h, 0, 0);
     for [u, v] in points {
         x = x.min((u - pad).floor() as u32);
@@ -159,123 +119,59 @@ pub(super) fn bounds(points: impl Iterator<Item = XY>, pad: f64, w: u32, h: u32)
     }
 }
 
-impl Mesh {
-    pub fn automatic(
-        detector: &PortraitDetector,
-        reference: &Raster,
-        master: &Raster,
-        matrix: PatchTransform,
-    ) -> Result<Self> {
-        let (a, n) = detect(detector, reference, matrix.inverse())?;
-        let (b, m) = detect(detector, master, PatchTransform::IDENTITY)?;
-        let span = distance(a[33].point, a[263].point);
-        if span < 1.
-            || !(0.7..1.35).contains(&(distance(b[33].point, b[263].point) / span))
-            || [33, 263, 1].iter().any(|&i| {
-                distance(a[i].point, b[i].point) > 0.25 * span
-                    || a[i].variance + b[i].variance > (0.09 * span).powi(2)
-            })
-        {
-            return Err(invalid(
-                "face positions, scale or pose disagree; check portrait alignment",
-            ));
-        }
-        let mut anchors = Vec::new();
-        for (group, region) in REGIONS.iter().enumerate() {
-            for &id in region.indices {
+pub(super) fn automatic(
+    detector: &PortraitDetector,
+    reference: &Raster,
+    master: &Raster,
+    matrix: PatchTransform,
+    place: PixelRegion,
+) -> Result<(PixelRegion, PortraitLandmarks)> {
+    let a = detect(detector, reference, matrix.inverse())?;
+    let b = detect(detector, master, PatchTransform::IDENTITY)?;
+    let span = distance(a[33].point, a[263].point);
+    if span < 1.
+        || !(0.7..1.35).contains(&(distance(b[33].point, b[263].point) / span))
+        || [33, 263, 1].iter().any(|&i| {
+            distance(a[i].point, b[i].point) > 0.25 * span
+                || a[i].variance + b[i].variance > (0.09 * span).powi(2)
+        })
+    {
+        return Err(invalid(
+            "face positions, scale or pose disagree; check portrait alignment",
+        ));
+    }
+    let mapped = |&id: &usize| matrix.map(a[id].point);
+    let face = bounds(
+        GROUPS.iter().flat_map(|group| group.iter()).map(mapped),
+        0.32 * span * matrix.matrix[0][0].hypot(matrix.matrix[1][0]),
+        place.width,
+        place.height,
+    );
+    let points = |group: &[usize]| {
+        group
+            .iter()
+            .filter(|&&id| {
                 let (p, q) = (&a[id], &b[id]);
                 let variance = (p.variance + q.variance) / (0.033 * span).powi(2);
-                let confidence = if variance.is_finite() && distance(p.point, q.point) < 0.14 * span
-                {
-                    (-variance).exp() as f32
-                } else {
-                    0.
-                };
-                anchors.push(Anchor {
-                    point: p.point,
-                    target: q.point,
-                    confidence,
-                    group,
-                });
-            }
-        }
-        Ok(Self {
-            anchors,
-            span,
-            detections: [n, m],
-        })
-    }
-
-    pub fn source_points(
-        &self,
-        matrix: PatchTransform,
-        place: PixelRegion,
-    ) -> (PixelRegion, PortraitLandmarks) {
-        let points = |group| {
-            self.anchors
-                .iter()
-                .filter(move |p| p.group == group && p.confidence > 0.1)
-                .map(|a| matrix.map(a.point))
-                .filter(|&[x, y]| {
-                    (0.0..place.width as f64).contains(&x)
-                        && (0.0..place.height as f64).contains(&y)
-                })
-                .collect::<Vec<_>>()
-        };
-        let face = bounds(
-            self.anchors.iter().map(|a| matrix.map(a.point)),
-            0.32 * self.span * matrix.matrix[0][0].hypot(matrix.matrix[1][0]),
-            place.width,
-            place.height,
-        );
-        (
-            face,
-            PortraitLandmarks::Manual {
-                left_eye: points(0),
-                right_eye: points(1),
-                lips: points(2),
-                jaw: points(3),
-            },
-        )
-    }
-
-    pub fn from_points(groups: &[Vec<XY>; 4], matrix: PatchTransform) -> Option<Self> {
-        if groups[..2].iter().any(|eye| eye.len() < 2) {
-            return None;
-        }
-        let native = matrix.inverse();
-        let span = groups[0]
-            .iter()
-            .flat_map(|a| {
-                groups[1]
-                    .iter()
-                    .map(move |b| distance(native.map(*a), native.map(*b)))
+                variance.is_finite()
+                    && distance(p.point, q.point) < 0.14 * span
+                    && (-variance).exp() as f32 > 0.1
             })
-            .fold(0., f64::max);
-        if span < 1. {
-            return None;
-        }
-        let anchors = groups
-            .iter()
-            .enumerate()
-            .flat_map(|(group, points)| {
-                points.iter().map(move |p| {
-                    let point = native.map(*p);
-                    Anchor {
-                        point,
-                        target: point,
-                        group,
-                        confidence: 1.,
-                    }
-                })
+            .map(mapped)
+            .filter(|&[x, y]| {
+                (0.0..place.width as f64).contains(&x) && (0.0..place.height as f64).contains(&y)
             })
-            .collect();
-        Some(Self {
-            anchors,
-            span,
-            detections: [0; 2],
-        })
-    }
+            .collect()
+    };
+    Ok((
+        face,
+        PortraitLandmarks::Manual {
+            left_eye: points(LEFT),
+            right_eye: points(RIGHT),
+            lips: points(LIPS),
+            jaw: points(JAW),
+        },
+    ))
 }
 
 #[cfg(test)]

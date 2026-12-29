@@ -121,6 +121,9 @@ def main():
             shutil.copy2(ROOT / name, staging / name)
         collect_licenses(metadata["packages"], staging / "licenses")
         collect_licenses(worker_metadata["packages"], staging / "licenses")
+        if system == "macos-arm64":
+            kernels = ROOT / "target/mini-v4/install"
+            shutil.copytree(kernels / "share/licenses/opencv4", staging / "licenses/opencv4")
         for flavor in (system, f"{system}-homebrew") if system == "macos-arm64" else (system,):
             if flavor.endswith("-homebrew"):
                 copy_support_files(tracked.difference(SUPPORT_FILES), staging)

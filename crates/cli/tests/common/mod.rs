@@ -271,3 +271,19 @@ pub fn set_asset(project: &Path, asset: &str, value: Option<Value>) -> Option<Va
     json_file(project, document);
     original
 }
+
+#[cfg(target_os = "macos")]
+pub fn mini_review(project: &Path, request: &Path, status: i32) -> Value {
+    let mut output = command(project)
+        .args(["external", "portrait", as_path(request)])
+        .bounded_output()
+        .unwrap();
+    output.stderr = String::from_utf8_lossy(&output.stderr)
+        .split_inclusive('\n')
+        .filter(|line| {
+            !line.contains("] FBBA: creating VNFaceBBoxAligner from VNFaceDetectorRevision")
+        })
+        .collect::<String>()
+        .into_bytes();
+    decode(output, status)
+}

@@ -111,11 +111,10 @@ pub(crate) fn stage_png(
     };
     export::encode(
         raster,
-        OutputFormat::Png,
+        &export::Encoding::new(OutputFormat::Png, &options)?,
         90,
         &options,
         &Metadata::default(),
-        &options.profile.icc()?,
         staged.as_file_mut(),
     )?;
     Ok(staged)

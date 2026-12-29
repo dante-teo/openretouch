@@ -3,11 +3,10 @@
 ## Unit and integration tests
 
 Use stable Rust (including rustfmt and Clippy) and Python 3.12 on Linux
-x86-64 or Apple Silicon. On macOS, Cargo also builds the portrait kernel
-with a C++17 compiler from Xcode or the Command Line Tools. Core tests run
-without ImageMagick or FaceMesh. From the checkout root:
+x86-64 or Apple Silicon. On macOS install CMake and the Apple Command Line Tools. The first command builds static OpenCV 4.11.0 libraries in `target/mini-v4/install` using verified source. It is a no-op on Linux. Rerun it after removing that directory. Cargo compiles the Objective-C++20 kernel and embeds the checkpoint. No developer tools or external weights are needed at runtime.
 
 ```bash
+bash spikes/build-refine.sh
 python3.12 -m venv target/test-env
 source target/test-env/bin/activate
 python3 -m pip install -r spikes/benchmark/requirements.txt
@@ -54,8 +53,9 @@ bash spikes/test.sh e2e --list
 owns ignored Rust tests (render, filesystem and native processes) and Python
 classes marked `integration = True`; E2E owns the six `--features e2e` CLI
 workflow targets. Focus with `-- --ignored --exact` or `--features e2e --test
-TARGET NAME -- --exact` respectively. Linux runs all six; macOS repeats only project and render
-workflows for native workers, cache and publication. Both run integration
+TARGET NAME -- --exact` respectively. Linux runs all six. The macOS job runs project and render workflows,
+[Mini V4 checks](#verify-mini-v4) and the two `refine_` CLI workflows.
+Both platforms run integration
 (including pidfd vs kqueue process handling) and smoke-test private archives without
 publishing. Linux runs the portable example checker (jq); macOS adds jq and
 ImageMagick 7 workflows and tests only the analysis binary with a pinned
@@ -205,41 +205,23 @@ cargo test --locked -p openretouch --features e2e -- --test-threads=4
 
 ### Portrait matching and project compatibility
 
-[Portrait review](portrait-restoration.md) saves evidence before acceptance.
-The grid, match-count and crop-fade rules below apply to default and
-supplied landmarks. [Two-pass refinement](#verify-two-pass-portrait-refinement)
-has its own sampling rules. All paths share the project compatibility and
-acceptance requirements.
+[Portrait review](portrait-restoration.md) saves the candidate and sheet before acceptance. The point workflows use the regional stroke matcher. Preserve regional sources and manual point coordinates when changing it. Saved raster corrections remain editable after migration. The original candidate is always the initial revision.
 
-- Resample the source and candidate to the same panel dimensions before
-  comparing edges. Different filtering paths can create a false displacement
-  on identical inputs. For identity refinement, map both inputs to a common
-  grid with 160 samples between the outer eye corners. The deformation and
-  residual use this grid. Take the final bicubic sample from the native
-  candidate. Limiting adjacent displacement differences to 0.48 along each
-  axis bounds the norm of the bilinear field derivative by 0.48 × √2, below
-  one. Sparse stroke proposals continue to use the original crop and native
-  candidate coordinates.
-- Count distinct reference and candidate grid locations per region before
-  accumulating motion. Duplicates remain in the attempted count. Require
-  two matches covering at least one third of the attempts.
-- Map native pixel centers through the reviewed transform into placement
-  coordinates before applying the crop. Fade inward over 3% of the eye span.
-  The stored patch rectangle can extend beyond the crop. Verify zero changes
-  outside the crop on a tight selection with non-unit scaling.
-- Mark a supported region `corrected` only if the accepted proposal changes
-  a pixel in its support. Keep the other eye `aligned` when only one eye
-  changes. If the proposal is discarded, no region should report a correction.
 - A retained candidate original or a saved portrait review requires at least
   project format 2. Version 1 writers can silently discard those assets on save.
   Keep [the version check](../crates/engine/src/project_file.rs) in sync with
   [the external asset list](../crates/engine/src/external/mod.rs). Check
   `.result.data.schema_version` from `project info`. The top-level
   `.schema_version` describes the CLI response protocol.
-- A refined review requires format 4. Include the reviewed float raster in
-  the preparation's asset list. Accept it as a native external patch with
-  transparent pixels outside the correction. Older stroke reviews keep their
-  original representation and require no model for replay.
+- A raster review without a Mini V4 status uses format 4. Saving a Mini V4
+  review requires format 5, even when no pixels changed. Earlier readers
+  require two measurements that Mini V4 does not produce. A project with
+  both kinds of review uses format 5.
+  Store a float raster only for the changed rectangle. Acceptance turns that
+  raster into a native patch with transparent pixels outside the correction.
+  If no pixels changed, acceptance keeps the initial revision. Both paths
+  record the accepted revision for native RGB8 PNG export. Older stroke
+  reviews keep their original representation and require no model for replay.
 - Acceptance creates a separate photo. Its initial revision must still render
   after the external file is removed. Compare lossless exports of the initial
   and accepted revisions to check pixels outside the warp.
@@ -251,75 +233,48 @@ acceptance requirements.
   Landmark match counts describe the reviewed primary candidate. Compute
   actual selection weights after protection, opacity, alpha and later overrides.
 
-**Frame refinement (`refine`).** Keep [frame sampling](../crates/engine/src/external/portrait/refine.rs) independent of facial landmarks. Use the [correlation patch radius](../crates/engine/src/external/portrait/flow.rs) as the margin at both ends of each axis. The 640×360 and 32×32 cases check that all four corner patches fit. Require two distinct matches across the frame. Sparse texture elsewhere should not disqualify a local match.
+### Verify Mini V4
 
-The optional `face` crop controls the review sheet only. The CLI regression checks a cropped preview, rejection of an out-of-bounds rectangle and the accepted export. Both opposite corners must be corrected even when only one is visible in the preview. The flat center must stay unchanged.
+See the [Mini V4 validation report](mini-v4-validation.md) for parity, timings and backend selection.
 
-For a focused check, run these synthetic cases without models or personal photos.
+The [engine bridge](../crates/engine/src/external/portrait/refine.rs) verifies the original and candidate. The [native pipeline](../crates/engine/src/external/portrait/mini/inference.hpp) uses Apple Vision on the original, calibration, backward flow, registration and local deformation checks. Only the candidate supplies final RGB samples. The contour head applies equal bounded channel increments. Eyelids use separately checked upper and lower sampling grids. The kernel verifies the face mask before publishing pixels. Processing requires a Mac with graphics access. Other platforms can reopen reviewed corrections.
+
+#### Local checks without private photos
+
+The fast Mac suite includes the Rust input and checkpoint tests and `bash spikes/test-mini.sh`. The native test checks convolution outputs, concurrent calls, alignment rejection and mask containment on synthetic images. The [macOS regression job](../.github/workflows/regression.yml) also exercises the CLI with a missing face and incompatible framing. To run just the portrait checks after [build setup](#unit-and-integration-tests), use the following commands in Bash.
 
 ```bash
-cargo test --locked -p openretouch-engine --lib external::portrait
-cargo test --locked -p openretouch --features e2e --test retouch_workflows -- --exact \
-  refine_aligns_opposite_corners_without_a_face \
-  identical_large_portraits_keep_their_contours \
-  portrait_review_preserves_native_candidate_and_undo \
-  portrait_refinement_reopens_the_reviewed_asset_and_rejects_tampering \
-  regional_sources_preserve_protections_and_report_actual_landmark_mix
+(
+  set -e
+  export CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2 RAYON_NUM_THREADS=2
+  export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1
+  bash spikes/test-mini.sh
+  cargo test --locked -p openretouch-engine --lib -- external::portrait::refine mixed_portrait_reviews
+  cargo test --locked -p openretouch --features e2e --test retouch_workflows -- refine_
+)
 ```
 
-### Verify two-pass portrait refinement
+#### Private release comparison
 
-The macOS `face_mesh` path uses the full candidate grid. Preserve these boundaries
-when changing [the engine](../crates/engine/src/external/portrait/custom.rs).
+Use one directory per case under an ignored local directory. For example, `target/private-pairs/S18/` should contain the following files.
 
-1. Reject any nonopaque guide or candidate pixel before the RGB worker runs.
-   Verify the completed temporary files against the preparation’s source hash
-   and the retained candidate’s hash. A same-length substitution can pass a
-   size check. Keep the model-free transparency and substitution tests above.
-2. [The worker](../crates/engine/src/external/portrait/refine/landmarks.py)
-   orients and converts both inputs to 8-bit sRGB **before** resizing.
-   FaceMesh measures each frame at 1×, 0.78× and 1.35×. OpenCV resizes the
-   guide for patch matching. ImageMagick separately resizes it for fusion.
-   The native input has 478 rows of 11 doubles. Each row contains normalized
-   `x, y, sx, sy` for the guide and candidate, then `dx, dy` in candidate
-   pixels and patch reliability.
-3. [Geometry correction](../crates/engine/src/external/portrait/refine/restore.cpp)
-   requires at least 40 stable anchors and rejects local area ratios outside
-   0.5–1.7. Keep both bicubic passes and their separate rounding to 8 bits.
-   [Feature alignment](../crates/engine/src/external/portrait/refine/feature.hpp)
-   changes the second sample. [Expression recovery](../crates/engine/src/external/portrait/refine/expression.hpp)
-   retains the lighting estimate from the first pass. The review crop and
-   regional match counts do not attenuate the correction.
+| File | Role |
+| --- | --- |
+| `original.jpg` | Camera original before enhancement |
+| `imagegen.png` | Unrefined candidate at delivery resolution |
+| `refined.png` | Frozen Python Mini V4 reference for this exact pair |
 
-The synthetic `two_pass_refine_matches_reference_rgb` test checks the RGB
-digest against the reference C++ executable. To check the complete workflow,
-use a Mac with graphics access and the [worker environment](portrait-restoration.md#two-pass-refinement-on-macos).
-The optional [CLI test](../crates/cli/tests/refine_parity.rs) runs separately
-from the daily suites. It selects immediate child folders containing
-`refined.png`. Each must also contain `quality.png` and `imagegen.png`.
-
-From the checkout root, set `PORTRAIT_CASES` to the parent of those folders.
-The test passes `FACE_PYTHON` to the portrait command as
-`OPENRETOUCH_REFINE_PYTHON`. Use a fresh output path for every run.
+The [release test](../crates/cli/tests/refine_parity.rs) selects only directories containing `refined.png`. Check the expected case count before interpreting the result. A passing test can cover a subset. The full validation set contains S01–S26 and G02–G03. Keep inputs, exports and review sheets out of Git.
 
 ```bash
-export PORTRAIT_CASES=/path/to/cases
-mkdir -p target
 run=$(mktemp -d "$PWD/target/refine-check.XXXXXXXX")
-FACE_PYTHON="$HOME/.venvs/openretouch-refine/bin/python" \
-  PORTRAIT_RESULTS="$run/results" \
+PORTRAIT_CASES="$PWD/target/private-pairs" PORTRAIT_RESULTS="$run/results" \
   cargo test --release --locked -p openretouch --features e2e --test refine_parity -- --ignored --nocapture
 ```
 
-Check the case names and count in the log. Each case must report
-`changed=0 max=0 mae=0` for the accepted 8-bit export against the reference.
-These are differing pixels, maximum channel error and mean absolute channel
-error. The test validates each project and keeps `native.png` and `review.json`
-in its result folder. Inspect matching facial crops at 100% when diagnosing
-differences. Keep personal images and review files out of Git.
+Leave the results directory absent so the test can create it. Each case writes `review.json` and `native.png` under `$run/results/CASE_ID/`. The test checks the default export’s dimensions and ICC against the candidate, compares decoded RGB8 samples with the frozen reference and validates the project. S18 also checks that acceptance rejects a tampered correction.
 
-The ten-pair macOS comparison covered 15,723,935 pixels with zero RGB
-differences. The test accepts any nonempty set of complete case folders.
+The test log’s `changed` counts pixels differing from the **frozen reference**. Expect `changed=0 max=0 mae=0`. The review’s `refinement.changed_pixels` counts changes from **ImageGen** and can be positive on a perfect match. The [validation report](mini-v4-validation.md#pixel-and-visual-checks) describes the separate face, eye, mouth and outside-mask comparisons.
 
 ### Patch review and export progress
 

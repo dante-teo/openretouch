@@ -40,6 +40,9 @@ jobs:
           python-version: '3.12'
           cache: pip
           cache-dependency-path: spikes/benchmark/requirements.txt
+      - name: Build pinned portrait kernels
+        if: runner.os == 'macOS'
+        run: bash spikes/build-refine.sh
       - id: rust
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: |
@@ -63,6 +66,11 @@ jobs:
           if [[ $RUNNER_OS == Linux ]]; then
             bash spikes/test.sh e2e
           else
+            bash spikes/test-mini.sh
+            RUST_TEST_THREADS=2 RAYON_NUM_THREADS=2 cargo test --locked -p openretouch-engine \
+              --lib external::portrait::refine
+            RUST_TEST_THREADS=2 RAYON_NUM_THREADS=2 cargo test --locked -p openretouch \
+              --features e2e --test retouch_workflows -- refine_
             # Native cache, competing publication and worker boundaries.
             RUST_TEST_THREADS=2 RAYON_NUM_THREADS=2 cargo test --locked -p openretouch \
               --features e2e --test project_workflows --test render_workflows

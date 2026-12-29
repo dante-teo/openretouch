@@ -243,11 +243,10 @@ pub(super) fn encode(
     let mut file = crate::storage::staging_file(&directory(project, id))?;
     export::encode(
         raster,
-        format,
+        &export::Encoding::new(format, options)?,
         95,
         options,
         metadata,
-        &options.profile.icc()?,
         file.as_file_mut(),
     )?;
     let result = observation(id, name, (raster.width, raster.height), file.as_file_mut())?;

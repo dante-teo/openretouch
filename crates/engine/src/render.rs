@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use uuid::Uuid;
 
 use crate::{
-    color::{self, Raster},
+    color::Raster,
     pipeline::check_size,
     project::{
         hash_path, now, path_text, receipt, revision_in, save_receipt, signature, sync_dir,
@@ -1070,6 +1070,43 @@ impl Project {
         Ok(raster)
     }
 
+    fn portrait_profile(&self, plan: &RenderPlan) -> Result<Option<Vec<u8>>> {
+        let RenderKind::Single {
+            target,
+            roi: None,
+            max_edge: None,
+        } = &plan.kind
+        else {
+            return Ok(None);
+        };
+        if target.bypass_operation.is_some()
+            || plan.format != OutputFormat::Png
+            || plan.options.profile != ExportProfile::Srgb
+            || plan.options.bits == Some(16)
+            || plan.options.needs_resize()
+        {
+            return Ok(None);
+        }
+        let accepted: bool = self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM external_preparations e, json_each(e.record,'$.portraits') p
+            WHERE json_extract(p.value,'$.accepted_photo')=?1
+            AND json_extract(p.value,'$.refinement.accepted_revision')=?2)",
+            params![target.photo_id.to_string(), target.revision_id.to_string()],
+            |row| row.get(0),
+        )?;
+        if !accepted {
+            return Ok(None);
+        }
+        let photo = self.photo(&target.photo_id.to_string())?;
+        use image::ImageDecoder;
+        let mut decoder = image::ImageReader::with_format(
+            io::BufReader::new(self.open_verified_source(&photo)?),
+            image::ImageFormat::Png,
+        )
+        .into_decoder()?;
+        Ok(Some(decoder.icc_profile()?.unwrap_or_default()))
+    }
+
     fn prepare_delivery(
         &self,
         job: &Job,
@@ -1095,18 +1132,12 @@ impl Project {
             .open(&path)?;
         let result = (|| {
             let options = &job.plan.options;
-            let icc = options.profile.icc()?;
-            let profile_name = if options.profile == ExportProfile::Srgb {
-                "sRGB".into()
-            } else {
-                color::profile_description(&color::parse_icc(&icc)?).unwrap_or_else(|| "RGB".into())
+            let encoding = match self.portrait_profile(&job.plan)? {
+                Some(icc) => export::Encoding::portrait(icc),
+                None => export::Encoding::new(job.plan.format, options)?,
             };
-            let bits_per_sample = options.bits(job.plan.format)?;
-            let color_interpretation = if job.plan.format == OutputFormat::Jpeg {
-                format!("embedded {profile_name} ICC; composited over black")
-            } else {
-                format!("embedded {profile_name} ICC; straight alpha")
-            };
+            let color_interpretation = encoding.interpretation(&options.profile)?;
+            let bits_per_sample = encoding.bits();
             let metadata = if options.metadata == MetadataPolicy::Strip {
                 export::Metadata::default()
             } else if let RenderKind::Single { target, .. } = &job.plan.kind {
@@ -1124,11 +1155,10 @@ impl Project {
             crate::render_profile::measure("encode", || {
                 export::encode(
                     raster.as_ref(),
-                    job.plan.format,
+                    &encoding,
                     job.plan.quality,
                     options,
                     &metadata,
-                    &icc,
                     &mut CheckedOutput {
                         project: self,
                         file: &mut file,
@@ -1138,20 +1168,15 @@ impl Project {
             drop(raster);
             self.check_render_cancellation()?;
             crate::render_profile::measure("verify_output", || {
-                export::verify(
-                    &path,
-                    job.plan.format,
-                    (width, height),
-                    bits_per_sample,
-                    &icc,
-                )
+                export::verify(&path, &encoding, (width, height))
             })?;
             if let Some(sampling) = options.jpeg_subsampling {
                 export::verify_subsampling(&path, sampling)?;
             }
             let metadata_fields = metadata.verify(&path)?;
             self.check_render_cancellation()?;
-            let icc_blake3 = Some(blake3::hash(&icc).to_hex().to_string());
+            let icc_blake3 = (!encoding.icc.is_empty())
+                .then(|| blake3::hash(&encoding.icc).to_hex().to_string());
             file.sync_all()?;
             sync_dir(path.parent().expect("staging path is absolute"))?;
             let blake3 = self.hash_render_file(&mut file)?;

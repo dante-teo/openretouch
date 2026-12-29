@@ -1,6 +1,3 @@
-#[cfg(target_os = "macos")]
-mod custom;
-mod flow;
 mod matching;
 mod mesh;
 mod refine;
@@ -39,9 +36,9 @@ pub struct PortraitRequest {
 pub enum PortraitLandmarks {
     #[default]
     Automatic,
-    #[schemars(description = "Full-frame PNG refine with FaceMesh and ImageMagick on macOS.")]
-    FaceMesh,
-    #[schemars(description = "Align local image details across the frame without face detection.")]
+    #[schemars(
+        description = "asdRefine Mini V4 on the original photograph and unrefined candidate (macOS)."
+    )]
     Refine,
     Vision {
         analysis: Uuid,
@@ -93,18 +90,19 @@ pub struct PortraitReview {
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 pub struct PortraitRefinement {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_revision: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     pub area: PixelRegion,
-    #[schemars(
-        description = "Accepted MediaPipe scales on reference and candidate. Both zero for supplied points or frame refinement."
-    )]
     pub detections: [usize; 2],
-    #[schemars(description = "Zero for frame refinement.")]
     pub outer_eye_distance: f64,
-    pub max_fine_fraction: f32,
-    #[schemars(
-        description = "Mean absolute mid-band luminance error before, after geometry and after fusion, on matched feature support."
-    )]
-    pub structure_error: [f32; 3],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_fine_fraction: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structure_error: Option<[f32; 3]>,
     pub changed_pixels: u64,
     pub correction: Option<ExternalAsset>,
 }
@@ -126,7 +124,7 @@ impl PortraitRequest {
             PortraitLandmarks::Refine => {
                 return Err(invalid("frame refinement has no facial regions"));
             }
-            PortraitLandmarks::Automatic | PortraitLandmarks::FaceMesh => {
+            PortraitLandmarks::Automatic => {
                 return Err(invalid("unresolved portrait landmarks"));
             }
             PortraitLandmarks::Manual {
@@ -262,7 +260,15 @@ impl Project {
         mut request: PortraitRequest,
         receipt: Option<&str>,
     ) -> Result<PortraitReview> {
-        let key = project::signature("portrait", &request)?;
+        let frame = matches!(request.landmarks, PortraitLandmarks::Refine);
+        let key = project::signature(
+            if frame {
+                "portrait-mini-v4"
+            } else {
+                "portrait-points-v2"
+            },
+            &request,
+        )?;
         if let Some(saved) = project::receipt(&self.db, receipt, &key)? {
             return Ok(saved);
         }
@@ -272,7 +278,13 @@ impl Project {
             .original
             .as_ref()
             .ok_or_else(|| invalid("import with portrait:true to retain the native file"))?;
-        store::verify(self, prep.id, original)?;
+        if !frame {
+            store::verify(self, prep.id, original)?;
+        } else if original.blake3 != candidate.source_blake3 {
+            return Err(Error::source_modified(
+                "Native candidate hash differs from its import",
+            ));
+        }
         if prep.masks.is_some()
             || candidate.content
                 != (PixelRegion {
@@ -292,8 +304,7 @@ impl Project {
             y: 0,
             ..place
         };
-        let frame = matches!(request.landmarks, PortraitLandmarks::Refine);
-        if frame || matches!(request.landmarks, PortraitLandmarks::FaceMesh) {
+        if frame {
             if !matches!(
                 request.mode,
                 AlignmentMode::Automatic | AlignmentMode::Original
@@ -336,31 +347,12 @@ impl Project {
             },
         );
         let mut image = store::pixels(self, prep.id, &candidate.asset)?;
-        let (detected, rendered): (_, Option<refine::Refinement>) = match request.landmarks {
-            PortraitLandmarks::Automatic => {
-                let detector = crate::vision::PortraitDetector::locate(self)?;
-                let mesh = mesh::Mesh::automatic(&detector, &reference, &image, matrix)?;
-                (Some(mesh), None)
-            }
-            #[cfg(target_os = "macos")]
-            PortraitLandmarks::FaceMesh => {
-                let (mesh, result) = custom::run(self, &prep, original, &reference, &image)?;
-                (Some(mesh), Some(result))
-            }
-            #[cfg(not(target_os = "macos"))]
-            PortraitLandmarks::FaceMesh => {
-                return Err(invalid(
-                    "face_mesh requires macOS with the ColorSync sRGB profile",
-                ));
-            }
-            PortraitLandmarks::Refine => {
-                request.face.get_or_insert(full_frame);
-                (None, None)
-            }
-            PortraitLandmarks::Manual { .. } | PortraitLandmarks::Vision { .. } => (None, None),
-        };
-        if let Some(detected) = &detected {
-            let (face, landmarks) = detected.source_points(matrix, place);
+        let automatic = matches!(request.landmarks, PortraitLandmarks::Automatic);
+        if frame {
+            request.face.get_or_insert(full_frame);
+        } else if automatic {
+            let detector = crate::vision::PortraitDetector::locate(self)?;
+            let (face, landmarks) = mesh::automatic(&detector, &reference, &image, matrix, place)?;
             if let Some(crop) = request.face
                 && !Rect::from(face).fits(Rect::from(crop))
             {
@@ -375,7 +367,7 @@ impl Project {
             .face
             .ok_or_else(|| invalid("provide a face crop with explicit landmarks"))?;
         let short = face.width.min(face.height);
-        let manual_crop = !frame && detected.is_none();
+        let manual_crop = !frame && !automatic;
         if !Rect::from(face).fits(Rect::image(place.width, place.height)) {
             return Err(invalid("use a nonempty review crop within the placement"));
         }
@@ -386,14 +378,13 @@ impl Project {
                 "use a face crop of at least 112 by 48 pixels within the placement",
             ));
         }
-        let (groups, mesh) = if frame {
-            (Default::default(), None)
+        let groups = if frame {
+            Default::default()
         } else {
-            let groups = request.points(self, &prep, place)?;
-            let mesh = detected.or_else(|| mesh::Mesh::from_points(&groups, matrix));
-            (groups, mesh)
+            request.points(self, &prep, place)?
         };
         let source = pipeline::region(&reference, face);
+        drop(reference);
         let scale = (candidate.content.width as f64 / place.width as f64)
             .max(1.)
             .min(720. / face.width.max(face.height) as f64);
@@ -406,36 +397,23 @@ impl Project {
         let before = transform::resample(image.clone(), view, w, h)?;
         let source = transform::resample(source, zoom, w, h)?;
         let id = Uuid::new_v4();
-        let (regions, refinement) = if qualified && (frame || mesh.is_some()) {
-            let result = match rendered {
-                Some(result) => result,
-                None => {
-                    let correction_area = if frame { full_frame } else { face };
-                    refine::run(&reference, &image, matrix, correction_area, mesh.as_ref())?
-                }
-            };
-            let correction = if result.changed > 0 {
-                pipeline::blit(&mut image, &result.pixels, result.area.x, result.area.y);
-                Some(store::raster_file(
-                    self,
-                    prep.id,
-                    &format!("portrait-{id}.rgba32f"),
-                    &result.pixels,
-                )?)
-            } else {
-                None
-            };
+        let (regions, refinement) = if frame {
+            let result = refine::run(self, &prep, candidate, &mut image, id)?;
             (
-                result.regions,
-                Some(PortraitRefinement {
-                    area: result.area,
-                    detections: mesh.as_ref().map_or([0, 0], |m| m.detections),
-                    outer_eye_distance: mesh.as_ref().map_or(0., |m| m.span),
-                    max_fine_fraction: result.fine_max,
-                    structure_error: result.error,
-                    changed_pixels: result.changed,
-                    correction,
-                }),
+                vec![PortraitRegion {
+                    region: "face".into(),
+                    attempted: 1,
+                    matched: usize::from(result.reason.is_none()),
+                    status: if result.changed_pixels > 0 {
+                        PortraitStatus::Corrected
+                    } else if result.reason.is_some() {
+                        PortraitStatus::InsufficientEvidence
+                    } else {
+                        PortraitStatus::Aligned
+                    },
+                    strokes: vec![],
+                }],
+                Some(result),
             )
         } else {
             let regions = matching::regions(&source, &before, face, panel, view, groups, qualified);
@@ -461,7 +439,7 @@ impl Project {
             }
             (regions, None)
         };
-        drop(reference);
+
         let after = transform::resample(image, view, w, h)?;
         let sheet = review_sheet(source, before, after, &regions)?;
         let sheet = store::encode(
@@ -485,7 +463,10 @@ impl Project {
             refinement,
             sheet,
             review_notes: if frame {
-                vec!["Inspect local alignment across the frame before accepting.".into()]
+                vec![
+                    "Check identity, eyes, lips and expression against the original photograph."
+                        .into(),
+                ]
             } else {
                 vec![
                     "Check pose, expression, occlusions and the face outline before accepting."
@@ -549,24 +530,40 @@ impl Project {
             }
             project::insert_photo(tx, &photo)?;
             let mut revision = project::revision_in(tx, photo.id, photo.initial_revision)?;
-            let adjustment = if let Some(result) = &review.refinement {
-                store::portrait_patch(self, tx, &photo, &revision, preparation, result)?
-            } else {
-                correction(&review.regions)?
-                    .ok_or_else(|| invalid("no supported correction to accept"))?
+            let adjustment = match &review.refinement {
+                Some(r) if r.status.is_some() && r.changed_pixels == 0 => None,
+                Some(r) => Some(store::portrait_patch(
+                    self,
+                    tx,
+                    &photo,
+                    &revision,
+                    preparation,
+                    r,
+                )?),
+                None => Some(
+                    correction(&review.regions)?
+                        .ok_or_else(|| invalid("no supported correction to accept"))?,
+                ),
             };
-            project::prepare_edit(
-                tx,
-                &photo,
-                &mut revision,
-                Edit::Add {
-                    adjustment,
-                    strength: 1.,
-                    index: None,
-                },
-            )?;
-            photo.current_revision = project::commit_revision(tx, revision)?.id;
+            if let Some(adjustment) = adjustment {
+                project::prepare_edit(
+                    tx,
+                    &photo,
+                    &mut revision,
+                    Edit::Add {
+                        adjustment,
+                        strength: 1.,
+                        index: None,
+                    },
+                )?;
+                photo.current_revision = project::commit_revision(tx, revision)?.id;
+            }
             review.accepted_photo = Some(photo.id);
+            if let Some(r) = &mut review.refinement
+                && r.status.is_some()
+            {
+                r.accepted_revision = Some(photo.current_revision);
+            }
             store::save(tx, &prep)?;
             Ok(photo)
         })

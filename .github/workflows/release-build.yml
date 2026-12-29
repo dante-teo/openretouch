@@ -24,6 +24,9 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+      - name: Build pinned portrait kernels
+        if: runner.os == 'macOS'
+        run: bash spikes/build-refine.sh
       - id: rust
         run: |
           rustup default stable

@@ -81,11 +81,12 @@ Standalone archives are available for **Apple Silicon** and **Linux x86-64**. Ex
 <details>
 <summary>Build from source</summary>
 
-Install stable Rust and Cargo. On macOS, install the Apple Command Line Tools. Cargo installs the CLI into its bin directory, normally `~/.cargo/bin`.
+Install stable Rust and Cargo. On macOS, install the Apple Command Line Tools and CMake. The build script fetches and verifies the pinned OpenCV source once on macOS. Cargo installs the CLI into its bin directory, normally `~/.cargo/bin`.
 
 ```sh
 git clone https://github.com/dante-teo/openretouch.git
 cd openretouch
+bash spikes/build-refine.sh
 cargo install --path crates/cli --locked
 openretouch doctor
 ```
@@ -114,17 +115,13 @@ Imports reference your originals by default. Use `import --copy` to embed a copy
 
 ### Correct a generated portrait
 
-If a generated portrait changes the eyes, nose or smile, [automatically align facial features and preview expression corrections](docs/portrait-restoration.md). Acceptance creates a separate photo at the generated image’s native size. You can undo the correction and keep working on either photo.
+On macOS, use [asdRefine Mini V4](docs/portrait-restoration.md#frame-refinement) when a generated portrait changes the eyes or smile. Prepare the full original photo at stage 0, import the unrefined ImageGen PNG with `"portrait":true`, and set `"landmarks":{"type":"refine"}`. Refine runs offline with Apple Vision and embedded weights. It needs neither a Quality intermediate nor a MediaPipe installation.
 
-To keep the original expression, [choose a source for each region](docs/portrait-restoration.md#use-different-sources-for-the-eyes-mouth-and-skin). You can [try several Quality strengths with one inference](examples/upscale.md#compare-strengths) and use the chosen export for the eyes and mouth while keeping skin and hair from the generated candidate.
+[Review the correction](docs/portrait-restoration.md#3-review-the-proposed-correction) before accepting it. Acceptance creates a separate photo at the candidate’s native resolution. If the result is `unchanged`, the review explains why and acceptance keeps the candidate as supplied.
 
-Default automatic detection needs Apple Silicon and the [MediaPipe files](docs/portrait-restoration.md#default-automatic-detection). You can also [supply points manually](docs/portrait-restoration.md#supply-measurements-when-needed) without a model.
+To [choose a source for each region](docs/portrait-restoration.md#use-different-sources-for-the-eyes-mouth-and-skin), use the separate point workflow. Omitting `landmarks` selects [automatic detection](docs/portrait-restoration.md#default-automatic-detection), which needs Apple Silicon and MediaPipe. You can also [supply points manually](docs/portrait-restoration.md#supply-measurements-when-needed) and use a [Quality export](examples/upscale.md#compare-strengths) for selected features.
 
-Use `"landmarks":{"type":"refine"}` for [local alignment across the frame](docs/portrait-restoration.md#frame-refinement) without face detection. The optional `face` crop limits the preview only. Accepted corrections can extend beyond it.
-
-On macOS, use [two-pass portrait refinement](docs/portrait-restoration.md#two-pass-refinement-on-macos) when the guide and generated PNG already share the same framing. Set `"landmarks":{"type":"face_mesh"}`. Both images must be fully opaque. Creating the review requires ImageMagick and Python FaceMesh. You can accept, adjust and export the saved correction without them.
-
-**Project compatibility.** Keep a copy if you use an older editor. A portrait import requires format 2. Saving regional sources requires at least format 3, even after undo. **Saving a refined portrait review requires format 4**, even before you accept it. Ordinary patch previews and export reviews leave the format unchanged.
+**Project compatibility.** Keep a copy if you use an older editor. A portrait import requires format 2. Saving regional sources requires at least format 3, even after undo. Older raster reviews use format 4. **Saving a Mini V4 review requires project format 5**, even before you accept it. Ordinary patch previews and export reviews leave the format unchanged.
 
 ### Review a final export
 

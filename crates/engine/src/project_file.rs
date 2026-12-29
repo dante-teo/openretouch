@@ -22,13 +22,19 @@ use crate::{
 const PORTRAIT_SCHEMA_VERSION: u32 = 2;
 const SOURCE_SCHEMA_VERSION: u32 = 3;
 const REFINEMENT_SCHEMA_VERSION: u32 = 4;
+const MINI_SCHEMA_VERSION: u32 = 5;
 
 pub(crate) fn required_version(db: &Connection) -> Result<u32> {
-    let has_refinements: bool = db.query_row(
-        "SELECT EXISTS (SELECT 1 FROM external_preparations, json_each(record,'$.portraits') AS review
-         WHERE json_extract(review.value,'$.refinement') IS NOT NULL)", [], |row| row.get(0))?;
-    if has_refinements {
-        return Ok(REFINEMENT_SCHEMA_VERSION);
+    let refinement_version: Option<u32> = db.query_row(
+        "SELECT MAX(CASE WHEN json_extract(review.value,'$.refinement.status') IS NULL
+                         THEN ?1 ELSE ?2 END)
+         FROM external_preparations, json_each(record,'$.portraits') AS review
+         WHERE json_extract(review.value,'$.refinement') IS NOT NULL",
+        [REFINEMENT_SCHEMA_VERSION, MINI_SCHEMA_VERSION],
+        |row| row.get(0),
+    )?;
+    if let Some(version) = refinement_version {
+        return Ok(version);
     }
     let has_sources: bool = db.query_row(
         "SELECT EXISTS (
@@ -205,6 +211,7 @@ fn load(file: File, db: &Connection, root: &Path) -> Result<()> {
             | PORTRAIT_SCHEMA_VERSION
             | SOURCE_SCHEMA_VERSION
             | REFINEMENT_SCHEMA_VERSION
+            | MINI_SCHEMA_VERSION
     ) {
         return Err(Error::new(
             ErrorCode::Unsupported,
@@ -415,4 +422,23 @@ impl ProjectFile {
         self.stamp.replace(Stamp::new(published.metadata()?)?);
         sync_dir(parent)
     }
+}
+
+#[test]
+fn mixed_portrait_reviews_require_the_newest_reader() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute("CREATE TABLE external_preparations(record TEXT)", [])
+        .unwrap();
+    let insert = |refinement: Value| {
+        let record = serde_json::json!({"portraits":[{"refinement": refinement}]});
+        db.execute(
+            "INSERT INTO external_preparations VALUES (?1)",
+            [record.to_string()],
+        )
+        .unwrap();
+    };
+    insert(serde_json::json!({"max_fine_fraction":0.1,"structure_error":[0.,0.,0.]}));
+    assert_eq!(required_version(&db).unwrap(), 4);
+    insert(serde_json::json!({"status":"unchanged","correction":null}));
+    assert_eq!(required_version(&db).unwrap(), 5);
 }

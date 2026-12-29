@@ -14,6 +14,7 @@ export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1
 case "$suite" in
     fast)
         if (($#)); then echo 'Usage: bash spikes/test.sh [fast]' >&2; exit 2; fi
+        if [[ $(uname -s) == Darwin ]]; then bash spikes/test-mini.sh; fi
         cargo test --workspace --locked --tests
         cargo test --manifest-path crates/vision/Cargo.toml --locked --no-default-features --bin openretouch-upscale
         python3 spikes/benchmark/suite.py fast

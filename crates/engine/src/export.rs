@@ -1044,18 +1044,23 @@ fn encode_png(
     raster: &Raster,
     options: &ExportOptions,
     metadata: &Metadata,
-    icc: &[u8],
+    encoding: &Encoding,
     color: &ColorSamples,
-    bits: u8,
 ) -> Result<()> {
+    let icc = encoding.icc.as_slice();
+    let bits = encoding.bits();
     let mut info = png::Info::with_size(raster.width, raster.height);
-    info.color_type = png::ColorType::Rgba;
+    info.color_type = if encoding.opaque_png() {
+        png::ColorType::Rgb
+    } else {
+        png::ColorType::Rgba
+    };
     info.bit_depth = if bits == 8 {
         png::BitDepth::Eight
     } else {
         png::BitDepth::Sixteen
     };
-    info.icc_profile = Some(Cow::Borrowed(icc));
+    info.icc_profile = (!icc.is_empty()).then_some(Cow::Borrowed(icc));
     info.exif_metadata = metadata.exif()?.map(Cow::Owned);
     let png_error = |err: png::EncodingError| Error::from(io::Error::from(err));
     let mut encoder = png::Encoder::with_info(writer, info).map_err(png_error)?;
@@ -1071,7 +1076,10 @@ fn encode_png(
     let mut png = encoder.write_header().map_err(png_error)?;
     let mut stream = png.stream_writer_with_size(128 * 1024).map_err(png_error)?;
     for pixels in raster.pixels.chunks(PNG_BLOCK_PIXELS) {
-        if bits == 8 {
+        if encoding.opaque_png() {
+            let samples = color.convert(pixels, |rgb, _| rgb.map(sample8))?;
+            stream.write_all(samples.as_flattened())?;
+        } else if bits == 8 {
             let samples = color.convert(pixels, |[r, g, b], a| [r, g, b, a].map(sample8))?;
             stream.write_all(samples.as_flattened())?;
         } else {
@@ -1112,23 +1120,93 @@ pub(crate) fn workspace_bytes(
     }
 }
 
+pub(crate) struct Encoding {
+    format: OutputFormat,
+    samples: image::ColorType,
+    pub icc: Vec<u8>,
+}
+
+impl Encoding {
+    pub fn new(format: OutputFormat, options: &ExportOptions) -> Result<Self> {
+        let samples = match (format, options.bits(format)?) {
+            (OutputFormat::Jpeg, _) => image::ColorType::Rgb8,
+            (_, 8) => image::ColorType::Rgba8,
+            _ => image::ColorType::Rgba16,
+        };
+        Ok(Self {
+            format,
+            samples,
+            icc: options.profile.icc()?,
+        })
+    }
+
+    pub fn portrait(icc: Vec<u8>) -> Self {
+        Self {
+            format: OutputFormat::Png,
+            samples: image::ColorType::Rgb8,
+            icc,
+        }
+    }
+
+    pub fn bits(&self) -> u8 {
+        if self.samples == image::ColorType::Rgba16 {
+            16
+        } else {
+            8
+        }
+    }
+
+    fn opaque_png(&self) -> bool {
+        self.format == OutputFormat::Png && self.samples == image::ColorType::Rgb8
+    }
+
+    pub fn interpretation(&self, profile: &ExportProfile) -> Result<String> {
+        if self.opaque_png() {
+            return Ok(if self.icc.is_empty() {
+                "untagged sRGB portrait"
+            } else {
+                "original sRGB ICC portrait"
+            }
+            .into());
+        }
+        let name = if *profile == ExportProfile::Srgb {
+            "sRGB".into()
+        } else {
+            color::profile_description(&color::parse_icc(&self.icc)?)
+                .unwrap_or_else(|| "RGB".into())
+        };
+        let alpha = if self.format == OutputFormat::Jpeg {
+            "composited over black"
+        } else {
+            "straight alpha"
+        };
+        Ok(format!("embedded {name} ICC; {alpha}"))
+    }
+}
+
 pub(crate) fn encode(
     raster: &Raster,
-    format: OutputFormat,
+    encoding: &Encoding,
     quality: u8,
     options: &ExportOptions,
     metadata: &Metadata,
-    icc: &[u8],
     file: &mut (impl Write + Seek),
 ) -> Result<()> {
-    let bits = options.bits(format)?;
+    let format = encoding.format;
+    let bits = encoding.bits();
+    let icc = encoding.icc.as_slice();
+    let opaque = encoding.opaque_png();
     crate::resource::check_bytes(workspace_bytes(raster, format, options))?;
     if raster
         .pixels
         .par_iter()
-        .any(|p| p.iter().any(|value| !value.is_finite()))
+        .any(|p| (opaque && p[3] != 1.) || p.iter().any(|value| !value.is_finite()))
     {
-        return Err(Error::invalid_image("render contains a non-finite sample"));
+        return Err(Error::invalid_image(if opaque {
+            "Expected opaque finite portrait pixels"
+        } else {
+            "render contains a non-finite sample"
+        }));
     }
     let position = file.stream_position()?;
     let mut writer = BufWriter::new(StagedOutput {
@@ -1173,7 +1251,7 @@ pub(crate) fn encode(
             )?;
         }
     } else if format == OutputFormat::Png {
-        encode_png(&mut writer, raster, options, metadata, icc, &color, bits)?;
+        encode_png(&mut writer, raster, options, metadata, encoding, &color)?;
     } else if bits == 8 {
         tiff::<colortype::RGBA8>(
             &mut writer,
@@ -1244,23 +1322,14 @@ pub(crate) fn verify_subsampling(path: &Path, sampling: JpegSubsampling) -> Resu
     }
 }
 
-pub(crate) fn verify(
-    path: &Path,
-    format: OutputFormat,
-    dimensions: (u32, u32),
-    bits: u8,
-    icc: &[u8],
-) -> Result<()> {
+pub(crate) fn verify(path: &Path, encoding: &Encoding, dimensions: (u32, u32)) -> Result<()> {
+    let format = encoding.format;
+    let icc = encoding.icc.as_slice();
     let reader = ImageReader::new(BufReader::new(File::open(path)?)).with_guessed_format()?;
     let expected_format = match format {
         OutputFormat::Jpeg => ImageFormat::Jpeg,
         OutputFormat::Png => ImageFormat::Png,
         OutputFormat::Tiff => ImageFormat::Tiff,
-    };
-    let expected_color = match (format, bits) {
-        (OutputFormat::Jpeg, _) => image::ColorType::Rgb8,
-        (_, 8) => image::ColorType::Rgba8,
-        _ => image::ColorType::Rgba16,
     };
     let actual_format = reader.format();
     let mut decoder = reader.into_decoder()?;
@@ -1276,8 +1345,8 @@ pub(crate) fn verify(
     };
     if actual_format != Some(expected_format)
         || decoder.dimensions() != dimensions
-        || decoder.color_type() != expected_color
-        || actual_icc.as_deref() != Some(icc)
+        || decoder.color_type() != encoding.samples
+        || actual_icc.as_deref() != (!icc.is_empty()).then_some(icc)
     {
         return Err(Error::new(
             ErrorCode::InvalidImage,
@@ -1472,11 +1541,10 @@ mod tests {
             let mut file = tempfile::tempfile().unwrap();
             encode(
                 &raster,
-                OutputFormat::Tiff,
+                &Encoding::new(OutputFormat::Tiff, &ExportOptions::default()).unwrap(),
                 90,
                 &ExportOptions::default(),
                 expected,
-                &ExportProfile::Srgb.icc().unwrap(),
                 &mut file,
             )
             .unwrap();
@@ -1551,14 +1619,12 @@ mod tests {
             height: 2,
             pixels: vec![[0.12, 0.19, 0.3, 0.9]; 6],
         };
-        let icc = ExportProfile::Srgb.icc().unwrap();
         encode(
             &raster,
-            OutputFormat::Png,
+            &Encoding::new(OutputFormat::Png, &ExportOptions::default()).unwrap(),
             90,
             &ExportOptions::default(),
             &metadata,
-            &icc,
             &mut File::create(&source).unwrap(),
         )
         .unwrap();
@@ -1613,19 +1679,18 @@ mod tests {
             };
             let metadata =
                 Metadata::from_file(&mut File::open(&source).unwrap(), &options.metadata).unwrap();
-            let profile = options.profile.icc().unwrap();
+            let encoding = Encoding::new(format, &options).unwrap();
             let path = dir.path().join(name);
             encode(
                 &raster,
-                format,
+                &encoding,
                 95,
                 &options,
                 &metadata,
-                &profile,
                 &mut File::create(&path).unwrap(),
             )
             .unwrap();
-            verify(&path, format, (3, 2), bits, &profile).unwrap();
+            verify(&path, &encoding, (3, 2)).unwrap();
             assert_eq!(metadata.verify(&path).unwrap(), expected);
             let exif = exif::Reader::new()
                 .read_from_container(&mut BufReader::new(File::open(path).unwrap()))

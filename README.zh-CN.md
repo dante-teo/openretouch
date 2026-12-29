@@ -80,11 +80,12 @@ brew install dante-teo/tap/openretouch
 <details>
 <summary>从源码构建</summary>
 
-安装稳定版 Rust 和 Cargo。macOS 还需要 Apple Command Line Tools。Cargo 会将 CLI 安装到其 bin 目录，通常是 `~/.cargo/bin`。
+安装稳定版 Rust 和 Cargo。macOS 还需要 Apple Command Line Tools 和 CMake。首次构建时脚本会下载并校验固定版本的 OpenCV 源码。Cargo 会将 CLI 安装到其 bin 目录，通常是 `~/.cargo/bin`。
 
 ```sh
 git clone https://github.com/dante-teo/openretouch.git
 cd openretouch
+bash spikes/build-refine.sh
 cargo install --path crates/cli --locked
 openretouch doctor
 ```
@@ -113,17 +114,13 @@ openretouch --project edit.json export "$photo_id" -o final.jpg
 
 ### 校正生成式修复的人像
 
-如果生成图改变了眼神、鼻形或笑容，可以[自动对齐五官，对照原片预览表情校正](docs/portrait-restoration.md)。确认后，项目会新增一张保留生成图原始尺寸的照片。校正可以撤销，原片的当前修订保持不变。
+如果生成图改变了眼神或笑容，可以在 macOS 上使用 [asdRefine Mini V4](docs/portrait-restoration.md#frame-refinement)。用完整原片准备阶段 0 画面，设置 `"portrait":true` 导入未经精修的 ImageGen PNG，再在预览请求中指定 `"landmarks":{"type":"refine"}`。精修使用 Apple Vision 和内置权重离线运行，无需先生成 Quality，也无需安装 MediaPipe。
 
-要保留眼神、抿嘴力度和露齿程度，可以[逐部位选来源](docs/portrait-restoration.md#use-different-sources-for-the-eyes-mouth-and-skin)。例如用选好的 Quality 版本覆盖双眼和嘴部，皮肤和发丝沿用生成候选。复查时可以分别看原片与候选的轮廓匹配情况，以及各部位实际采用的像素来源。
+[对照原片检查预览](docs/portrait-restoration.md#3-review-the-proposed-correction)后再接受校正。项目会新增一张保留候选图原始分辨率的照片。如果状态为 `unchanged`，预览会说明原因，接受后候选图的像素保持不变。
 
-默认的自动检测需要 Apple Silicon 和 [MediaPipe 文件](docs/portrait-restoration.md#default-automatic-detection)。没有模型时，也可以[手动标注五官](docs/portrait-restoration.md#supply-measurements-when-needed)。
+如需[逐部位选来源](docs/portrait-restoration.md#use-different-sources-for-the-eyes-mouth-and-skin)，请使用独立的五官标注流程。省略 `landmarks` 会启用[自动检测](docs/portrait-restoration.md#default-automatic-detection)，需要 Apple Silicon 和 MediaPipe。也可以[手动标注五官](docs/portrait-restoration.md#supply-measurements-when-needed)，为指定部位选用 [Quality 导出图](examples/upscale.md#compare-strengths)。
 
-设置 `"landmarks":{"type":"refine"}` 即可[在全图范围内对齐局部细节](docs/portrait-restoration.md#frame-refinement)，无需人脸检测。可选的 `face` 矩形只裁切预览，接受校正后，框外的像素也可能改变。
-
-在 macOS 上，如果参考图和生成图构图一致，且两张 PNG 都完全不透明，可以设置 `"landmarks":{"type":"face_mesh"}`，启用[两次采样的五官和表情校正](docs/portrait-restoration.md#two-pass-refinement-on-macos)。生成预览需要 ImageMagick 和 Python 版 FaceMesh。预览保存后，接受校正、调整强度和导出都不再需要这两个工具。
-
-**项目兼容性。** 如果还要使用旧版编辑器，先另存一份项目。用 `"portrait": true` 导入需要格式版本 2。保存分区来源至少需要版本 3，撤销后仍然如此。**保存人像精修预览就需要版本 4**，即使尚未接受校正。普通补丁预览和导出复查不会升级格式。
+**项目兼容性。** 如果还要使用旧版编辑器，先另存一份项目。用 `"portrait": true` 导入需要格式版本 2。保存分区来源至少需要版本 3，撤销后仍然如此。旧版人像精修预览使用格式版本 4。**保存 Mini V4 精修预览需要项目格式版本 5**，即使尚未接受校正。普通补丁预览和导出复查不会升级格式。
 
 ### 从成片定位问题并局部返修
 
