@@ -1,5 +1,7 @@
 # asdRefine Mini V4 validation
 
+This historical report covers Mini V4. See the [Mini V5 results](mini-v5-validation.md) and [current validation instructions](development.md#verify-mini-v5).
+
 The macOS Refine operation uses Apple Vision, native C++ image processing and Apple Accelerate. All 28 release CLI exports matched the frozen V4 RGB samples exactly on an Apple M1 Max running macOS 27.2.1. This result covers the tested photographs and Vision version. It does not establish that every output will preserve identity.
 
 ## Integration
@@ -12,7 +14,7 @@ The [native pipeline](../crates/engine/src/external/portrait/mini/inference.hpp)
 
 ## Pixel and visual checks
 
-The [release workflow test](development.md#verify-mini-v4) imported each original and retained ImageGen file, reviewed, accepted, exported and validated each project. Python inference with recorded Vision observations separately reproduced all 28 frozen results. The sets comprised S01–S26 and G02–G03. Every candidate and export was 1024 × 1536 with no embedded ICC profile. Synthetic tests covered tagged sRGB, rejected Display P3 candidates, alpha, grayscale and orientation.
+The [release workflow test](development.md#verify-mini-v5) imported each original and retained ImageGen file, reviewed, accepted, exported and validated each project. Python inference with recorded Vision observations separately reproduced all 28 frozen results. The sets comprised S01–S26 and G02–G03. Every candidate and export was 1024 × 1536 with no embedded ICC profile. Synthetic tests covered tagged sRGB, rejected Display P3 candidates, alpha, grayscale and orientation.
 
 | RGB measurement against frozen output | Mean absolute error | Maximum error |
 | --- | ---: | ---: |

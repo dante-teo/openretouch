@@ -19,4 +19,4 @@ This software is based in part on the work of the Independent JPEG Group.
 
 RawTherapee, Lensfun, libheif, vision executables, external tools and separately installed model weights have separate distribution terms. The CLI builds without bundling those installations. OpenRetouch records the model source and license in the vision manifest.
 
-The macOS engine embeds the project’s asdRefine Mini V4 checkpoint (ASRF layout 5, 2,759 bytes).
+The macOS engine embeds the project’s asdRefine Mini V5 checkpoint (ASRF layout 6, 3,721 bytes).

@@ -20,11 +20,11 @@ pub(super) fn run(
     _: &mut Raster,
     _: Uuid,
 ) -> Result<PortraitRefinement> {
-    Err(invalid("asdRefine Mini V4 requires Apple Vision on macOS"))
+    Err(invalid("asdRefine Mini V5 requires Apple Vision on macOS"))
 }
 
 #[cfg(any(target_os = "macos", test))]
-const WEIGHTS: &[u8] = include_bytes!("mini/asdrefine-mini-v4.asrf");
+const WEIGHTS: &[u8] = include_bytes!("mini/asdrefine-mini-v5.asrf");
 
 #[cfg(any(target_os = "macos", test))]
 fn valid_model(bytes: &[u8]) -> bool {
@@ -32,11 +32,11 @@ fn valid_model(bytes: &[u8]) -> bool {
     let Some((payload, digest)) = bytes.split_last_chunk::<32>() else {
         return false;
     };
-    bytes.len() == 2759
-        && payload.starts_with(b"ASRF\x05\x03\x08")
+    bytes.len() == 3721
+        && payload.starts_with(b"ASRF\x06\x03\x08")
         && Sha256::digest(payload).as_slice() == digest
         && format!("{:x}", Sha256::digest(bytes))
-            == "c62dc49042c3f10ad7893d96af2cdc3affa459795990bb3470e9cf9ffee04cb0"
+            == "5900f8f6560ed8fb2834f39f88651b2291e2bcb30e302805b63a2a30c84919bf"
 }
 
 #[cfg(target_os = "macos")]
@@ -47,6 +47,8 @@ unsafe extern "C" {
         length: usize,
         encoded: *const u8,
         bytes: usize,
+        png: *const u8,
+        png_len: usize,
         orientation: i32,
         rgb: *const u8,
         w: i32,
@@ -211,6 +213,7 @@ fn is_srgb(profile: &lcms2::Profile) -> Result<bool> {
 #[cfg(target_os = "macos")]
 fn infer(
     encoded: &[u8],
+    png: &[u8],
     orientation: i32,
     reference: &RgbImage,
     out: &mut RgbImage,
@@ -232,6 +235,8 @@ fn infer(
             WEIGHTS.len(),
             encoded.as_ptr(),
             encoded.len(),
+            png.as_ptr(),
+            png.len(),
             orientation,
             reference.as_ptr(),
             w as i32,
@@ -293,7 +298,7 @@ pub(super) fn run(
 ) -> Result<PortraitRefinement> {
     static VALID: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !VALID.get_or_init(|| valid_model(WEIGHTS)) {
-        return Err(invalid("Invalid embedded asdRefine Mini V4 checkpoint"));
+        return Err(invalid("Invalid embedded asdRefine Mini V5 checkpoint"));
     }
     let photo = project.photo(&prep.manifest.photo_id.to_string())?;
     let (w, h) = (photo.source.width, photo.source.height);
@@ -339,17 +344,15 @@ pub(super) fn run(
     };
     let encoded = read_verified(camera, &photo.asset_hash)?;
     let reference = read_rgb(&encoded, &photo.source, false)?;
-    let mut out = read_rgb(
-        &read_verified(file, &candidate.source_blake3)?,
-        &candidate.source,
-        true,
-    )?;
+    let png = read_verified(file, &candidate.source_blake3)?;
+    let mut out = read_rgb(&png, &candidate.source, true)?;
     if out.dimensions() != (width, height) {
         return Err(invalid("Candidate dimensions differ from project"));
     }
     let before = out.clone();
     let (span, reason) = infer(
         &encoded,
+        &png,
         photo.source.exif_orientation.into(),
         &reference,
         &mut out,

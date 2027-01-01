@@ -61,7 +61,7 @@ owns ignored Rust tests (render, filesystem and native processes) and Python
 classes marked `integration = True`; E2E owns the six `--features e2e` CLI
 workflow targets. Focus with `-- --ignored --exact` or `--features e2e --test
 TARGET NAME -- --exact` respectively. Linux runs all six. The macOS job runs project and render workflows,
-[Mini V4 checks](#verify-mini-v4) and the two `refine_` CLI workflows.
+[Mini V5 checks](#verify-mini-v5) and the two `refine_` CLI workflows.
 Both platforms run integration
 (including pidfd vs kqueue process handling) and smoke-test private archives without
 publishing. Linux runs the portable example checker (jq); macOS adds jq and
@@ -220,9 +220,9 @@ cargo test --locked -p openretouch --features e2e -- --test-threads=4
   [the external asset list](../crates/engine/src/external/mod.rs). Check
   `.result.data.schema_version` from `project info`. The top-level
   `.schema_version` describes the CLI response protocol.
-- A raster review without a Mini V4 status uses format 4. Saving a Mini V4
+- A raster review without a Mini status uses format 4. Saving a Mini V4 or V5
   review requires format 5, even when no pixels changed. Earlier readers
-  require two measurements that Mini V4 does not produce. A project with
+  require two measurements that Mini does not produce. A project with
   both kinds of review uses format 5.
   Store a float raster only for the changed rectangle. Acceptance turns that
   raster into a native patch with transparent pixels outside the correction.
@@ -240,15 +240,15 @@ cargo test --locked -p openretouch --features e2e -- --test-threads=4
   Landmark match counts describe the reviewed primary candidate. Compute
   actual selection weights after protection, opacity, alpha and later overrides.
 
-### Verify Mini V4
+### Verify Mini V5
 
-See the [Mini V4 validation report](mini-v4-validation.md) for parity, timings and backend selection.
+The macOS engine embeds the Mini V5 checkpoint. The `target/mini-v4/install` path still holds the shared OpenCV build. Processing requires Apple Vision and access to the Mac graphics service. Other platforms can reopen saved corrections.
 
-The [engine bridge](../crates/engine/src/external/portrait/refine.rs) verifies the original and candidate. The [native pipeline](../crates/engine/src/external/portrait/mini/inference.hpp) uses Apple Vision on the original, calibration, backward flow, registration and local deformation checks. Only the candidate supplies final RGB samples. The contour head applies equal bounded channel increments. Eyelids use separately checked upper and lower sampling grids. The kernel verifies the face mask before publishing pixels. Processing requires a Mac with graphics access. Other platforms can reopen reviewed corrections.
+**The strict Python comparison currently fails.** All 28 release exports preserved the native RGB output. See the [V5 validation report](mini-v5-validation.md) for the checkpoint digest, profile mask checks and measured differences from Python. The [V4 report](mini-v4-validation.md) covers the previous model.
 
 #### Local checks without private photos
 
-The fast Mac suite includes the Rust input and checkpoint tests and `bash spikes/test-mini.sh`. The native test checks convolution outputs, concurrent calls, alignment rejection and mask containment on synthetic images. The [macOS regression job](../.github/workflows/regression.yml) also exercises the CLI with a missing face and incompatible framing. To run just the portrait checks after [build setup](#unit-and-integration-tests), use the following commands in Bash.
+The fast Mac suite includes the Rust input and checkpoint tests and `bash spikes/test-mini.sh`. The native test checks convolution outputs, concurrent predictions, alignment rejection and mask containment on synthetic images. It also checks that conflicting profiles skip segmentation, that matching profiles require a mask, and that focus and JPEG artifacts limit detail transfer. The [macOS regression job](../.github/workflows/regression.yml) also exercises the CLI with a missing face and incompatible framing. To run just the portrait checks after [build setup](#unit-and-integration-tests), use the following commands in Bash.
 
 ```bash
 (
@@ -257,31 +257,38 @@ The fast Mac suite includes the Rust input and checkpoint tests and `bash spikes
   export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1
   bash spikes/test-mini.sh
   cargo test --locked -p openretouch-engine --lib -- external::portrait::refine mixed_portrait_reviews
-  cargo test --locked -p openretouch --features e2e --test retouch_workflows -- refine_
+  cargo test --locked -p openretouch --features e2e --test retouch_workflows -- \
+    refine_ portrait_review_preserves_native_candidate_and_undo identical_large_portraits_keep_their_contours
 )
 ```
 
 #### Private release comparison
 
-Use one directory per case under an ignored local directory. For example, `target/private-pairs/S18/` should contain the following files.
+Use one directory per case under an ignored local directory. For example, `target/private-pairs-v5/S18/` should contain the following files.
 
 | File | Role |
 | --- | --- |
 | `original.jpg` | Camera original before enhancement |
 | `imagegen.png` | Unrefined candidate at delivery resolution |
-| `refined.png` | Frozen Python Mini V4 reference for this exact pair |
+| `refined.png` | Frozen Python Mini V5 reference for this exact pair |
 
-The [release test](../crates/cli/tests/refine_parity.rs) selects only directories containing `refined.png`. Check the expected case count before interpreting the result. A passing test can cover a subset. The full validation set contains S01–S26 and G02–G03. Keep inputs, exports and review sheets out of Git.
+The [release test](../crates/cli/tests/refine_parity.rs) selects only directories containing `refined.png`. Check the expected case count before interpreting the result. A passing test can cover a subset. The original 28 cases are S01–S26 and G02–G03. Use the frozen `v5-05` outputs for these pairs. Keep V4 fixtures in a separate directory. Keep inputs, exports and review sheets out of Git.
 
 ```bash
-run=$(mktemp -d "$PWD/target/refine-check.XXXXXXXX")
-PORTRAIT_CASES="$PWD/target/private-pairs" PORTRAIT_RESULTS="$run/results" \
-  cargo test --release --locked -p openretouch --features e2e --test refine_parity -- --ignored --nocapture
+(
+  set -e
+  export CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2 RAYON_NUM_THREADS=2
+  export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1
+  run=$(mktemp -d "$PWD/target/refine-check.XXXXXXXX")
+  echo "$run"
+  PORTRAIT_CASES="$PWD/target/private-pairs-v5" PORTRAIT_RESULTS="$run/results" \
+    cargo test --release --locked -p openretouch --features e2e --test refine_parity -- --ignored --nocapture
+)
 ```
 
 Leave the results directory absent so the test can create it. Each case writes `review.json` and `native.png` under `$run/results/CASE_ID/`. The test checks the default export’s dimensions and ICC against the candidate, compares decoded RGB8 samples with the frozen reference and validates the project. S18 also checks that acceptance rejects a tampered correction.
 
-The test log’s `changed` counts pixels differing from the **frozen reference**. Expect `changed=0 max=0 mae=0`. The review’s `refinement.changed_pixels` counts changes from **ImageGen** and can be positive on a perfect match. The [validation report](mini-v4-validation.md#pixel-and-visual-checks) describes the separate face, eye, mouth and outside-mask comparisons.
+The test requires `changed=0 max=0 mae=0` against the **frozen Python reference**. The review’s `refinement.changed_pixels` counts changes from the **unrefined candidate** and can be positive on an exact match. The final assertion sums differing pixels across all cases. Check the per-case lines above it to locate discrepancies.
 
 ### Patch review and export progress
 

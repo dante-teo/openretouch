@@ -114,13 +114,13 @@ openretouch --project edit.json export "$photo_id" -o final.jpg
 
 ### 校正生成式修复的人像
 
-如果生成图改变了眼神或笑容，可以在 macOS 上使用 [asdRefine Mini V4](docs/portrait-restoration.md#frame-refinement)。用完整原片准备阶段 0 画面，设置 `"portrait":true` 导入未经精修的 ImageGen PNG，再在预览请求中指定 `"landmarks":{"type":"refine"}`。精修使用 Apple Vision 和内置权重离线运行，无需先生成 Quality，也无需安装 MediaPipe。
+如果生成图改变了眼神、笑容或下颌线，可以在 macOS 上使用 [asdRefine Mini V5](docs/portrait-restoration.md#frame-refinement)。两张照片的姿势和取景应一致。用完整原片准备阶段 0 画面，设置 `"portrait":true` 导入未经精修的 ImageGen PNG，再在预览请求中指定 `"landmarks":{"type":"refine"}`。精修使用 Apple Vision 和内置权重离线运行，无需先生成 Quality，也无需安装 MediaPipe。
 
 [对照原片检查预览](docs/portrait-restoration.md#3-review-the-proposed-correction)后再接受校正。项目会新增一张保留候选图原始分辨率的照片。如果状态为 `unchanged`，预览会说明原因，接受后候选图的像素保持不变。
 
 如需[逐部位选来源](docs/portrait-restoration.md#use-different-sources-for-the-eyes-mouth-and-skin)，请使用独立的五官标注流程。省略 `landmarks` 会启用[自动检测](docs/portrait-restoration.md#default-automatic-detection)，需要 Apple Silicon 和 MediaPipe。也可以[手动标注五官](docs/portrait-restoration.md#supply-measurements-when-needed)，为指定部位选用 [Quality 导出图](examples/upscale.md#compare-strengths)。
 
-**项目兼容性。** 如果还要使用旧版编辑器，先另存一份项目。用 `"portrait": true` 导入需要格式版本 2。保存分区来源至少需要版本 3，撤销后仍然如此。旧版人像精修预览使用格式版本 4。**保存 Mini V4 精修预览需要项目格式版本 5**，即使尚未接受校正。普通补丁预览和导出复查不会升级格式。
+**项目兼容性。** 如果还要使用旧版编辑器，先另存一份项目。用 `"portrait": true` 导入需要格式版本 2。保存分区来源至少需要版本 3，撤销后仍然如此。引入 Mini 之前的栅格精修预览使用格式版本 4。**保存 Mini V4 或 V5 精修预览需要项目格式版本 5**，即使尚未接受校正。重新打开 V4 预览会保留原有校正。要使用 V5，请用原片和未经精修的候选图新建预览。普通补丁预览和导出复查不会升级格式。
 
 ### 从成片定位问题并局部返修
 

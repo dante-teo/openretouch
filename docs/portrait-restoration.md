@@ -1,17 +1,17 @@
 # Generative Portrait Restoration
 
-Use this workflow when you like a generated portrait’s lighting and texture but the eyes, smile or jawline have shifted. For face-specific correction, start with one principal face in a similar pose, expression and framing. For automatic expression correction on macOS, use [asdRefine Mini V4](#frame-refinement). Generate the candidate in the tool of your choice. After reviewing alignment, you can [choose pixel sources by region](#use-different-sources-for-the-eyes-mouth-and-skin) on the prepared photo or [restore facial structure on a separate candidate photo](#4-accept-compare-and-export). The second path samples the candidate at its native size.
+Use this workflow when you like a generated portrait’s lighting and texture but the eyes, smile or jawline have shifted. For face-specific correction, start with one principal face in a similar pose, expression and framing. For automatic expression correction on macOS, use [asdRefine Mini V5](#frame-refinement). Generate the candidate in the tool of your choice. After reviewing alignment, you can [choose pixel sources by region](#use-different-sources-for-the-eyes-mouth-and-skin) on the prepared photo or [restore facial structure on a separate candidate photo](#4-accept-compare-and-export). The second path samples the candidate at its native size.
 
-**Check which engine you’re running.** Run `openretouch schema portrait-request` and look for `asdRefine Mini V4` in the description of `refine`. Older builds also recognize the word `refine`. Omitting `landmarks` selects the separate automatic point workflow.
+**Check which engine you’re running.** Run `openretouch schema portrait-request` and look for `asdRefine Mini V5` in the description of `refine`. Older builds also recognize the word `refine`. Omitting `landmarks` selects the separate automatic point workflow.
 
-**Keep a copy before saving a Mini V4 review if you still use OpenRetouch 2.12.** Saving the review upgrades the project to format 5 immediately. OpenRetouch 2.12 cannot open that copy. You can still open format-4 reviews in the new CLI. To apply Mini V4 to an older project, create a fresh review from the original and the unrefined candidate. Reopening a saved review preserves its existing correction.
+**Keep a copy before saving a Mini V5 review if you still use OpenRetouch 2.12.** Saving the review upgrades the project to format 5 immediately. OpenRetouch 2.12 cannot open that copy. The new CLI can open format-4 reviews and saved Mini V4 reviews. To apply Mini V5 to an older project, create a fresh review from the original and the unrefined candidate. Reopening a saved review preserves its existing correction.
 
 | Action | Minimum project format |
 | --- | --- |
 | Import with `"portrait":true` or save a stroke-only review | 2 |
 | Save a patch with regional sources, even if later undone | 3 |
-| Reopen a raster review saved by an earlier release | 4 |
-| Save a Mini V4 review, including an unchanged or unaccepted result | 5 |
+| Reopen a raster review saved before Mini V4 | 4 |
+| Save a Mini V4 or V5 review, including an unchanged or unaccepted result | 5 |
 
 The highest applicable version wins. Check it with `ort project info | jq '.result.data.schema_version'` after the steps below.
 
@@ -45,7 +45,7 @@ Choose one method for `portrait.json`, then continue to [step 3](#3-review-the-p
 
 ### Frame refinement
 
-Use `refine` for same-framing, single-person photographs on macOS. The engine runs asdRefine Mini V4 offline using the original file and retained candidate. Use the full stage 0 image and full candidate placement. Omit `mode` or specify `{"type":"original"}`. The optional `face` rectangle affects only the sheet.
+Use `refine` for same-framing, single-person photographs on macOS. The engine runs asdRefine Mini V5 offline using the original file and retained candidate. Use the full stage 0 image and full candidate placement. Omit `mode` or specify `{"type":"original"}`. The optional `face` rectangle affects only the sheet.
 
 ```bash
 jq -n --arg preparation "$prep" --arg candidate "$candidate" \
@@ -57,6 +57,8 @@ jq -n --arg preparation "$prep" --arg candidate "$candidate" \
 | Original | One opaque JPEG or PNG. Grayscale PNGs can be 8-bit or 16-bit. Refine uses the high byte of 16-bit samples and applies EXIF orientation before comparing dimensions. |
 | ImageGen candidate | One upright 8-bit RGB or fully opaque RGBA PNG in sRGB. Convert Display P3 and linear RGB to sRGB before import. Changing the profile name alone does not convert the pixels. |
 | Framing | Use the same moment, pose and crop. The resolutions can differ. A relative aspect ratio difference above 0.5% produces an unchanged review. |
+
+Mini V5 uses Apple Vision to check the principal face in each image. The original guides the correction. The candidate supplies the color and texture, and its landmarks help limit where edits can occur. For a full profile, both faces must point the same way. Vision must also be able to separate the person from the background in the candidate. This profile check requires macOS 12 or later.
 
 Refine checks the candidate’s PNG cICP color metadata and tests how its ICC profile maps sample colors. An untagged candidate is treated as sRGB. If a file contains transparency, composite it onto the intended background before importing it.
 
@@ -123,7 +125,7 @@ Open `review.png`. From left to right the panels show the original, aligned cand
 
 ### Read the refinement measurements
 
-For Mini V4, check `refinement.status` before accepting. The top-level `alignment` can be `user_specified` because Refine assumes matching frames. The model checks alignment separately.
+For Mini V5, check `refinement.status` before accepting. The top-level `alignment` can be `user_specified` because Refine assumes matching frames. The model checks alignment separately.
 
 | Outcome | What to do |
 | --- | --- |
@@ -133,12 +135,22 @@ For Mini V4, check `refinement.status` before accepting. The top-level `alignmen
 
 | Field in `refinement` | Interpretation |
 | --- | --- |
-| `detections` | A successful original-only detection is `[1,0]`. |
+| `detections` | V5 reports `[1,0]` when it returns a face span and `[0,0]` otherwise. The second value stays zero even when Vision checks the candidate. Use `status` and `reason` to interpret the result. |
 | `area` | Bounds of changed pixels in candidate coordinates, or the whole frame if none changed. |
 | `outer_eye_distance` | Face span in candidate pixels. A profile uses an estimate from face width. |
 | `changed_pixels` | Number of candidate RGB pixels changed by the model. |
 | `correction` | Editable raster patch when pixels changed. |
 | `accepted_revision` | Exact revision eligible for native RGB export after acceptance. |
+
+### When Mini V5 leaves the candidate unchanged
+
+| `refinement.reason` | What to check |
+| --- | --- |
+| `Inconsistent profile orientation` | Only one face was detected in full profile, or the faces point in opposite directions. Check for a mirrored candidate or a change in pose. |
+| `Missing profile silhouette`, `Unusable profile silhouette`, `Missing boundary in profile` or `Profile silhouette misses the face` | Check macOS support and whether the candidate shows a clear outline around the face. If the outline is obscured, try another candidate. |
+| `Low-resolution guide agrees with candidate` or `Guide matches candidate after optical blur` | The images already agree at the original’s resolution or sharpness. Inspect the candidate at 100% before deciding whether it needs further edits. |
+
+### Read regional stroke statuses
 
 The separate point workflows produce proposed Liquify strokes. Inspect these regional statuses on the review sheet.
 
@@ -215,7 +227,7 @@ For example, use `{"name":"smile","area":{"type":"ellipse","rect":{"x":240,"y":3
 
 ## 4. Accept, compare and export
 
-Accept only after reviewing the sheet. For Mini V4, check the status and reason. Accepting an unchanged review creates a copy of the candidate with no correction operation. For a stroke-only review, check that at least one region has strokes. Acceptance creates a separate photo with the imported candidate as its initial revision. The reviewed native correction is an editable external patch with adjustable strength. Sparse and older stroke reviews replay as Liquify operations. When a raster correction exists, acceptance also saves a preparation for the result patch, so `external list` can show a second preparation. Use the original preparation and review IDs to reopen the review.
+Accept only after reviewing the sheet. For Mini V5, check the status and reason. Accepting an unchanged review creates a copy of the candidate with no correction operation. For a stroke-only review, check that at least one region has strokes. Acceptance creates a separate photo with the imported candidate as its initial revision. The reviewed native correction is an editable external patch with adjustable strength. Sparse and older stroke reviews replay as Liquify operations. When a raster correction exists, acceptance also saves a preparation for the result patch, so `external list` can show a second preparation. Use the original preparation and review IDs to reopen the review.
 
 ```bash
 review=$(jq -er '.id' review.json)
@@ -225,7 +237,7 @@ ort export "$result" -o corrected.png
 ort project validate
 ```
 
-Here `original` refers to the generated candidate on the new photo. The comparison leaves history unchanged. For a native-size Mini V4 comparison, export the candidate at 8 bits per channel and inspect both images at 100%. Compare decoded RGB samples because the two PNGs can differ in alpha layout and metadata. Pixels outside the correction stay unchanged. The `--roi` option of `inspect compare` requires aligned revision grids and cannot compare across a Liquify warp.
+Here `original` refers to the generated candidate on the new photo. The comparison leaves history unchanged. For a native-size Mini V5 comparison, export the candidate at 8 bits per channel and inspect both images at 100%. Compare decoded RGB samples because the two PNGs can differ in alpha layout and metadata. Pixels outside the correction stay unchanged. The `--roi` option of `inspect compare` requires aligned revision grids and cannot compare across a Liquify warp.
 
 ```bash
 ort export "$result" --revision original --bits 8 -o candidate.png
@@ -233,7 +245,7 @@ ort export "$result" --revision original --bits 8 -o candidate.png
 
 ### Compare against a reference PNG
 
-For the accepted Mini V4 revision, a full-size sRGB PNG export defaults to 8-bit RGB and preserves the candidate ICC profile, including its absence. Explicit 16-bit, resize, profile conversion and later edits use normal export settings. Compare decoded RGB pixels with the frozen result. See the [batch comparison procedure](development.md#verify-mini-v4) for multiple pairs.
+For the accepted Mini V5 revision, a full-size sRGB PNG export defaults to 8-bit RGB and preserves the candidate ICC profile, including its absence. Explicit 16-bit, resize, profile conversion and later edits use normal export settings. Compare decoded RGB pixels with the frozen result. In the [V5 validation run](mini-v5-validation.md), all 28 exports preserved the native correction exactly. Some native corrections differed from the Python reference. See the [batch comparison procedure](development.md#private-release-comparison) for multiple pairs.
 
 ## Reopen a saved review
 

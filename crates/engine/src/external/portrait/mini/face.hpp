@@ -14,10 +14,20 @@ inline void append(Points &a, const Points &b) {
   a.insert(a.end(), b.begin(), b.end());
 }
 struct Face {
+  static constexpr double profileYaw = 1.25;
+  static constexpr double profileInset = .035;
+  static constexpr double detailSpan = 208;
+
   double span = 0;
   Rect box;
+  P location;
+  int profile = 0;
   array<Points, 6> parts;
-  Face(array<Points, 9> g, double yaw, double width, Size size) {
+  double detailScale() const { return max(.5, span / detailSpan); }
+  double focusScale() const { return max(.5, span / 155); }
+
+  Face(array<Points, 9> g, double yaw, double width, Size size,
+       const Face *ref = nullptr) {
     for (auto &a : g)
       for (auto &p : a) {
         p.x *= size.width;
@@ -31,7 +41,8 @@ struct Face {
     for (auto a : g[0])
       for (auto b : g[1])
         span = max(span, cv::norm(a - b));
-    if (abs(yaw) > 1.25) {
+    if (abs(yaw) > profileYaw) {
+      profile = yaw < 0 ? -1 : 1;
       if (yaw < 0) {
         g[0] = g[1];
         g[6] = g[7];
@@ -62,8 +73,19 @@ struct Face {
     if (c.x <= 0 || c.x >= size.width || c.y <= 0 || c.y >= size.height)
       throw Unchanged{"Face center outside guide"};
     double d = cv::norm(eyes - mouth) / span;
-    if (d <= .30 || d >= 1.35)
-      throw Unchanged{"Inconsistent landmark scale"};
+    location = c;
+    if (d <= .30 || d >= 1.35) {
+      bool match = ref && d >= 1.35 && d < 1.6 && abs(yaw) > .55 &&
+                   abs(yaw) < profileYaw && !ref->profile &&
+                   span > .8 * ref->span && span < 1.2 * ref->span &&
+                   d * span < 1.45 * ref->span;
+      for (int i = 0; match && i < 4; ++i)
+        match = cv::norm(center(parts[i]) - center(ref->parts[i]) -
+                         P(ref->box.tl())) < .18 * ref->span;
+      if (!match)
+        throw Unchanged{"Inconsistent landmark scale"};
+      span = ref->span;
+    }
     double half = 1.43 * span;
     box = Rect(cv::Point(cvRound(c.x - half), cvRound(c.y - half)),
                cv::Point(cvRound(c.x + half), cvRound(c.y + half))) &
@@ -100,6 +122,70 @@ struct Face {
     return ramp(1 - F(dist) / float(max(1., span * padding)), 0, 1);
   }
 };
+inline F distanceInside(Mat mask) {
+  Mat d;
+  cv::distanceTransform(mask, d, cv::DIST_L2, 5);
+  return d;
+}
+inline Mat resizeSilhouette(const Mat &matte, Size size) {
+  // The V5 reference rounds vertical samples to bytes before the horizontal
+  // pass. Exact 2x reduction instead averages each 2x2 block in one pass.
+  bool half = matte.cols == 2 * size.width && matte.rows == 2 * size.height;
+  if (half || size.width >= matte.cols || size.height >= matte.rows ||
+      matte.cols > 3 * size.width)
+    return resized(matte, size, cv::INTER_LINEAR);
+  auto rows = resized(matte, {matte.cols, size.height}, cv::INTER_LINEAR_EXACT);
+  return resized(rows, size, cv::INTER_LINEAR_EXACT);
+}
+inline F profileInterior(const Face &ref, const Face &face, Mat matte) {
+  if (matte.empty())
+    throw Unchanged{"Missing profile silhouette"};
+  double low, high;
+  cv::minMaxLoc(matte, &low, &high);
+  if (low >= 150 || high <= 150)
+    throw Unchanged{"Unusable profile silhouette"};
+  Mat inside = matte(ref.box) > 150;
+  int n = cv::countNonZero(inside);
+  if (!n || n == int(inside.total()))
+    throw Unchanged{"Missing boundary in profile"};
+  auto dist = distanceInside(inside);
+  auto c = face.location - P(ref.box.tl());
+  cv::Point p(int(c.x), int(c.y));
+  if (!Rect({}, dist.size()).contains(p) ||
+      dist.m.at<float>(p) <= Face::profileInset * ref.span)
+    throw Unchanged{"Profile silhouette misses the face"};
+  return ramp(dist / ref.span, Face::profileInset, .135);
+}
+template <class LoadMatte>
+F candidateInterior(const Face &ref, const Face &face, LoadMatte loadMatte) {
+  if (cv::norm(face.location - ref.location) > .45 * ref.span)
+    throw Unchanged{"Candidate face is not aligned"};
+  if (face.profile != ref.profile)
+    throw Unchanged{"Inconsistent profile orientation"};
+  if (face.profile)
+    return profileInterior(ref, face, loadMatte());
+  auto jaw = face.parts[5];
+  if (jaw.size() < 5)
+    throw Unchanged{"Missing candidate contour"};
+  auto axis = jaw.front() - jaw.back();
+  double across = cv::norm(axis);
+  if (across < .65 * face.span)
+    throw Unchanged{"Degenerate candidate contour"};
+  P up = P(axis.y, -axis.x) / across;
+  if ((jaw[jaw.size() / 2] - jaw.front()).dot(up) > 0)
+    up = -up;
+  jaw.push_back(jaw.back() + up * (face.span * .68));
+  jaw.push_back(jaw.front() + up * (face.span * .68));
+  vector<cv::Point> polygon;
+  for (auto p : jaw)
+    polygon.push_back(p + P(face.box.tl() - ref.box.tl()));
+  Mat inside = Mat::zeros(ref.box.size(), CV_8U);
+  cv::fillPoly(inside, vector<vector<cv::Point>>{polygon}, 1);
+  auto dist = distanceInside(inside);
+  if (cv::norm(dist.m, cv::NORM_INF) <= .10 * face.span)
+    throw Unchanged{"Empty candidate contour"};
+  return ramp(dist / face.span, .10, .28);
+}
 struct Frame {
   const Face &face;
   Mat a, b;
@@ -151,10 +237,10 @@ inline bool valid(const V &v, double span, F *bad = nullptr,
     }
   return ok;
 }
-inline bool relax(V &v, double span, const F &support) {
+inline bool relax(V &v, double span, const F &support, int iterations = 4) {
   double step = max(1., span / 200);
   F bad(support.size());
-  for (int i = 0; i < 4; i++) {
+  for (int i = 0; i < iterations; i++) {
     if (valid(v, span, &bad))
       return true;
     int radius = ceil(step * (2 + i));

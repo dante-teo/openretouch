@@ -227,7 +227,7 @@ inline int eyelids(const Frame &ref, const Frame &f, const V &v, Mat preview,
       break;
     }
   }
-  if (count)
+  if (count && adjust.detail.lashes)
     for (P c : {left, right})
       lashes({c, axis, down, s}, ref, f, pic);
   return count;

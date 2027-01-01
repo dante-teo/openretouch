@@ -1,9 +1,8 @@
 #pragma once
-#include "face.hpp"
-#include "model.hpp"
+#include "optics.hpp"
 namespace mini {
 inline F signal(const Frame &ref, Mat native, Size output) {
-  double s = max(.5, ref.face.span / 208);
+  double s = ref.face.detailScale();
   auto raw = luma(ref.a);
   int side = max(native.rows, native.cols);
   if (side > 3072)
@@ -41,8 +40,9 @@ inline F lowpass(F x, double s) {
   return resize(blur(resize(x, small, area), s / step), x.size(), cubic);
 }
 struct Renderer {
-  F a, weight, trust;
-  double s, width;
+  F a, weight;
+  double s;
+  const DetailPolicy &detail;
   const Model &model;
   F correct(F c) const {
     auto small = scaled(a.size(), 1 / (3 * s));
@@ -103,23 +103,48 @@ struct Renderer {
     add({e / 6, activity(a) / 6, skin, absolute(mu) / 12, sd / 12,
          absolute(mu) / (sd + 2)});
     auto gates = model.contours(attrs);
-    auto sum = proposals[0] * resize(gates[0], a.size());
+    constexpr float gain[] = {1.55, 1.42, 1.28, 1.12, 1};
+    auto sum = proposals[0] * gain[0] * resize(gates[0], a.size());
     for (int i = 1; i < 5; i++)
-      sum = sum + proposals[i] * resize(gates[i], a.size());
+      sum = sum + proposals[i] * gain[i] * resize(gates[i], a.size());
     auto cap = 4 + 120 * h * h / (sq(h) + 65),
          change = cap * tanhPlane(sum / cap);
     auto shade = blur(change * skin, 3.62 * s) / (blur(skin, 3.62 * s) + .09);
-    d = weight * ((change - resize(gates[5], a.size()) * shade) *
-                  (1 - resize(gates[6], a.size()) * skin));
+    d = weight * (change - resize(gates[5], a.size()) * shade) *
+        (1 - resize(gates[6], a.size()) * skin);
     auto budget = 3.8 + 125 * sq(sq(1 - skin));
     d = d / root(root(1 + sq(sq(d / budget))));
-    auto before = c - blur(c, 1.44 * s), after = c + d - blur(c + d, 1.44 * s);
-    auto energy = [&](F v) { return root(blur(sq(v), 3.8 * s) + 1.4); };
-    return d + weight * (before * .35 + after * .65) *
-                   clip(energy(before) / energy(after) - 1, 0, .38);
+    auto before = c - blur(c, 1.4 * s), after = before + d - blur(d, 1.4 * s);
+    auto energy = [&](F v) { return blur(sq(v), 3.8 * s) + 1.4; };
+    auto restore = weight *
+                   clip(root(energy(before) / energy(after)) - 1, 0, .75) *
+                   (.65 + resize(gates[7], a.size()));
+    return d + restore * (.65 * before + .35 * after);
   }
   void operator()(Mat pic) const {
-    auto d = correct(blur(luma(pic), width)) * trust;
+    if (!detail.transfer)
+      return;
+    double ratio = detail.ratio;
+    double small =
+        ratio > 1 ? 1 - ramp(Face::detailSpan * s / ratio, 62, 106) : 0;
+    auto c = luma(pic);
+    auto d = correct(blur(
+        c, max(detail.width, small * .315 * sqrt(max(0., ratio * ratio - 1)))));
+    auto power = [&](F x) {
+      return blur(sq(gradient(blur(x, 1.1 * s), s)), 3.6 * s) + 4;
+    };
+    d = d * (1 - .48 * ramp(blur(c, 3 * s), 85, 164) *
+                     ramp(root(power(c) / power(a)), 1.15, 1.95));
+    if (small > 0) {
+      d = (d + small * (blur(d, .475 * ratio) - d)) * (1 + .35 * small);
+      double scale = max(.85, 1.28 * s);
+      auto p = c - blur(c, scale), q = c + d - blur(c + d, scale);
+      auto amount =
+          root((blur(sq(p), 4 * s) + 1.4) / (blur(sq(q), 4 * s) + 1.4));
+      d = d + small * weight * clip(amount - 1, 0, .8) * (1.60 * q);
+      d.m.setTo(0, weight.m <= 0);
+    }
+    d = d * detail.trust;
     auto floor = generate(pic.size(), [&](int i) {
       auto p = pic.ptr<cv::Vec3b>()[i];
       return min({p[0], p[1], p[2]});

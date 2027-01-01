@@ -115,13 +115,13 @@ Imports reference your originals by default. Use `import --copy` to embed a copy
 
 ### Correct a generated portrait
 
-On macOS, use [asdRefine Mini V4](docs/portrait-restoration.md#frame-refinement) when a generated portrait changes the eyes or smile. Prepare the full original photo at stage 0, import the unrefined ImageGen PNG with `"portrait":true`, and set `"landmarks":{"type":"refine"}`. Refine runs offline with Apple Vision and embedded weights. It needs neither a Quality intermediate nor a MediaPipe installation.
+On macOS, use [asdRefine Mini V5](docs/portrait-restoration.md#frame-refinement) when a generated portrait changes the eyes, smile or jawline. Use the same pose and framing in both images. Prepare the full original photo at stage 0, import the unrefined ImageGen PNG with `"portrait":true`, and set `"landmarks":{"type":"refine"}`. Refine runs offline with Apple Vision and embedded weights. It needs neither a Quality intermediate nor a MediaPipe installation.
 
 [Review the correction](docs/portrait-restoration.md#3-review-the-proposed-correction) before accepting it. Acceptance creates a separate photo at the candidate’s native resolution. If the result is `unchanged`, the review explains why and acceptance keeps the candidate as supplied.
 
 To [choose a source for each region](docs/portrait-restoration.md#use-different-sources-for-the-eyes-mouth-and-skin), use the separate point workflow. Omitting `landmarks` selects [automatic detection](docs/portrait-restoration.md#default-automatic-detection), which needs Apple Silicon and MediaPipe. You can also [supply points manually](docs/portrait-restoration.md#supply-measurements-when-needed) and use a [Quality export](examples/upscale.md#compare-strengths) for selected features.
 
-**Project compatibility.** Keep a copy if you use an older editor. A portrait import requires format 2. Saving regional sources requires at least format 3, even after undo. Older raster reviews use format 4. **Saving a Mini V4 review requires project format 5**, even before you accept it. Ordinary patch previews and export reviews leave the format unchanged.
+**Project compatibility.** Keep a copy if you use an older editor. A portrait import requires format 2. Saving regional sources requires at least format 3, even after undo. Pre-Mini raster reviews use format 4. **Saving a Mini V4 or V5 review requires project format 5**, even before you accept it. Reopening a V4 review preserves its correction. To use V5, create a new review from the original and unrefined candidate. Ordinary patch previews and export reviews leave the format unchanged.
 
 ### Review a final export
 

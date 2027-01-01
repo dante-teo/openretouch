@@ -17,7 +17,7 @@ fn main() {
         .include(prefix.join("include/opencv4"))
         .opt_level(3)
         .file(format!("{dir}/native.mm"))
-        .compile("mini_v4");
+        .compile("mini_v5");
     for path in ["lib", "lib/opencv4/3rdparty"] {
         println!(
             "cargo:rustc-link-search=native={}",
@@ -46,7 +46,7 @@ fn main() {
         );
         println!("cargo:rustc-link-lib=static={lib}");
     }
-    for framework in ["AppKit", "Vision", "Accelerate"] {
+    for framework in ["AppKit", "Vision", "Accelerate", "CoreVideo"] {
         println!("cargo:rustc-link-lib=framework={framework}");
     }
 }

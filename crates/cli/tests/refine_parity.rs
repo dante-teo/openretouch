@@ -5,7 +5,7 @@ use serde_json::json;
 use std::{fs, path::PathBuf};
 
 #[test]
-#[ignore = "optional private original, candidate and frozen Mini V4 triplets"]
+#[ignore = "optional private original, candidate and frozen Mini V5 triplets"]
 fn refine_export_parity() {
     let root = PathBuf::from(std::env::var_os("PORTRAIT_CASES").unwrap())
         .canonicalize()

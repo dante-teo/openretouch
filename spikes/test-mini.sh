@@ -8,4 +8,4 @@ trap 'rm -f "$work/check"; rmdir "$work"' EXIT
 clang++ -O3 -std=c++20 -I"$mini" -I"$cv/include/opencv4" spikes/test-mini.cpp \
     -L"$cv/lib" -L"$cv/lib/opencv4/3rdparty" -lopencv_photo -lopencv_imgproc \
     -lopencv_core -lzlib -framework Accelerate -o "$work/check"
-"$work/check" "$mini/asdrefine-mini-v4.asrf"
+"$work/check" "$mini/asdrefine-mini-v5.asrf"

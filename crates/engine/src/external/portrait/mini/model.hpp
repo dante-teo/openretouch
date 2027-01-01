@@ -123,12 +123,12 @@ struct Model {
   Network flow, edge, selector, contours, registration, evidence;
   explicit Model(Reader r)
       : flow(r, 20, 3, 3, true), edge(r, 12, 2, 1, true),
-        selector(r, 21, 2, 1, true), contours(r, 38, 10, 7),
+        selector(r, 21, 2, 1, true), contours(r, 38, 20, 8),
         registration(r, 24, 10, 4), evidence(r, 26, 8, 2) {
     CV_Assert(r.p == r.end);
   }
   static const Model &get(const uint8_t *p, size_t len) {
-    CV_Assert(len == 2759 && memcmp(p, "ASRF\5\3\10", 7) == 0);
+    CV_Assert(len == 3721 && memcmp(p, "ASRF\6\3\10", 7) == 0);
     static const Model model(Reader{p + 7, p + len - 32});
     return model;
   }

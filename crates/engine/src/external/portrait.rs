@@ -37,7 +37,7 @@ pub enum PortraitLandmarks {
     #[default]
     Automatic,
     #[schemars(
-        description = "asdRefine Mini V4 on the original photograph and unrefined candidate (macOS)."
+        description = "asdRefine Mini V5 on the original photograph and unrefined candidate (macOS)."
     )]
     Refine,
     Vision {
@@ -263,7 +263,7 @@ impl Project {
         let frame = matches!(request.landmarks, PortraitLandmarks::Refine);
         let key = project::signature(
             if frame {
-                "portrait-mini-v4"
+                "portrait-mini-v5"
             } else {
                 "portrait-points-v2"
             },
