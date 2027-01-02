@@ -1,4 +1,37 @@
-# Recreate the visual showcase
+# Product
+
+OpenRetouch lets photographers and agents share an editable project, inspect a proposed
+change and reproduce a delivery. A successful workflow leaves enough evidence for a
+second person to identify the source, revision and exported result.
+
+## Workflow requirements
+
+| Stage | Expected behavior |
+| --- | --- |
+| Acquire | Leave originals untouched. Reference a file by default, relink moved sources or embed originals with `import --copy` for portable handoff. Verify the project before sharing. |
+| Develop | Support local JPEG, PNG and TIFF editing. Report missing RAW, HEIC and analysis dependencies explicitly. Allow a new development revision without overwriting the capture. |
+| Edit | Keep operations, masks and revisions addressable. Preview compound changes without committing. Respect protected pixels and preserve undo and redo history. |
+| Review | Compare revisions, inspect donor texture and effective masks, and review external corrections before acceptance. Keep the candidate at its native resolution for portrait acceptance. |
+| Deliver | Pin the revision and settings, detect collisions, track each attempt and verify artifacts on resume. Preserve completed exports if optional review generation fails. |
+| Automate | Provide machine-readable capabilities, schemas, results and errors. Support revision guards and replay of request IDs where advertised. Keep progress separate from JSON results. |
+
+For a portable handoff, import with `--copy`, include the JSON project and a comparison
+preview, and run `project validate` after moving the project away from the originals.
+A preview alone cannot recover the edit history. Treat embedded images, paths and review
+folders as private. For installation and a first edit, see the [quick start](../README.md#quick-start).
+
+## Choosing a workflow
+
+- For a local defect, start with a heal or a protected adjustment. For a result made in
+  another editor, [prepare a pinned crop](#round-trip-an-external-edit-as-a-patch).
+- For changed facial structure, [review a portrait correction](DESIGNS.md#generative-portrait-restoration).
+  A measured alignment or model score cannot establish likeness. Review expression and contours visually.
+- For larger output, [compare upscaling modes](DESIGNS.md#fast-and-quality-upscaling).
+  Inspect generated detail at delivery size.
+- For a shoot, reuse presets, inspect a contact sheet and check the
+  [decoded delivery](DESIGNS.md#review-and-repair-a-delivered-photo) before approval.
+
+## Recreate the visual showcase
 
 Use a current OpenRetouch build, `jq`, and a shell. For the patch review recipe, check that `openretouch external apply --help` lists `--review`. Save the photos you need at full resolution in a fresh folder using the names below. First run the helper block, then copy any recipe into the same terminal. Each recipe creates its own project and leaves the source photos untouched.
 
@@ -32,11 +65,11 @@ save_mask() {
 }
 ```
 
-## Recolor the jacket
+### Recolor the jacket
 
 Intersect a hue mask with a rectangle around the outfit. The resulting mask limits the change to saturated yellows in that area.
 
-![Liu Yifei’s jacket in its original gold and after a masked teal recolor](../docs/images/before-after.jpg)
+![Liu Yifei’s jacket in its original gold and after a masked teal recolor](images/before-after.jpg)
 
 ```sh
 start_demo recolor liu.jpg
@@ -58,11 +91,11 @@ run op add "$photo" --parameters jacket-color.json
 run inspect compare "$photo" --max-edge 650 -o liu-yifei-recolor.jpg
 ```
 
-## Make a black-and-white portrait
+### Make a black-and-white portrait
 
 Remove saturation, then shape contrast with a tone curve. Both adjustments can be changed independently later.
 
-![Tang Wei’s warm portrait beside the black-and-white revision](../docs/images/tang-wei-monochrome.jpg)
+![Tang Wei’s warm portrait beside the black-and-white revision](images/tang-wei-monochrome.jpg)
 
 ```sh
 start_demo monochrome tang.png
@@ -81,11 +114,11 @@ run op add "$photo" --parameters curve.json
 run inspect compare "$photo" --max-edge 560 -o tang-wei-monochrome.jpg
 ```
 
-## Heal a stray hair
+### Heal a stray hair
 
 Trace a strand near the eye with a narrow brush and give it a nearby skin sample as a donor. Compare only the affected region at native resolution.
 
-![A stray hair in the temple close-up on the left and the healed area on the right](../docs/images/tang-wei-heal.jpg)
+![A stray hair in the temple close-up on the left and the healed area on the right](images/tang-wei-heal.jpg)
 
 ```sh
 start_demo heal tang.png
@@ -120,11 +153,11 @@ operation=$(run op add "$photo" --parameters heal-adjustment.json |
 run retouch inspect "$photo" "$operation" --roi 560,355,295,280 --quality 92 -o tang-wei-heal.jpg
 ```
 
-## Reframe the kitten
+### Reframe the kitten
 
 Crop using pixel coordinates in the original image. The saved original and the tighter crop can be rendered from the same project.
 
-![A kitten in the meadow before and after a crop brings its face and the daisies closer](../docs/images/kitten-reframe.jpg)
+![A kitten in the meadow before and after a crop brings its face and the daisies closer](images/kitten-reframe.jpg)
 
 ```sh
 start_demo reframe kitten.jpg
@@ -132,11 +165,11 @@ run op crop "$photo" --x 980 --y 560 --width 2540 --height 1720
 run inspect compare "$photo" --max-edge 690 -o kitten-reframe.jpg
 ```
 
-## Correct a strong color cast
+### Correct a strong color cast
 
 Cool the warm indoor lighting with white balance, then lift the shadows and compress the brightest tones. This source uses a multi-picture JPEG container. Make an SDR copy with ImageMagick first so both color recipes use the same input.
 
-![The same kitten under warm light, corrected by white balance, then separately corrected using a reference sample](../docs/images/color-corrections.jpg)
+![The same kitten under warm light, corrected by white balance, then separately corrected using a reference sample](images/color-corrections.jpg)
 
 From left to right, the original color cast, the white-balance correction, and the reference-based correction from the next recipe.
 
@@ -150,7 +183,7 @@ add_adjustment wb-tone '{"type":"photographic","parameters":{
 run inspect compare "$photo" --max-edge 580 -o white-balance.jpg
 ```
 
-## Match color to a reference
+### Match color to a reference
 
 Save OKLab statistics from a pale-fur region in another photo. Use that sample to correct the color of a comparable area in the target. Tone, chroma, and contrast matching have independent strengths.
 
@@ -168,11 +201,11 @@ run samples match "$photo" --settings match-settings.json
 run inspect compare "$photo" --max-edge 580 -o reference-match.jpg
 ```
 
-## Feather an edit and protect the subject
+### Feather an edit and protect the subject
 
-Darken the meadow with a local exposure adjustment. A feathered protection mask reduces the adjustment over the kitten. The effective-mask view shows the coverage after protection is applied. [Effective mask close-up](../docs/images/effective-coverage.jpg)
+Darken the meadow with a local exposure adjustment. A feathered protection mask reduces the adjustment over the kitten. The effective-mask view shows the coverage after protection is applied. [Effective mask close-up](images/effective-coverage.jpg)
 
-![The meadow before and after darkening, with the kitten’s face kept bright by a feathered protection mask](../docs/images/protected-mask.jpg)
+![The meadow before and after darkening, with the kitten’s face kept bright by a feathered protection mask](images/protected-mask.jpg)
 
 ```sh
 start_demo protected-mask kitten.jpg
@@ -190,11 +223,11 @@ run inspect compare "$photo" --max-edge 580 -o protected-mask.jpg
 run masks effective "$photo" "$operation" --roi 950,620,760,560 -o effective-coverage.jpg
 ```
 
-## Compare three strengths of one style
+### Compare three strengths of one style
 
 Group white balance and tonal contrast under a single shared control. The comparison shows three strengths without changing the current revision. The same style can be applied to other photos in the project.
 
-![OpenRetouch contact strip of Tang Wei’s portrait at 0, 50, and 100 percent style strength](../docs/images/style-strengths.jpg)
+![OpenRetouch contact strip of Tang Wei’s portrait at 0, 50, and 100 percent style strength](images/style-strengths.jpg)
 
 ```sh
 start_demo style tang.png
@@ -217,11 +250,11 @@ run styles set "$style" --strength 0.55
 run styles show "$style" "$second"
 ```
 
-## Refine skin texture and inspect the frequency bands
+### Refine skin texture and inspect the frequency bands
 
 Use a local frequency-based edit on Tang Wei’s cheek. Smooth low-frequency tonal variation, keep high-frequency texture, then inspect the two frequency bands alongside the native before-and-after.
 
-![Tang Wei’s cheek before and after texture refinement, followed by the low and high frequency evidence panels](../docs/images/frequency-bands.jpg)
+![Tang Wei’s cheek before and after texture refinement, followed by the low and high frequency evidence panels](images/frequency-bands.jpg)
 
 ```sh
 start_demo frequency tang.png
@@ -236,11 +269,11 @@ run retouch inspect "$photo" "$operation" --roi 450,540,380,400 --view low-frequ
 run retouch inspect "$photo" "$operation" --roi 450,540,380,400 --view high-frequency -o frequency-high.jpg
 ```
 
-## Detect flyaways for manual review
+### Detect flyaways for manual review
 
 Scan a small area beside Tang Wei’s hairline and render the proposed paths. The detector saves suggestions against the current revision for review.
 
-![Native crop of Tang Wei’s temple overlaid with the detector’s yellow candidate paths](../docs/images/flyaway-candidates.jpg)
+![Native crop of Tang Wei’s temple overlaid with the detector’s yellow candidate paths](images/flyaway-candidates.jpg)
 
 ```sh
 start_demo flyaways tang.png
@@ -265,11 +298,11 @@ run retouch hair repair "$strands" strand-repair.json --expect-revision "$revisi
 run inspect compare "$photo" --roi 600,245,300,420 -o flyaway-repair.jpg
 ```
 
-## Nudge an edge while pinning a background line
+### Nudge an edge while pinning a background line
 
 Use a Liquify push to move part of the jacket outline. A fixed line constrains the nearby door trim. The native comparison and grid let you inspect the extent of the displacement.
 
-![Jacket outline before and after a local push, with a straight door edge and a displacement grid](../docs/images/constrained-warp.jpg)
+![Jacket outline before and after a local push, with a straight door edge and a displacement grid](images/constrained-warp.jpg)
 
 ```sh
 start_demo constrained-warp liu.jpg
@@ -283,11 +316,11 @@ run retouch inspect "$photo" "$operation" --roi 1100,1450,440,450 -o constrained
 run retouch inspect "$photo" "$operation" --roi 1100,1450,440,450 --view grid -o warp-grid.jpg
 ```
 
-## Preview a clipping correction before accepting it
+### Preview a clipping correction before accepting it
 
 Add a deliberately strong exposure edit so `review batch` can flag clipping. Try a lower exposure, inspect the staged comparison, and accept the trial only after review.
 
-![Clipped highlights in the accepted exposure edit beside restored detail in the staged correction trial](../docs/images/clipping-trial.jpg)
+![Clipped highlights in the accepted exposure edit beside restored detail in the staged correction trial](images/clipping-trial.jpg)
 
 ```sh
 start_demo correction-trial liu.jpg
@@ -308,13 +341,13 @@ After you review the comparison, run the following to commit the change and chec
 run review accept lower-exposure.json --verify
 ```
 
-## Round-trip an external edit as a patch
+### Round-trip an external edit as a patch
 
-For a generated portrait that should keep its own resolution and lighting, use [Generative Portrait Restoration](../docs/portrait-restoration.md). The patch workflow below places the returned pixels back onto the original photo’s grid.
+For a generated portrait that should keep its own resolution and lighting, use [Generative Portrait Restoration](DESIGNS.md#generative-portrait-restoration). The patch workflow below places the returned pixels back onto the original photo’s grid.
 
 Send a native-size crop to another image editor. In this example ImageMagick covers a bright yellow flower with nearby grass. You can also open `patch-input.png` in your editor of choice and save a same-size `patch-edited.png`. Bring the resulting PNG back as a candidate, compare it, and apply it as a feathered operation on the pinned revision. The project embeds the applied inputs and exposes the patch’s effective blend as evidence.
 
-![The bright yellow flower at upper left disappears after an externally edited crop is applied back as a patch](../docs/images/external-round-trip.jpg)
+![The bright yellow flower at upper left disappears after an externally edited crop is applied back as a patch](images/external-round-trip.jpg)
 
 ```sh
 start_demo external-patch kitten.jpg
@@ -338,7 +371,7 @@ run external compare "$preparation" > patch-candidates.json
 jq -er '.result.data.artifact.path' patch-candidates.json
 ```
 
-### Check the applied patch at native resolution
+#### Check the applied patch at native resolution
 
 Open the candidate comparison first. If you accept the result, run the block below. **Applying saves a revision before generating the review.** Keep the response file so you can inspect the same operation again, even after other edits. Reuse the request ID only to retry the same application. Give a replacement patch a new ID.
 
@@ -365,7 +398,7 @@ Colors can mix at feathered edges. If a regional candidate completely replaces a
 
 Each panel includes up to 32 pixels of surrounding context. When the padded area exceeds 1,024 pixels on either axis, adjacent sheets overlap by 64 pixels. Each sheet records its pixel bounds in `region`. The inspection cache can evict old sheets. Copy any PNGs you want to keep to a separate folder.
 
-### Recheck without applying again
+#### Recheck without applying again
 
 If `review_error` is present and non-null, **the edit is already saved**. Resolve the reported issue, then regenerate the sheets with the recorded IDs. Use the same command whenever you need to isolate the step that introduced a seam.
 
@@ -399,13 +432,13 @@ run external evidence "$photo" "$operation" --view difference > patch-evidence.j
 run inspect compare "$photo" --roi 240,695,1810,1100 -o external-round-trip.jpg
 ```
 
-For a final check after resizing and encoding, [review the delivered file and reopen a repair at the same coordinates](../docs/export-review.md).
+For a final check after resizing and encoding, [review the delivered file and reopen a repair at the same coordinates](DESIGNS.md#review-and-repair-a-delivered-photo).
 
-## Build a labeled contact sheet
+### Build a labeled contact sheet
 
 Import a handful of photos and inspect their current revisions in one file. The CLI includes each photo’s short ID, which you can use to open that photo or pass it to a batch selection.
 
-![A labeled contact sheet showing Liu Yifei, Tang Wei, and a kitten from one OpenRetouch project](../docs/images/session-contact.jpg)
+![A labeled contact sheet showing Liu Yifei, Tang Wei, and a kitten from one OpenRetouch project](images/session-contact.jpg)
 
 ```sh
 start_demo contact liu.jpg
@@ -413,11 +446,11 @@ others=$(run import tang.png kitten.jpg | jq -er '[.result.data[].short_id] | jo
 run inspect contact "$photo,$others" --columns 3 --cell 320 -o contact-sheet.jpg
 ```
 
-## Deliver five versions of each photo in one batch
+### Deliver five versions of each photo in one batch
 
-Run the repository’s delivery example on a pair of photos. It dry-runs the plan, writes five formats or sizes per photo, verifies each output job, and reopens the saved project. The outputs include a 4:5 crop, a 16-bit ProPhoto RGB TIFF, and a version with two positioned SVG watermarks. [Batch delivery script](batch-delivery.sh)
+Run the repository’s delivery example on a pair of photos. It dry-runs the plan, writes five formats or sizes per photo, verifies each output job, and reopens the saved project. The outputs include a 4:5 crop, a 16-bit ProPhoto RGB TIFF, and a version with two positioned SVG watermarks. [Batch delivery script](../examples/batch-delivery.sh)
 
-![Two rows of OpenRetouch exports, each showing a 16-bit PNG master preview, a 4-to-5 crop, and the dual-watermark output](../docs/images/batch-delivery.jpg)
+![Two rows of OpenRetouch exports, each showing a 16-bit PNG master preview, a 4-to-5 crop, and the dual-watermark output](images/batch-delivery.jpg)
 
 Each row shows the master PNG, the social crop, and the dual-watermark JPEG in that order.
 
@@ -425,11 +458,11 @@ Each row shows the master PNG, the social crop, and the dual-watermark JPEG in t
 bash /path/to/openretouch/examples/batch-delivery.sh delivered liu.jpg tang.png
 ```
 
-## Develop a camera RAW to a new revision
+### Develop a camera RAW to a new revision
 
 Set up RawTherapee 5.13 first. Use the Sony sample from the repository’s camera qualification set and save it as `Sony-DSC-R1.SR2`. The comparison shows the baseline RAW conversion alongside new exposure, highlight recovery, and hot-pixel settings. [Sample download](https://github.com/tellodaniel/revelraw-sample-raw-files/releases/download/v1/Sony-DSC-R1.SR2) · [Fixture provenance](../spikes/benchmark/corpus.json)
 
-![Baseline Sony RAW conversion of orange poppies beside the brighter revised development](../docs/images/raw-development.jpg)
+![Baseline Sony RAW conversion of orange poppies beside the brighter revised development](images/raw-development.jpg)
 
 ```sh
 start_demo camera-raw Sony-DSC-R1.SR2
@@ -438,11 +471,11 @@ run raw develop "$photo" --settings develop.json
 run inspect compare "$photo" --max-edge 590 -o raw-development.jpg
 ```
 
-## Compare regular resizing with local NMKD upscaling
+### Compare regular resizing with local NMKD upscaling
 
-Use the worker, model and ONNX Runtime from the [NMKD setup guide](nmkd-upscale.md). This example creates a small crop on purpose, then renders it at the same final size with the regular resizer and with NMKD Superscale 8×. The source crop measures 128 pixels on the long edge. Both exports measure 1,024 pixels on the long edge.
+Use the worker, model and ONNX Runtime from the [NMKD setup guide](DESIGNS.md#export-with-nmkd-superscale-8). This example creates a small crop on purpose, then renders it at the same final size with the regular resizer and with NMKD Superscale 8×. The source crop measures 128 pixels on the long edge. Both exports measure 1,024 pixels on the long edge.
 
-![Equal-size crops of the kitten from regular resizing and NMKD upscaling, showing the model’s different treatment of fur and whiskers](../docs/images/nmkd-comparison.jpg)
+![Equal-size crops of the kitten from regular resizing and NMKD upscaling, showing the model’s different treatment of fur and whiskers](images/nmkd-comparison.jpg)
 
 Regular resize on the left, NMKD on the right. The comparison shows the same portion of each export at native scale.
 
@@ -455,13 +488,13 @@ run export "$photo" --settings resize-only.json -o regular-resize.png
 run export "$photo" --settings resize-nmkd.json -o nmkd-resize.png
 ```
 
-## Other workflows to try
+### Other workflows to try
 
 | Goal | Example |
 | --- | --- |
-| Move an edit back or forward in history | [Update, undo, compare, and export a pinned revision](workflow.sh) |
-| Make several guarded edits together | [Resolve two masks and apply a protected adjustment atomically](selection-workflow.sh) |
-| Reuse a look across several photos | [Capture tone and color operations as a preset and apply them to another photo](base-correction.sh) |
-| Check a frame before sending it to print | [Run `inspect clipping` and export with explicit ICC and metadata options](base-correction.sh) |
-| Analyze people and object boundaries with local models | [Run the Apple Silicon subject and mask qualification with pinned inputs](../docs/development.md#apple-silicon-vision) |
+| Move an edit back or forward in history | [Update, undo, compare, and export a pinned revision](../examples/workflow.sh) |
+| Make several guarded edits together | [Resolve two masks and apply a protected adjustment atomically](../examples/selection-workflow.sh) |
+| Reuse a look across several photos | [Capture tone and color operations as a preset and apply them to another photo](../examples/base-correction.sh) |
+| Check a frame before sending it to print | [Run `inspect clipping` and export with explicit ICC and metadata options](../examples/base-correction.sh) |
+| Analyze people and object boundaries with local models | [Run the Apple Silicon subject and mask qualification with pinned inputs](ARCHITECTURE.md#apple-silicon-vision) |
 | Check support for a particular camera RAW | [Run the nine-format RAW qualification on Linux](../spikes/qualify-raw-matrix.sh) |

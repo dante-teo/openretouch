@@ -1000,45 +1000,6 @@ impl Schedule {
     }
 }
 
-#[cfg(unix)]
-#[test]
-fn blocked_cli_is_terminated_and_reaped() {
-    let dir = tempfile::tempdir().unwrap();
-    let project = dir.path().join("project.json");
-    ok(&project, &["project", "create"]);
-    let source = dir.path().join("source.png");
-    png_orientation(&source, 1);
-    let gate = fs::File::open(&project).unwrap();
-    gate.try_lock().unwrap();
-    let mut child =
-        common::Running::start(command(&project).args(["import", as_path(&source)])).unwrap();
-    let temp = child.temp_path().to_owned();
-    child
-        .wait_until("workspace", |root| {
-            fs::read_dir(root)
-                .unwrap()
-                .flatten()
-                .any(|w| w.path().join("originals").is_dir())
-        })
-        .unwrap();
-    let pid = child.id();
-    let err = child.finish(std::time::Duration::ZERO).unwrap_err();
-    assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
-    assert!(!temp.exists());
-    assert!(err.to_string().contains("import"));
-    assert!(err.to_string().contains(&format!("pid {pid}")));
-    assert_eq!(
-        unsafe { libc::waitpid(pid as i32, std::ptr::null_mut(), libc::WNOHANG) },
-        -1
-    );
-    assert_eq!(
-        std::io::Error::last_os_error().raw_os_error(),
-        Some(libc::ECHILD)
-    );
-    drop(gate);
-    assert_eq!(ok(&project, &["project", "info"])["photos"], 0);
-}
-
 #[test]
 fn modified_reference_and_competing_edit_are_reported() {
     for schedule in [

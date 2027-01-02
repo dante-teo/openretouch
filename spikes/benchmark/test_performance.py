@@ -5,7 +5,6 @@ import ctypes
 import json
 import os
 import signal
-import socket
 import subprocess
 from time import monotonic, sleep
 from threading import Event
@@ -16,6 +15,8 @@ import unittest
 from unittest.mock import patch
 
 from PIL import Image, ImageCms
+
+from worker_probe import worker_probe
 
 from validate_performance import (Replay, cancel_and_recover, contact_panel_digest, output_mismatches,
                                   run_portrait, running_job, verify_revision, wait_for_exit)
@@ -67,8 +68,6 @@ class ReplayFixture(unittest.TestCase):
 
 
 class ProcessReplayTests(ReplayFixture):
-    integration = True
-
     def executable(self, body):
         executable = self.directory / "cli"
         executable.write_text(f"#!{sys.executable}\n" + body)
@@ -90,23 +89,17 @@ class ProcessReplayTests(ReplayFixture):
         for mode in ("expired", "observer-error", "exited-leader"):
             fail = mode != "expired"
             exited = mode == "exited-leader"
-            with self.subTest(mode=mode), socket.socket() as listener:
-                listener.bind(("127.0.0.1", 0))
-                listener.listen()
-                listener.settimeout(30)
-                body = ("import os, socket, sys\n"
+            probe = self.directory / (mode + ".pipe")
+            with self.subTest(mode=mode), worker_probe(probe) as receive:
+                body = ("import os, signal, sys\n"
                         f"if os.fork():\n    {'pass' if exited else 'os.wait()'}\n    sys.exit()\n"
-                        f"s = socket.create_connection({listener.getsockname()!r})\n"
-                        "s.sendall(b'R')\ns.recv(1)\n")
-                pids, connections = [], []
+                        f"probe = open({str(probe)!r}, 'wb', buffering=0)\n"
+                        "probe.write(b'R')\nsignal.pause()\n")
+                pids = []
 
                 def deadline(pid, timeout):
                     pids.append(pid)
-                    conn, _ = listener.accept()
-                    connections.append(conn)
-                    self.addCleanup(conn.close)
-                    conn.settimeout(30)
-                    self.assertEqual(conn.recv(1), b'R', "worker did not announce readiness")
+                    self.assertEqual(receive(), b'R', "worker did not announce readiness")
                     if exited:
                         await_exited(pid)
                     if fail:
@@ -120,7 +113,7 @@ class ProcessReplayTests(ReplayFixture):
                 event = json.loads((replay.directory / "measurements.json").read_text())["blocked"]
                 self.assertEqual(event["status"], "failed")
                 self.assertEqual(event["exit_status"], 0 if exited else -signal.SIGKILL)
-                self.assertEqual(connections[0].recv(1), b"", "group descendant still alive")
+                self.assertEqual(receive(), b"", "group descendant still alive")
                 with self.assertRaises(ChildProcessError):
                     os.waitpid(pids[0], os.WNOHANG)
 

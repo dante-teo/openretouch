@@ -1,4 +1,3 @@
-# Python 3.12. ImageMagick and system time are provided by the host.
+# Python 3.12. External media tools are only needed for acceptance runs.
 numpy==2.3.5
 Pillow==13.0.0
-scipy==1.17.0

@@ -192,6 +192,7 @@ def main(paths):
 
 
 if __name__ == '__main__':
-    paths = sys.argv[1:] or subprocess.check_output(
-        ['git', 'ls-files', '-z'], text=True).split('\0')[:-1]
-    sys.exit(main(map(Path, paths)))
+    if sys.argv[1:]:
+        sys.exit(main(map(Path, sys.argv[1:])))
+    files = subprocess.check_output(['git', 'ls-files', '-z'], text=True)
+    sys.exit(main(path for path in map(Path, files.split('\0')) if path.is_file()))

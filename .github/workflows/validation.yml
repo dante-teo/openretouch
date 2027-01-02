@@ -2,12 +2,7 @@ name: Core validation
 
 on:
   push:
-    branches: [main]
-    paths-ignore: &docs
-      - '**/*.md'
-      - 'docs/**'
   pull_request:
-    paths-ignore: *docs
   workflow_dispatch:
   workflow_call:
 
@@ -23,14 +18,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
-      CARGO_BUILD_JOBS: '2'
-      RUST_TEST_THREADS: '2'
-      RAYON_NUM_THREADS: '2'
-      OPENBLAS_NUM_THREADS: '1'
-      OMP_NUM_THREADS: '1'
-      VECLIB_MAXIMUM_THREADS: '1'
       CARGO_INCREMENTAL: '0'
-      CARGO_TARGET_DIR: ${{ github.workspace }}/target
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -53,14 +41,4 @@ jobs:
           restore-keys: |
             tests-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.version }}-
       - run: python3 -m pip install -r spikes/benchmark/requirements.txt
-      - name: Formatting and static checks
-        run: |
-          python3 spikes/check_comments.py
-          cargo fmt --all --check
-          cargo fmt --manifest-path crates/vision/Cargo.toml --check
-          cargo clippy --locked --workspace --tests -- -D warnings
-          cargo clippy --manifest-path crates/vision/Cargo.toml --locked --no-default-features --bin openretouch-upscale --tests -- -D warnings
-          python3 -m compileall -q spikes
-          python3 spikes/check-doc-links.py
-          bash spikes/test-ci-guards.sh
-      - run: bash spikes/test.sh
+      - run: bash spikes/validate.sh

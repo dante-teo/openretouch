@@ -1,4 +1,4 @@
-#![cfg(all(feature = "e2e", target_os = "macos"))]
+#![cfg(target_os = "macos")]
 mod common;
 use common::{as_path, as_str, json_file, ok};
 use serde_json::json;

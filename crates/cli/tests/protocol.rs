@@ -1,8 +1,6 @@
 mod common;
-use common::BoundedOutput;
-
-use common::{as_path, cli, decode, invoke, ok};
-use std::fs;
+use common::{BoundedOutput, as_path, as_str, cache_dir, cli, command, decode, invoke, ok};
+use std::{fs, path::Path};
 
 #[test]
 fn skill_show_matches_repeatable_install_in_the_current_directory() {
@@ -76,7 +74,6 @@ fn skill_install_for_claude_preserves_a_custom_skill_until_forced() {
 
 #[cfg(unix)]
 #[test]
-#[ignore = "integration: Unix symlinks"]
 fn skill_install_rejects_a_symlinked_agent_directory() {
     let project = tempfile::tempdir().unwrap();
     let external = tempfile::tempdir().unwrap();
@@ -203,4 +200,77 @@ echo '[1,1]' > "$OPENRETOUCH_UPSCALE_PROGRESS"
     let result = decode(cmd.bounded_output().unwrap(), 5);
     let message = result["error"]["message"].as_str().unwrap();
     assert!(message.contains("model loading") && message.contains("sandbox"));
+}
+
+#[cfg(unix)]
+#[test]
+fn blocked_cli_is_terminated_and_reaped() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("project.json");
+    ok(&project, &["project", "create"]);
+    let source = dir.path().join("source.png");
+    image::RgbImage::new(4, 3).save(&source).unwrap();
+    let gate = fs::File::open(&project).unwrap();
+    gate.try_lock().unwrap();
+    let mut child =
+        common::Running::start(command(&project).args(["import", as_path(&source)])).unwrap();
+    let temp = child.temp_path().to_owned();
+    child
+        .wait_until("workspace", |root| {
+            fs::read_dir(root)
+                .unwrap()
+                .flatten()
+                .any(|w| w.path().join("originals").is_dir())
+        })
+        .unwrap();
+    let pid = child.id();
+    let err = child.finish(std::time::Duration::ZERO).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+    assert!(!temp.exists());
+    assert!(err.to_string().contains("import"));
+    assert!(err.to_string().contains(&format!("pid {pid}")));
+    assert_eq!(
+        unsafe { libc::waitpid(pid as i32, std::ptr::null_mut(), libc::WNOHANG) },
+        -1
+    );
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ECHILD)
+    );
+    drop(gate);
+    assert_eq!(ok(&project, &["project", "info"])["photos"], 0);
+}
+
+#[cfg(any(target_vendor = "apple", target_os = "linux"))]
+#[test]
+fn separate_fixture_roots_keep_their_cache_and_outputs() {
+    let roots = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    let setup = |root: &Path, shade| {
+        let project = root.join("project.json");
+        let source = root.join("source.png");
+        image::RgbImage::from_pixel(12, 12, image::Rgb([shade; 3]))
+            .save(&source)
+            .unwrap();
+        ok(&project, &["project", "create"]);
+        let imported = ok(&project, &["import", as_path(&source)]);
+        ok(
+            &project,
+            &[
+                "inspect",
+                "image",
+                as_str(&imported[0]["short_id"]),
+                "-o",
+                as_path(&root.join("preview.png")),
+            ],
+        );
+        (cache_dir(&project), root.join("preview.png"))
+    };
+    let (cache_a, output_a) = setup(roots[0].path(), 24);
+    let (cache_b, output_b) = setup(roots[1].path(), 98);
+    let pixels_b = fs::read(&output_b).unwrap();
+    assert_ne!(fs::read(&output_a).unwrap(), pixels_b);
+    fs::remove_file(output_a).unwrap();
+    fs::remove_dir_all(cache_a).unwrap();
+    assert!(cache_b.is_dir());
+    assert_eq!(fs::read(output_b).unwrap(), pixels_b);
 }

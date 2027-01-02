@@ -10,6 +10,7 @@ from urllib.parse import unquote, urlsplit
 
 
 ROOT = Path(__file__).resolve().parents[1]
+REPOSITORY = "https://github.com/dante-teo/openretouch/blob/main/"
 LINK = re.compile(r"!?\[[^\]\n]+\]\(([^\s)]+)\)")
 HEADING = re.compile(r"^#{1,6}\s+(.+?)\s*#*\s*$")
 
@@ -43,16 +44,20 @@ def anchors(path):
 
 
 def main():
-    tracked = subprocess.check_output(["git", "ls-files", "-z", "--", "*.md"], cwd=ROOT)
-    documents = [ROOT / os.fsdecode(name) for name in tracked.split(b"\0") if name]
+    files = subprocess.check_output(
+        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "*.md"], cwd=ROOT
+    )
+    documents = [ROOT / os.fsdecode(name) for name in files.split(b"\0") if name]
     failures = []
     for document in sorted(path for path in documents if path.is_file()):
         for number, line in prose(document):
             for match in LINK.finditer(line):
-                target = urlsplit(match[1].strip("<>"))
+                href = match[1].strip("<>")
+                target = urlsplit(href.removeprefix(REPOSITORY))
                 if target.scheme or target.netloc:
                     continue
-                path = document.parent / unquote(target.path) if target.path else document
+                base = ROOT if href.startswith(REPOSITORY) else document.parent
+                path = base / unquote(target.path) if target.path else document
                 if not path.exists() or (target.fragment and path.suffix == ".md"
                                          and unquote(target.fragment) not in anchors(path)):
                     failures.append(f"{document.relative_to(ROOT)}:{number}: {match[1]}")

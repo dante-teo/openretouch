@@ -141,20 +141,12 @@ impl Drop for Running {
             }
             let _ = child.kill();
             let _ = child.wait();
-            #[cfg(unix)]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             {
                 let session = child.id() as i32;
-                let list = Command::new("/bin/ps")
-                    .args(["-A", "-o", "pid="])
-                    .output()
-                    .expect("list fixture processes");
-                assert!(list.status.success(), "list fixture processes");
-                for pid in String::from_utf8_lossy(&list.stdout)
-                    .split_whitespace()
-                    .filter_map(|p| p.parse::<i32>().ok())
-                {
+                for pid in process_ids() {
                     unsafe {
-                        if libc::getsid(pid) == session {
+                        if pid > 0 && libc::getsid(pid) == session {
                             let group = libc::getpgid(pid);
                             if group > 0 && libc::getsid(group) == session {
                                 libc::kill(-group, libc::SIGKILL);
@@ -168,6 +160,35 @@ impl Drop for Running {
         }
     }
 }
+
+#[cfg(target_os = "macos")]
+fn process_ids() -> Vec<i32> {
+    let mut ids = vec![0_i32; 1024];
+    loop {
+        let bytes = std::mem::size_of_val(ids.as_slice());
+        let count = unsafe { libc::proc_listallpids(ids.as_mut_ptr().cast(), bytes as i32) };
+        assert!(
+            count > 0,
+            "list fixture processes: {}",
+            io::Error::last_os_error()
+        );
+        if (count as usize) < ids.len() {
+            ids.truncate(count as usize);
+            return ids;
+        }
+        ids.resize(ids.len() * 2, 0);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn process_ids() -> Vec<i32> {
+    fs::read_dir("/proc")
+        .expect("list fixture processes")
+        .map(|entry| entry.expect("process entry").file_name())
+        .filter_map(|name| name.to_str()?.parse().ok())
+        .collect()
+}
+
 const HANG_GUARD: Duration = Duration::from_secs(180);
 pub trait BoundedOutput {
     fn bounded_output(&mut self) -> io::Result<Output>;

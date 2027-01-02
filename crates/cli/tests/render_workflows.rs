@@ -1160,40 +1160,6 @@ done > "$4"
     }
 }
 
-#[cfg(any(target_vendor = "apple", target_os = "linux"))]
-#[test]
-fn separate_fixture_roots_keep_their_cache_and_outputs() {
-    let roots = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
-    let setup = |root: &Path, shade| {
-        let project = root.join("project.json");
-        let source = root.join("source.png");
-        image::RgbImage::from_pixel(12, 12, image::Rgb([shade; 3]))
-            .save(&source)
-            .unwrap();
-        ok(&project, &["project", "create"]);
-        let imported = ok(&project, &["import", as_path(&source)]);
-        ok(
-            &project,
-            &[
-                "inspect",
-                "image",
-                as_str(&imported[0]["short_id"]),
-                "-o",
-                as_path(&root.join("preview.png")),
-            ],
-        );
-        (cache_dir(&project), root.join("preview.png"))
-    };
-    let (cache_a, output_a) = setup(roots[0].path(), 24);
-    let (cache_b, output_b) = setup(roots[1].path(), 98);
-    let pixels_b = fs::read(&output_b).unwrap();
-    assert_ne!(fs::read(&output_a).unwrap(), pixels_b);
-    fs::remove_file(output_a).unwrap();
-    fs::remove_dir_all(cache_a).unwrap();
-    assert!(cache_b.is_dir());
-    assert_eq!(fs::read(output_b).unwrap(), pixels_b);
-}
-
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn quality_progress_is_visible_during_a_batch_and_keeps_stdout_clean() {

@@ -1340,7 +1340,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "integration: render pipeline"]
     fn retries_abandoned_staging_and_recovers_already_linked_output() {
         let (dir, project, photo) = fixture();
         let abandoned = store_running(&project, &photo, dir.path().join("run-again.png"));
@@ -1404,7 +1403,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "integration: render pipeline"]
     fn cancel_receipt_can_be_replayed_without_canceling_a_new_attempt() {
         let (dir, mut project, photo) = fixture();
         let job = store_running(&project, &photo, dir.path().join("retry-cancel.png"));
@@ -1432,7 +1430,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "integration: render pipeline"]
     fn running_checkpoint_observes_cancellation_from_another_connection() {
         let (dir, mut project, photo) = fixture();
         let job = store_running(&project, &photo, dir.path().join("cancel-before-write.png"));
@@ -1472,7 +1469,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "integration: render pipeline"]
     fn resized_delivery_drops_a_shared_base_when_only_owned_work_fits() {
         let (dir, project, photo) = fixture();
         let mut job = store_running(&project, &photo, dir.path().join("small.png"));
@@ -1503,7 +1499,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "integration: render pipeline"]
     fn changed_operation_preserves_prefix_cache_and_rebuilds_corrupt_entries() {
         let (_dir, mut project, photo) = fixture();
         let id = &photo.short_id;
@@ -1591,7 +1586,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "integration: render pipeline"]
     fn cold_and_warm_crops_match_masked_detail_across_filter_bands() {
         let (dir, mut project, _) = fixture();
         let source = dir.path().join("detail.jpg");
@@ -1678,7 +1672,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "integration: render pipeline"]
     fn fused_rotations_ignore_resampled_prefix_and_survive_no_op_edits() {
         let (_dir, mut project, photo) = fixture();
         let first = project

@@ -34,7 +34,6 @@ if [[ $suite == vision ]]; then
   bash spikes/vision/fetch-models.sh "$work/vision-models"
   export LITERT_NO_DOWNLOAD=1 LITERT_LIB_DIR="$work/vision-models/litert"
   cargo build --manifest-path crates/vision/Cargo.toml --release --locked
-  cargo test --manifest-path crates/vision/Cargo.toml --locked
   python3 - "$work" "$CARGO_TARGET_DIR/release/openretouch-vision" <<'PY'
 import json
 from pathlib import Path

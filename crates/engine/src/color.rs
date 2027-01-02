@@ -615,7 +615,6 @@ mod tests {
         }
     }
     #[test]
-    #[ignore = "integration: TIFF round trip"]
     fn tagged_float_tiff_keeps_linear_samples_above_one() {
         use image::{ExtendedColorType, ImageEncoder, codecs::tiff::TiffEncoder};
         let mut file = tempfile::tempfile().unwrap();

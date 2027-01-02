@@ -15,9 +15,7 @@ ROOT = Path(__file__).resolve().parent.parent
 DISTRIBUTION_FILES = ("Cargo.lock", "LICENSE", "THIRD_PARTY_NOTICES.md")
 HOMEBREW_DIRS = ("examples", "spikes")
 SUPPORT_FILES = (
-    "examples/compound-portrait.zh-CN.md",
-    "examples/nmkd-upscale.md",
-    "examples/upscale.md",
+    "docs/DESIGNS.md",
     "examples/upscale-editor.html",
     "examples/setup-kandinsky.sh",
     "spikes/vision/convert-nmkd.py",
@@ -26,7 +24,7 @@ SUPPORT_FILES = (
 
 def tracked_support_files():
     paths = subprocess.check_output(
-        ["git", "ls-files", "-z", "--", *HOMEBREW_DIRS], cwd=ROOT
+        ["git", "ls-files", "-z", "--", *HOMEBREW_DIRS, *SUPPORT_FILES], cwd=ROOT
     )
     return {os.fsdecode(path) for path in paths.split(b"\0") if path}
 
@@ -65,7 +63,7 @@ def verify_archive(archive, version, support):
         destination = Path(temporary)
         with tarfile.open(archive, "r:gz") as tar:
             included = {entry.name for entry in tar if not entry.isdir()
-                        and Path(entry.name).parts[0] in HOMEBREW_DIRS}
+                        and Path(entry.name).parts[0] in (*HOMEBREW_DIRS, "docs")}
             if included != set(support):
                 raise ValueError(f"unexpected archive support files: {included ^ set(support)}")
             tar.extractall(destination, filter="data")
